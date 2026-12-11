@@ -1,0 +1,22 @@
+  beep for ana
+  lock light on
+Closed -- Lock[HasKey] / {Beep} --> Locked
+  Open does nothing when the door is Locked
+unhandled Locked -- Open
+  lock light off
+  lock light on
+Locked -- Unlock[!HasKey] --> Locked
+  lock light off
+  lock light on
+Locked -- Kick[!Strong] --> Locked
+  lock light off
+  beep for ana
+Locked -- Unlock[HasKey] / {Beep} --> Closed
+Closed -- Open --> Opened
+Opened -- Kick[Strong] --> Broken
+the door is Broken
+-- shortest path to Broken
+Closed -- Kick[Strong] --> Broken
+-- door with two bugs
+unhandled: state Locked accepts Unlock, but no transition fires when guards {} hold (path: Closed -- Lock[HasKey] --> Locked)
+e02_door.nim(118): final exit: `Broken -- Open --> Opened` leaves final state Broken.

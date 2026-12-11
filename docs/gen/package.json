@@ -1,0 +1,9 @@
+{
+  "name": "fefsm-docs-gen",
+  "private": true,
+  "type": "module",
+  "description": "Lays out the diagrams of the fefsm site.",
+  "dependencies": {
+    "@viz-js/viz": "3.31.0"
+  }
+}

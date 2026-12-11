@@ -1,0 +1,8 @@
+-- composed product
+(Idle, Ready) -- client.Submit[worker.Cached] / {client.SendReq, client.RecordReply, worker.SendReply} --> (Done, Done)
+(Idle, Ready) -- client.Submit[!worker.Cached] / {client.SendReq, worker.StartWork} --> (Waiting, Busy)
+(Waiting, Busy) -- worker.Complete / {client.RecordReply, worker.SendReply} --> (Done, Done)
+-- live cascade (cached = true)
+@["client.SendReq", "worker.SendReply", "client.RecordReply"]
+-- live cascade (cached = false)
+@["client.SendReq", "worker.StartWork", "worker.SendReply", "client.RecordReply"]

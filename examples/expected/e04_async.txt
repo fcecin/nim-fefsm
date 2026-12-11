@@ -1,0 +1,18 @@
+-- answer after two retries
+  Fetch -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Backoff -- Tick --> Fetch
+  Fetch -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Backoff -- Tick --> Fetch
+  Fetch -- Got --> Done
+-- retries exhausted
+  Fetch -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Backoff -- Tick --> Fetch
+  Fetch -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Backoff -- Tick --> Fetch
+  Fetch -- Timeout --> Failed
+-- stopped in Backoff and restarted
+  Fetch -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  stopped in Backoff
+  Fetch -- Got --> Done
+-- transitions never fired
+Fetch -- Start --> Fetch on {Start}

@@ -1,0 +1,125 @@
+## Tests of the messages of the compiler. Each case is a small module: a
+## prelude, and the code of the case. A case with a message is a mistake.
+## `checkMessages` runs `nim check` on it. The compile must fail, and the first
+## error must tell the problem. It must point to the line of the case in its
+## module, not to the code of `fefsm`. A case with no message is correct code.
+## `checkMessages` compiles it and runs it. The compile must give no error, and
+## the run must end with the exit code 0, so each `doAssert` of the case holds.
+## The compiler runs for many cases at the same time, at most one process for
+## each processor.
+
+import std/[deques, os, osproc, streams, strutils, unittest]
+import ./errors
+
+export unittest, strutils, errors
+
+type
+  Case* = tuple[file: string, line: int, title, code, message: string]
+    ## A case. `line` is the line of the code of the case that the message
+    ## points to, and it is 0 when the case has no error. It is -1 when the
+    ## error comes from a generic of `fefsm` that the case instantiates. Then
+    ## the message points to the generic, and the case checks only the message.
+
+  Outcome* = object ## What the compiler gives for a case.
+    code*: int
+      ## The exit code of `nim check`, or of the compile and the run of a case
+      ## with no message.
+    error*: string
+      ## The first error, as `firstError` gives it, with at most three lines
+      ## of its message, or the empty text.
+
+func linesOf*(prelude: string): int =
+  ## The lines of `prelude`, before the code of a case.
+  prelude.countLines - 1
+
+proc pathOf*(directory: string, c: Case): string =
+  directory / c.file & ".nim"
+
+proc commandOf(directory: string, c: Case): seq[string] =
+  ## `nim check` for a case with a message. A case with no message compiles
+  ## and runs. It has a cache of its own, because the cases compile at the
+  ## same time.
+  if c.message.len > 0:
+    @["check", "--hints:off", "--colors:off", directory.pathOf(c)]
+  else:
+    @[
+      "c",
+      "-r",
+      "--hints:off",
+      "--colors:off",
+      "--nimcache:" & directory / "cache" / c.file,
+      "--out:" & directory / "bin" / c.file,
+      directory.pathOf(c),
+    ]
+
+proc outcomes*(
+    directory, prelude: string,
+    cases: openArray[Case],
+    modules: openArray[(string, string)] = [],
+): seq[Outcome] =
+  ## Writes `modules`, the modules that the cases import, and the cases into
+  ## `directory`. Then runs the compiler for each case. Two cases with one
+  ## file name, or a case with the file name of a module, stop the test,
+  ## because the second file would take the place of the first.
+  var names: seq[string]
+  for (name, code) in modules:
+    names.add(name)
+  for c in cases:
+    doAssert c.file notin names, "two cases or modules have the file name " & c.file
+    names.add(c.file)
+  createDir(directory)
+  for (name, code) in modules:
+    writeFile(directory / name & ".nim", code)
+  for c in cases:
+    writeFile(directory.pathOf(c), prelude & c.code)
+  result.setLen(cases.len)
+  let width = max(1, countProcessors())
+  var running: Deque[(int, Process)]
+  var next = 0
+  while next < cases.len or running.len > 0:
+    while next < cases.len and running.len < width:
+      let process = startProcess(
+        "nim",
+        args = directory.commandOf(cases[next]),
+        options = {poUsePath, poStdErrToStdOut},
+      )
+      running.addLast((next, process))
+      inc next
+    # The test reads the oldest process to its end. A younger process whose
+    # pipe fills waits for its turn, and no process waits for another one.
+    let (i, process) = running.popFirst()
+    let output = process.outputStream.readAll()
+    # The first error with at most three lines of its message. A case checks
+    # a part of the text.
+    result[i] = Outcome(code: process.waitForExit(), error: firstError(output, 3))
+    process.close()
+
+template checkMessages*(
+    folder, suiteName: static string,
+    prelude: string,
+    cases: openArray[Case],
+    modules: openArray[(string, string)] = [],
+) =
+  ## A suite with one test for each case. The modules and the cases go to
+  ## `build/folder`.
+  let directory = currentSourcePath().parentDir.parentDir / "build" / folder
+  let results = outcomes(directory, prelude, cases, modules)
+  let preludeLines = linesOf(prelude)
+  suite suiteName:
+    for i, c in cases:
+      test c.title:
+        let outcome = results[i]
+        if c.message.len == 0:
+          check outcome.error == ""
+          check outcome.code == 0
+        else:
+          check outcome.code != 0
+          check c.message in outcome.error
+          if c.line > 0:
+            # The message points to the line of the case in its module.
+            let path = directory.pathOf(c)
+            check outcome.error.startsWith(path & "(")
+            if outcome.error.startsWith(path & "("):
+              let error = outcome.error
+              let line = parseInt(error[path.len + 1 ..< error.find(',')])
+              check line == preludeLines + c.line

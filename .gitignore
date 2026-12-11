@@ -1,0 +1,8 @@
+build/
+tmp/
+local/
+.claude/
+nimbledeps/
+nimble.paths
+nimble.develop
+docs/gen/node_modules/

@@ -1,0 +1,27 @@
+-- matching third answer
+connect
+NotYet ""
+NotYet ""
+disconnect
+Got "gold"
+ended in Found
+-- wrong second answer
+connect
+NotYet ""
+disconnect
+Got "lead"
+ended in Wrong
+-- deadline expired
+activity ran multiple times: true
+ended in Lost
+-- mermaid diagram
+stateDiagram-v2
+  state "Asking<br>entry / Connect<br>exit / Disconnect<br>NotYet / Note" as Asking
+  [*] --> Idle
+  Idle --> Asking : Begin
+  Asking --> Found : Got [Wanted] / Note
+  Asking --> Wrong : Got / Note
+  Asking --> Lost : TooLate
+  Found --> [*]
+  Wrong --> [*]
+  Lost --> [*]

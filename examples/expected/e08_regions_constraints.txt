@@ -1,0 +1,23 @@
+Cart -- Begin --> Auth => @["open-session", "start-auth"]
+Auth -- Verified --> Active => @["end-auth"]
+Active -- Refresh --> Reauth => @["start-auth"]
+Reauth -- Verified --> Active => @["end-auth"]
+Active -- Pay[Vip] / {ShipFast} --> Done => @["close-session", "ship-fast"]
+final state: Done
+stateDiagram-v2
+  state "session<br>entry / OpenSession<br>exit / CloseSession" as session {
+    Active
+    state "authFlow<br>entry / StartAuth<br>exit / EndAuth" as authFlow {
+      Auth
+      Reauth
+    }
+  }
+  [*] --> Cart
+  Cart --> Auth : Begin
+  Auth --> Active : Verified
+  Active --> Reauth : Refresh
+  Active --> Done : Pay [Vip] / ShipFast
+  Active --> Done : Pay [Express] / ShipFast
+  Active --> Done : Pay [Standard] / ShipRegular
+  Reauth --> Active : Verified
+  Done --> [*]

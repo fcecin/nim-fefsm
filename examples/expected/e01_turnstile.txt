@@ -1,0 +1,14 @@
+  alarm
+Locked -- Push / {Alarm} --> Locked
+Locked -- Coin / {Thanks} --> Unlocked
+Unlocked -- Push --> Locked
+Locked -- Coin / {Thanks} --> Unlocked
+Unlocked -- Coin / {Thanks} --> Unlocked
+Unlocked -- Push --> Locked
+Locked with 3 coins
+stateDiagram-v2
+  [*] --> Locked
+  Locked --> Unlocked : Coin / Thanks
+  Locked --> Locked : Push / Alarm
+  Unlocked --> Unlocked : Coin / Thanks
+  Unlocked --> Locked : Push

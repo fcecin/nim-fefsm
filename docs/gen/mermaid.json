@@ -1,0 +1,8 @@
+{
+  "deterministicIds": true,
+  "deterministicIDSeed": "fetch",
+  "state": {
+    "nodeSpacing": 300,
+    "rankSpacing": 64
+  }
+}

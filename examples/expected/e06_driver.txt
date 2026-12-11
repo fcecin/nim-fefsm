@@ -1,0 +1,51 @@
+-- fast answer
+Idle -- Begin --> Asking
+activity 0 asks the server
+activity 0 receives answer
+Asking -- Got --> Done
+-- slow answer, then fast
+Idle -- Begin --> Asking
+activity 0 asks the server
+Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+driver cancels activity 0
+Backoff -- Tick --> Asking
+activity 1 asks the server
+activity 1 receives answer
+Asking -- Got --> Done
+-- retries exhausted
+Idle -- Begin --> Asking
+activity 0 asks the server
+Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+driver cancels activity 0
+Backoff -- Tick --> Asking
+activity 1 asks the server
+Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+driver cancels activity 1
+Backoff -- Tick --> Asking
+activity 2 asks the server
+Asking -- Timeout --> Failed
+driver cancels activity 2
+-- one retry, no answer
+Idle -- Begin --> Asking
+activity 0 asks the server
+Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+driver cancels activity 0
+Backoff -- Tick --> Asking
+activity 1 asks the server
+Asking -- Timeout --> Failed
+driver cancels activity 1
+-- stop and restart
+Idle -- Begin --> Asking
+activity 0 asks the server
+driver stops in Asking
+driver cancels activity 0
+Asking -- Begin --> Asking
+activity 1 asks the server
+activity 1 receives answer
+Asking -- Got --> Done
+-- event after completion
+Idle -- Begin --> Asking
+activity 0 asks the server
+activity 0 receives answer
+Asking -- Got --> Done
+driver dropped 1 event

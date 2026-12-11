@@ -1,0 +1,1054 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nim-fefsm — Verified State Machines for Nim</title>
+    <meta
+      name="description"
+      content="fefsm is an extended finite state machine library for Nim: pure verified transition tables, laminar nested regions, guard constraints, Chronos async drivers, behavioral equivalence, and multi-machine composition."
+    />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='%231d4ed8'/%3E%3Ccircle cx='10' cy='16' r='3.5' fill='white'/%3E%3Ccircle cx='22' cy='16' r='3.5' fill='none' stroke='white' stroke-width='2.2'/%3E%3Cpath d='M13.5 16h5' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <script>try{if(localStorage.getItem("fefsm-theme")==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(_){}</script>
+    <link rel="preload" href="assets/fonts/recursive-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="rail-toggle" type="button" title="Toggle navigation rail" aria-label="Toggle navigation rail" aria-expanded="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+            <line x1="5.5" y1="2.5" x2="5.5" y2="13.5" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
+        <a class="brand" href="#overview">
+          <span class="brand-name">nim-fefsm</span><span class="brand-arrow">--&gt;</span>
+          <span class="brand-ver">1.0</span>
+        </a>
+        <nav class="pillar-tabs" aria-label="Primary sections">
+          <a href="#overview" data-group="overview">Overview</a>
+          <a href="#modeling" data-group="machines">I. Machines</a>
+          <a href="#drivers" data-group="drivers">II. Drivers</a>
+          <a href="#verification" data-group="proofs">III. Proofs &amp; Composition</a>
+          <a href="#reference" data-group="reference">API Reference</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <button class="search-trigger" id="search-open" type="button">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
+            <line x1="10.8" y1="10.8" x2="14.2" y2="14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Jump to topic or symbol…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        <button class="icon-btn theme-btn" id="theme-toggle" type="button" title="Switch light / dark theme" aria-label="Switch light or dark theme">
+          <span class="theme-label">Dark</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell" id="shell">
+      <aside class="rail" aria-label="Manual contents">
+        <div class="rail-group">
+          <div class="rail-label">Start</div>
+          <ul class="rail-list">
+            <li><a href="#overview">Architecture &amp; Quick Start</a></li>
+          </ul>
+        </div>
+        <div class="rail-group">
+          <div class="rail-label">I · Pure Machines</div>
+          <ul class="rail-list">
+            <li><a href="#modeling">Notation, Guards &amp; Regions</a></li>
+            <li><a href="#contexts">Contexts, Payloads &amp; implement</a></li>
+            <li><a href="#contracts">Contracts &amp; Configurations</a></li>
+          </ul>
+        </div>
+        <div class="rail-group">
+          <div class="rail-label">II · Execution &amp; Drivers</div>
+          <ul class="rail-list">
+            <li><a href="#drivers">Drivers &amp; Chronos Runtime</a></li>
+          </ul>
+        </div>
+        <div class="rail-group">
+          <div class="rail-label">III · Proofs &amp; Tooling</div>
+          <ul class="rail-list">
+            <li><a href="#verification">Static Verification</a></li>
+            <li><a href="#equivalence">Equivalence &amp; Coverage</a></li>
+            <li><a href="#composition">Multi-Machine Composition</a></li>
+            <li><a href="#delivery">Case Study: Message Delivery</a></li>
+            <li><a href="#rendering">Rendering, Diffs &amp; Benchmarks</a></li>
+          </ul>
+        </div>
+        <div class="rail-group">
+          <div class="rail-label">Reference</div>
+          <ul class="rail-list">
+            <li><a href="#reference">API Reference &amp; Limits</a></li>
+          </ul>
+        </div>
+        <div class="rail-legend">
+          <div class="rail-label">Signal Legend</div>
+          <div class="legend-pills">
+            <span class="pill pill-state">State</span>
+            <span class="pill pill-trigger">Trigger</span>
+            <span class="pill pill-guard">Guard</span>
+            <span class="pill pill-effect">Effect</span>
+            <span class="pill pill-region">Region</span>
+            <span class="pill pill-finding">Defect</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="workspace" id="main">
+        <!-- ======================================================= OVERVIEW -->
+        <article class="page" id="page-overview" data-group="overview" data-title="Architecture & Quick Start">
+          <header class="page-head hero-head">
+            <div class="kicker">Nim 2.2 · Zero-Allocation Step Engine · Compile-Time Verification</div>
+            <h1>Verified finite state machines, cleanly separated from execution</h1>
+            <p class="lede">
+              <code>fefsm</code> turns UML-style transition tables into immutable Nim values that verify statically at compile time, check behavioral equivalence, compose across wired circuits, and run either synchronously inside your own loop or asynchronously on a Chronos <code>FsmDriver</code>.
+            </p>
+          </header>
+
+          <section class="workbench" data-lab="stepper" data-machine="turnstile">
+            <div class="wb-bar">
+              <div class="wb-title">
+                <span class="wb-tag">LIVE MACHINE</span>
+                <strong>Turnstile</strong>
+                <span class="wb-hint">Send Push while locked, then Coin and Push. Every transition, effect, and highlight runs the library's exact step semantics.</span>
+              </div>
+            </div>
+            <div class="wb-split">
+              <div class="wb-pane wb-code">
+                <snippet file="examples/e01_turnstile.nim" from="machine turnstile:" to="triggers Unlocked, {Coin, Push}" machine="turnstile" />
+              </div>
+              <div class="wb-pane wb-stage"></div>
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="three-layers">The three-layer architecture</h2>
+            <p>
+              Most state machine libraries fuse control graphs, mutable application data, and async timers into one callback tangle. <code>fefsm</code> separates them into three independent layers so you can verify, diff, and test control logic with zero I/O, then attach whichever runtime fits your program:
+            </p>
+            <div class="layer-grid">
+              <a class="layer-card" href="#modeling">
+                <div class="layer-num">LAYER 01</div>
+                <h3>Pure Machine</h3>
+                <p>
+                  An immutable <code>FsmMachine[S, T, G, E]</code> table: states, local &amp; ambient triggers, positive/negated guards, guard constraints, laminar nested regions, and named effects. Verified statically at compile time (<code>machine</code>, <code>verified</code>) and inspectable offline via <code>verify</code>, <code>equivalent</code>, and <code>compose</code>.
+                </p>
+                <div class="layer-foot"><code>fefsm/fsm_core</code> · <code>fsm_uml</code> · <code>fsm_declaration</code></div>
+              </a>
+              <a class="layer-card" href="#contexts">
+                <div class="layer-num">LAYER 02</div>
+                <h3>Synchronous Context</h3>
+                <p>
+                  Your domain data — either a <code>ref object</code> or a stack-allocated <code>var</code> value — bound via <code>implement</code> or plain Nim hooks (<code>holds</code>, 2-arg lifecycle <code>runEffect</code>, 3-arg transition <code>runEffect</code>, and observer <code>unhandled</code>). Strictly <code>{.raises: [].}</code> and ~5.4 ns/step in release builds.
+                </p>
+                <div class="layer-foot"><code>fefsm/fsm_implementation</code> · <code>step</code> · <code>start</code></div>
+              </a>
+              <a class="layer-card" href="#drivers">
+                <div class="layer-num">LAYER 03</div>
+                <h3>Driver Layer</h3>
+                <p>
+                  A <code>FsmMachine</code> has no clock, event loop, or thread — a <strong>driver</strong> feeds it events. Drive it yourself in a synchronous or <code>std/asyncdispatch</code> loop, or import optional <code>fefsm/fsm_driver</code> for Chronos visits, async activities, state &amp; region timers, <code>Sequential</code> handoff, finality, and multi-driver <code>FsmScheduler</code> cascades.
+                </p>
+                <div class="layer-foot"><code>fefsm/fsm_driver</code> · <code>FsmDriver</code> · <code>drive</code> · <code>FsmScheduler</code></div>
+              </a>
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="quick-start">Quick start: bind a context and step</h2>
+            <p>
+              Connect the verified <code>turnstile</code> table to a context with <code>implement</code>, then feed events to <code>step</code>. Multiple contexts can share the same immutable machine value simultaneously.
+            </p>
+            <div class="code-pair">
+              <snippet file="examples/e01_turnstile.nim" from="type Booth = ref object" to="echo booth.gate, &quot; with &quot;, booth.coins, &quot; coins&quot;" machine="turnstile" />
+              <output-snippet example="e01_turnstile" from="  alarm" to="Locked with 3 coins" />
+            </div>
+            <p>
+              When events arrive concurrently from network I/O and timeouts rather than a synchronous loop, wrap the same machine in a Chronos driver with <code>drive</code> — see <a href="#drivers">Layer II: Drivers &amp; Chronos Runtime</a>.
+            </p>
+          </section>
+
+          <section class="section">
+            <h2 id="vocabulary">Core vocabulary</h2>
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Concept</th>
+                  <th>Role</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="pill pill-state">State (S)</span></td>
+                  <td>Discrete control mode. One state is <code>initial</code>; zero or more states are terminal <code>final</code> states that accept no events and have no outgoing arrows.</td>
+                </tr>
+                <tr>
+                  <td><span class="pill pill-trigger">Trigger (T)</span></td>
+                  <td>Discrete event kind. Non-final states declare local <code>triggers</code> (progress-making outputs of their work/timers) and may also accept machine-wide or per-state <code>ambient</code> interrupts (such as <code>Start</code> or <code>Cancel</code>).</td>
+                </tr>
+                <tr>
+                  <td><span class="pill pill-guard">Guard (G)</span></td>
+                  <td>Side-effect-free boolean predicate evaluated lazily and cached once per step. Supports negation (<code>!HasKey</code>) and domain constraints (<code>exclusive</code>, <code>exhaustive</code>, <code>oneOf</code>, <code>implies</code>) verified statically and checked at runtime in debug builds.</td>
+                </tr>
+                <tr>
+                  <td><span class="pill pill-effect">Effect (E)</span></td>
+                  <td>Named side effect executed by the context. Start, region, and state entry/exit effects are event-free (2-arg <code>runEffect(ctx, e)</code>); transition effects may read payload events (3-arg <code>runEffect(ctx, e, ev)</code>).</td>
+                </tr>
+                <tr>
+                  <td><span class="pill pill-region">Region</span></td>
+                  <td>Named state subset (<code>region waiting = {A, B}</code>) forming a laminar containment forest (disjoint or strictly nested). Runs entry/exit effects once across the region boundary and hosts region-scoped timers.</td>
+                </tr>
+                <tr>
+                  <td><code>FsmDriver</code> / <code>Visit</code></td>
+                  <td>Execution runtime (manual loop or <code>fefsm/fsm_driver</code>). In Chronos, each entry into a state opens a numbered <em>visit</em> owning its async <code>activity</code> and timers; leaving the state cancels them and discards stale completions.</td>
+                </tr>
+                <tr>
+                  <td><code>FsmScheduler</code> / <code>FsmCircuit</code></td>
+                  <td>Deterministic FIFO event cascade engine for coupled machines — verified offline via <code>compose(circuit)</code> and executed live across Chronos drivers sharing a <code>FsmScheduler</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="section">
+            <h2 id="tasks">Project tasks &amp; verification</h2>
+            <p class="note-banner">
+              Every code snippet, diagram layout, macro expansion, compiler error, and example output on this site is generated directly from compiled Nim sources by <code>nimble docs</code> and verified for exact parity by <code>docs/gen/check.mjs</code> and <code>nimble test</code>.
+            </p>
+            <table class="spec-table">
+              <thead>
+                <tr><th>Command</th><th>What it runs</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>nimble test</code></td><td>All 22 unit, differential fuzz, adversarial Chronos schedule, ORC memory soak, multi-thread <code>FsmSharedMachine</code>, macro diagnostic, and documentation integrity suites.</td></tr>
+                <tr><td><code>nimble examples</code></td><td>Compiles and runs all 9 standalone examples in <code>examples/</code> and checks stdout against <code>examples/expected/</code>.</td></tr>
+                <tr><td><code>nimble docs</code></td><td>Regenerates <code>docs/assets/data.js</code>, assembles <code>docs/index.html</code> from <code>docs/src/index.html</code>, checks 5,400+ Nim↔JS simulator parity cases, and audits layout, links, IDs, and labs in headless Chrome.</td></tr>
+                <tr><td><code>nimble bench</code></td><td>Release-mode 20M-step throughput benchmark comparing <code>fefsm.step</code> (~5.4 ns/step) against a hand-written <code>case</code> statement.</td></tr>
+              </tbody>
+            </table>
+          </section>
+        </article>
+
+        <!-- ======================================================= MODELING -->
+        <article class="page" id="page-modeling" data-group="machines" data-title="Notation, Guards & Regions">
+          <header class="page-head">
+            <div class="kicker">Pillar I · Pure Machines</div>
+            <h1>Notation, guards, and laminar nested regions</h1>
+            <p class="lede">
+              Transition rules are ordinary Nim expressions written in compact arrow notation. Guards narrow rules without splitting states, guard constraints capture domain invariants, and nested regions scope lifecycle effects and timers across state groups.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="anatomy">Anatomy of a transition arrow</h2>
+            <div class="anatomy-card" data-lab="anatomy">
+              <div class="arrow-stage" aria-label="Transition arrow anatomy">
+                <span data-part="source" tabindex="0">Closed</span>
+                <span data-part="dash" tabindex="0">--</span>
+                <span data-part="trigger" tabindex="0">Lock</span><span data-part="guard" tabindex="0">[HasKey]</span>
+                <span data-part="effect" tabindex="0">/ {Beep}</span>
+                <span data-part="arrow" tabindex="0">--&gt;</span>
+                <span data-part="target" tabindex="0">Locked</span>
+              </div>
+              <dl class="anatomy-grid">
+                <div data-part="source"><dt><span class="pill pill-state">Closed</span></dt><dd>Source state, state set (<code>{Closed, Opened}</code>), or region name. Expands to one rule per member state.</dd></div>
+                <div data-part="dash"><dt><code>--</code></dt><dd>Starts the transition label (same precedence as <code>+</code> and <code>-</code>; parenthesize trigger unions like <code>(a + b)</code>).</dd></div>
+                <div data-part="trigger"><dt><span class="pill pill-trigger">Lock</span></dt><dd>Single trigger or braced set of triggers that activate this transition.</dd></div>
+                <div data-part="guard"><dt><span class="pill pill-guard">[HasKey]</span></dt><dd>Optional guard conjunction supporting positive (<code>HasKey</code>) and negated (<code>!HasKey</code> / <code>not HasKey</code>) terms.</dd></div>
+                <div data-part="effect"><dt><span class="pill pill-effect">/ {Beep}</span></dt><dd>Optional set of transition effects run in enum declaration order. Single effects also accept bare shorthand <code>/ Beep</code> (and chained <code>/ A / B</code>).</dd></div>
+                <div data-part="arrow"><dt><code>--&gt;</code></dt><dd>Ends the label (lowest operator precedence, so no outer parentheses are needed).</dd></div>
+                <div data-part="target"><dt><span class="pill pill-state">Locked</span></dt><dd>Destination state. Omit <code>--&gt; Target</code> to declare an internal transition that keeps the current visit open.</dd></div>
+              </dl>
+            </div>
+            <p>
+              Each step scans the source state's rules in declaration order and fires the <strong>first</strong> rule whose trigger matches and whose guards hold. Place more specific guarded rules ahead of fallbacks, or write explicit negated guards like <code>[!HasKey]</code> so rule order never hides intent.
+            </p>
+          </section>
+
+          <section class="section">
+            <h2 id="grouping">Grouping shared transitions</h2>
+            <p>
+              When several states share the same arrow, pass a source set or region name on the left of <code>--</code>. Click any line below to inspect the concrete table rows it expands into:
+            </p>
+            <section class="workbench" data-lab="rows" data-machine="merged" data-pick="22">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">EXPANSION</span>
+                  <strong>Grouped source sets</strong>
+                  <span class="wb-hint">Click the grouped arrow to highlight every transition row it generates in the table.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="docs/gen/gequiv.nim" from="{Locked, Unlocked} -- Coin / {Thanks} --> Unlocked" to="Unlocked -- Push --> Locked" machine="merged" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+              <div class="wb-foot rows-out"></div>
+            </section>
+          </section>
+
+          <section class="section">
+            <h2 id="regions-constraints">Laminar nested regions &amp; guard constraints</h2>
+            <p>
+              A <strong>region</strong> groups related states under a single boundary: <code>region session = {Auth, Active, Reauth}</code>. Regions form a validated <strong>laminar containment forest</strong> — any two regions must be either disjoint or strictly nested (partial overlaps and duplicate state sets are rejected). Regardless of declaration order, <code>fefsm</code> normalizes parents ahead of children so entering always executes <em>outer-to-inner</em> and leaving always executes <em>inner-to-outer</em>.
+            </p>
+            <p>
+              <strong>Guard constraints</strong> encode domain facts directly on the machine: <code>exclusive {A, B}</code> (at most one), <code>exhaustive {A, B}</code> (at least one), <code>oneOf {A, B}</code> (exactly one), and <code>implies A, B</code> (whenever <code>A</code> holds, <code>B</code> must hold). Verification, equivalence, and composition prune impossible guard assignments automatically — and <strong>debug builds also check the guards evaluated on each step against declared constraints</strong> (pass <code>-d:fefsmNoConstraintCheck</code> to disable; zero overhead in <code>-d:release</code>).
+            </p>
+            <section class="workbench" data-lab="stepper" data-machine="checkout" data-constraints="1">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">REGIONS &amp; CONSTRAINTS</span>
+                  <strong>Nested checkout flow</strong>
+                  <span class="wb-hint">Step Cart → Auth → Active → Reauth → Active → Done to watch outer <code>session</code> and inner <code>authFlow</code> boundary effects fire only when crossed. Toggle invalid guard combinations to see live constraint violations.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e08_regions_constraints.nim" from="machine checkout:" to="triggers Reauth, Verified" machine="checkout" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+            <output-snippet example="e08_regions_constraints" from="Cart -- Begin --> Auth =>" to="final state: Done" />
+          </section>
+
+          <section class="section">
+            <h2 id="start-and-internal">Start effects and internal transitions</h2>
+            <p>
+              Attach setup effects to the initial state with <code>initial Idle / {Setup}</code>; call <code>m.start(ctx, state)</code> manually (or let a Chronos <code>FsmDriver</code> invoke it on its first <code>start()</code>).
+            </p>
+            <p>
+              Omit <code>--&gt; Target</code> to declare an <strong>internal transition</strong>: it runs only transition effects, skips state and region exit/entry effects, and keeps active timers and visits alive. An explicit self-loop (<code>A -- T --&gt; A</code>) exits and re-enters <code>A</code>, restarting its visit and timers.
+            </p>
+            <section class="workbench" data-lab="stepper" data-machine="poll" data-hooks="1" data-ctx="s" data-event="r">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">INTERNAL TRANSITIONS</span>
+                  <strong>Polling without reconnecting</strong>
+                  <span class="wb-hint">Send Begin, then NotYet multiple times, then Got. Watch <code>Connect</code> and <code>Disconnect</code> run only once.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e07_poll.nim" from="machine poll:" to="triggers Asking, {NotYet, Got, TooLate}" machine="poll" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+          </section>
+
+          <section class="section">
+            <h2 id="declaration-forms"><code>machine</code> blocks vs manual <code>notation</code> &amp; <code>build</code></h2>
+            <p>
+              A <code>machine name:</code> block generates pure enums (<code>NameState</code>, <code>NameTrigger</code>, optional <code>NameGuard</code>, optional <code>NameEffect</code>), the alias <code>NameMachine</code>, and a compile-time verified constant <code>name</code>. Add parameters (<code>machine fetch(cache, retry: bool):</code>) to emit a builder func instead. When you want to share explicit enum types across modules or assemble tables dynamically with Nim control flow, use <code>notation(S, T, G, E)</code> and <code>FsmMachine.build(...)</code>:
+            </p>
+            <details class="fold">
+              <summary>Manual enum declaration with <code>notation</code>, <code>build</code>, and <code>verified</code></summary>
+              <snippet file="examples/e02_door.nim" from="type" to="const door = verified(doorMachine())" machine="door" />
+            </details>
+            <details class="fold" data-expansion="turnstile-machine" data-machine="turnstile">
+              <summary>Inspect live macro expansion of <code>machine turnstile:</code></summary>
+            </details>
+            <details class="fold" id="compile-diagnostics">
+              <summary>Real <code>nim check</code> diagnostics on typos, missing arrows, and unbound effects</summary>
+              <div class="messages" data-messages="typo missing-arrow missing-effect"></div>
+            </details>
+          </section>
+        </article>
+
+        <!-- ======================================================= CONTEXTS -->
+        <article class="page" id="page-contexts" data-group="machines" data-title="Contexts, Payloads & implement">
+          <header class="page-head">
+            <div class="kicker">Pillar I · Pure Machines</div>
+            <h1>Contexts, payload events, and <code>implement</code></h1>
+            <p class="lede">
+              The machine names guards and effects; your context provides their behavior via non-throwing Nim hooks. This decouples pure graph logic from I/O, supports arbitrary event payloads, and lets the same table run against real sockets, stack-allocated value structs, or deterministic test doubles.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="payload-lab">Event payloads &amp; 2-arg vs 3-arg effect dispatch</h2>
+            <p>
+              Events passed to <code>step(ctx, state, event)</code> can be bare trigger enum values or any <code>object</code> / <code>ref object</code> carrying a <code>trigger: T</code> field. Start, region, and state entry/exit effects never receive an event and always dispatch to 2-argument <code>runEffect(ctx, effect)</code>, eliminating dummy sentinel triggers and allowing <code>ref object</code> events. Transition effects dispatch to 3-argument <code>runEffect(ctx, effect, event)</code> when defined, falling back to the 2-argument overload.
+            </p>
+            <section class="workbench" data-lab="stepper" data-machine="door" data-people="Bo: Ana:HasKey" data-hooks="1" data-ctx="hall" data-unhandled="1">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">CONTEXT HOOKS</span>
+                  <strong>One door, two callers</strong>
+                  <span class="wb-hint">Send Lock as Bo (no key), then switch to Ana (holds key) and inspect the exact 2-arg vs 3-arg hook calls.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e02_door.nim" from="DoorMachine.build(initial = Closed, final = {Broken}):" to="Locked.exit / {LightOff}" machine="door" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+            <details class="fold">
+              <summary>Hand-written payload event and hook procs from <code>examples/e02_door.nim</code></summary>
+              <snippet file="examples/e02_door.nim" after="const door = verified(doorMachine())" from="type" to="echo &quot;  &quot;, attempt.trigger, &quot; does nothing when the door is &quot;, door" machine="door" />
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="hook-contract">The hook contract &amp; <code>{.raises: [].}</code></h2>
+            <table class="spec-table">
+              <thead>
+                <tr><th>Hook</th><th>Signature &amp; Guarantee</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>holds</code></td>
+                  <td><code>holds(ctx, g, ev): bool</code> or <code>holds(ctx, g): bool</code>. Evaluated lazily and cached per step. Always receives an immutable context even for <code>var</code> value types so guards stay pure.</td>
+                </tr>
+                <tr>
+                  <td><code>runEffect</code> (2-arg)</td>
+                  <td><code>runEffect(ctx, e)</code> (or <code>var C</code>). Runs start effects, region entry/exit, state entry/exit, and event-free transition effects.</td>
+                </tr>
+                <tr>
+                  <td><code>runEffect</code> (3-arg)</td>
+                  <td>Optional <code>runEffect(ctx, e, ev)</code> for transition effects reading payload fields. In <code>implement</code> and <code>drive</code>, reading <code>ev</code> inside a lifecycle effect is a compile-time error.</td>
+                </tr>
+                <tr>
+                  <td><code>unhandled</code></td>
+                  <td>Optional <code>void</code> observer invoked when no rule matches. Never alters state (returning a value in <code>implement</code> is rejected at compile time).</td>
+                </tr>
+              </tbody>
+            </table>
+            <p>
+              All synchronous hooks must be <code>{.raises: [].}</code> (enforced automatically by <code>implement</code> and <code>drive</code>), guaranteeing atomic state transitions that never leave a machine half-updated on an exception.
+            </p>
+          </section>
+
+          <section class="section">
+            <h2 id="var-contexts">Stack-allocated <code>var</code> value contexts</h2>
+            <p>
+              When you want zero heap allocations in synchronous loops, bind a plain value <code>object</code> by <code>var</code> reference in <code>implement</code>, <code>start</code>, and <code>step</code>. <code>fefsm</code> compiles <code>holds</code> with an immutable parameter and <code>runEffect</code>/<code>unhandled</code> with <code>var</code>:
+            </p>
+            <snippet file="examples/e08_regions_constraints.nim" from="type Checkout = object" to="effect ShipRegular = c.log.add(&quot;ship-regular&quot;)" machine="checkout" />
+            <details class="fold" data-expansion="turnstile-implement" data-machine="turnstile">
+              <summary>Inspect live macro expansion of <code>implement turnstile:</code></summary>
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="step-phases">Exact 5-phase step execution order</h2>
+            <ol class="phase-list">
+              <li><strong>Resolve:</strong> Check that <code>trigger</code> is accepted in <code>state</code>, scan rules in priority order, lazily cache each needed guard via <code>holds</code>, and (in debug builds) verify evaluated facts satisfy declared guard constraints.</li>
+              <li><strong>Exit (external transitions &amp; self-loops):</strong> Execute source state exit effects (2-arg), then inner-to-outer exit effects of every region being left (2-arg).</li>
+              <li><strong>Assign state:</strong> Update <code>state = target</code>.</li>
+              <li><strong>Transition effects:</strong> Execute the transition's effects (3-arg if available, else 2-arg) in enum order.</li>
+              <li><strong>Enter (external transitions &amp; self-loops):</strong> Execute outer-to-inner entry effects of every region being entered (2-arg), then target state entry effects (2-arg).</li>
+            </ol>
+            <p>
+              Internal transitions skip phases 2, 3, and 5 — running only phase 4. Unmatched events leave <code>state</code> untouched and notify <code>unhandled</code> if defined.
+            </p>
+          </section>
+        </article>
+
+        <!-- ======================================================= CONTRACTS -->
+        <article class="page" id="page-contracts" data-group="machines" data-title="Contracts & Configurations">
+          <header class="page-head">
+            <div class="kicker">Pillar I · Pure Machines</div>
+            <h1>Trigger contracts and parameterized machines</h1>
+            <p class="lede">
+              Every non-final state declares which triggers it accepts locally versus which interrupts arrive globally as ambient events. Parameterized <code>machine</code> blocks let compile-time feature flags reshape the graph without leaving dead runtime branches.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="local-vs-ambient">Local triggers vs ambient interrupts</h2>
+            <p>
+              Write <code>triggers State, {T, U}</code> to declare the local triggers a state expects from its own work or timers. Declare machine-wide external interrupts (such as <code>Start</code> or <code>Cancel</code>) with <code>ambient</code> (overridable per state via <code>setAmbient</code>). Every non-final state must handle all of its local and ambient triggers across every valid guard assignment — but progress checks (<code>Trap</code> and <code>DeadEnd</code>) only follow <em>local</em> triggers so an ambient restart can never disguise a stalled state.
+            </p>
+            <section class="workbench" data-lab="matrix" data-machine="fetch">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">CONTRACT MATRIX</span>
+                  <strong>State × Trigger dispatch table</strong>
+                  <span class="wb-hint">Hover or focus any cell to inspect how each state handles local and ambient triggers across guard combinations.</span>
+                </div>
+              </div>
+              <div class="wb-single">
+                <snippet file="examples/e04_async.nim" from="machine fetch:" to="triggers Backoff, {Tick}" machine="fetch" />
+              </div>
+            </section>
+          </section>
+
+          <section class="section">
+            <h2 id="parameterized">Parameterized machine families</h2>
+            <p>
+              Use parameters on <code>machine fetch(cache, retry: bool):</code> for choices fixed at construction time; reserve guards like <code>[CanRetry]</code> for runtime facts that vary step to step. A 3-line loop verifies every supported configuration with zero mocks:
+            </p>
+            <section class="workbench" data-lab="configuration">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">CONFIGURATION EXPLORER</span>
+                  <strong>fetch(cache, retry)</strong>
+                  <span class="wb-hint">Toggle feature flags to see inactive branches dim, the diagram reshape, and the canonical diff update live.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e03_config.nim" from="machine fetch(cache, retry: bool):" to="triggers Backoff, {Tick}" machine="fetch-full" when="cache,retry" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+            <div class="code-pair">
+              <snippet file="examples/e03_config.nim" from="# Verify every configuration up front." to="doAssert fetch(cache, retry).verify().len == 0" machine="fetch-full" />
+              <output-snippet example="e03_config" from="- Idle -- Start --> Fetch" to="+ Backoff -- Tick --> Fetch" />
+            </div>
+            <p>
+              Bind hooks or async activities once to the generated machine type (<code>implement FetchMachine(j: Job):</code> or <code>drive FetchMachine(j: Job):</code>); drivers automatically skip activities and timers attached to states omitted from a configuration.
+            </p>
+          </section>
+        </article>
+
+        <!-- ======================================================= DRIVERS -->
+        <article class="page" id="page-drivers" data-group="drivers" data-title="Drivers & Chronos Runtime">
+          <header class="page-head">
+            <div class="kicker">Pillar II · Execution &amp; Drivers</div>
+            <h1>Drivers: from passive tables to live systems</h1>
+            <p class="lede">
+              A <code>FsmMachine</code> is a pure, passive transition table — it owns no thread, no timer, and no event loop. A <strong>driver</strong> is the runtime layer that holds the active state, awaits external or asynchronous events, calls <code>step</code>, launches work for the newly entered state, and cancels work left behind.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="two-ways">Two ways to drive a machine</h2>
+            <p>
+              Because core <code>fefsm</code> has zero external dependencies (<code>requires "nim &gt;= 2.2.0"</code>; add <code>requires "chronos &gt;= 4.4.0"</code> only when importing <code>fefsm/fsm_driver</code>), you choose the driver layer that matches your runtime:
+            </p>
+            <div class="two-col">
+              <div class="info-card">
+                <div class="card-kicker">OPTION A · ZERO ASYNC DEPENDENCY</div>
+                <h3>Manual driver loop (<code>implement</code> + <code>step</code>)</h3>
+                <p>
+                  Write your own 10-line event loop using <code>std/asyncdispatch</code>, a game tick, a CLI loop, or a channel actor. Works with both <code>ref object</code> and stack-allocated <code>var</code> value contexts and needs no <code>{.gcsafe.}</code> annotations.
+                </p>
+                <snippet file="examples/e04_async.nim" from="proc run(job: Job, limit = high(int)) {.async.} =" to="inc count" machine="fetch" />
+              </div>
+              <div class="info-card">
+                <div class="card-kicker">OPTION B · OPTIONAL CHRONOS RUNTIME</div>
+                <h3>Chronos <code>FsmDriver</code> &amp; <code>drive</code> (<code>fefsm/fsm_driver</code>)</h3>
+                <p>
+                  When network activities, timeouts, cancellation races, pause/resume/restore, or coupled machines interact on Chronos, <code>fefsm/fsm_driver</code> eliminates ad-hoc boolean flags and race conditions with visit-scoped execution.
+                </p>
+                <snippet file="examples/e06_driver.nim" from="drive fetch(job: Job):" to="onStop = job.note(&quot;driver stops in &quot; &amp; $driver.state)" machine="fetch-driver" />
+              </div>
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="visit-lifecycle">How a Chronos <code>FsmDriver</code> works</h2>
+            <div class="lifecycle-strip" aria-label="Driver visit lifecycle">
+              <div class="lc-node">
+                <div class="lc-step">1. START</div>
+                <strong><code>d.start()</code> / <code>d.start(ev)</code></strong>
+                <span>First start runs start effects + initial region/state entries. Later starts or <code>restore(s)</code> run <code>onResume</code> only.</span>
+              </div>
+              <div class="lc-arrow">→</div>
+              <div class="lc-node lc-active">
+                <div class="lc-step">2. VISIT #N</div>
+                <strong>Activity + Timers</strong>
+                <span>Opens state visit generation <code>#N</code> (and region visits). Launches <code>activity(state)</code> plus state &amp; region <code>after</code>/<code>at</code> timers.</span>
+              </div>
+              <div class="lc-arrow">→</div>
+              <div class="lc-node">
+                <div class="lc-step">3. STEP &amp; HANDOFF</div>
+                <strong><code>step</code> → Cancel Old</strong>
+                <span>External transitions close visit <code>#N</code>, cancel its activity/timers, run <code>onStep</code>, and (under <code>Sequential</code>) await teardown before starting visit <code>#N+1</code>.</span>
+              </div>
+              <div class="lc-arrow">→</div>
+              <div class="lc-node lc-final">
+                <div class="lc-step">4. FINALITY</div>
+                <strong><code>d.isFinal</code></strong>
+                <span>Sets <code>isRunning = false</code>, closes regions, completes <code>waitFinal()</code>. Cleanup <code>await d.stop()</code> awaits teardown with no spurious <code>onStop</code>.</span>
+              </div>
+            </div>
+
+            <div class="concept-grid">
+              <div class="concept-box">
+                <h3>Visit isolation</h3>
+                <p>
+                  Every external transition (and explicit self-loop) increments the visit generation. Activities and state timers belong strictly to that visit; leaving the state cancels them and discards any late completions into <code>onDrop</code>. Internal transitions keep the visit and its timers alive.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3><code>FsmHandoffMode.Sequential</code> vs <code>Concurrent</code></h3>
+                <p>
+                  Under the default <code>Sequential</code> handoff, state transitions and cascades still happen synchronously, but the driver waits for the cancelled activity's <code>finally</code> cleanup to finish before launching the next state's activity — preventing overlapping context/socket access. Opt into <code>Concurrent</code> when immediate overlap is safe.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3>Contract-checked activities (zero spin)</h3>
+                <p>
+                  State activities may only return triggers in <code>m.triggers(state)</code> (never spoofing ambient interrupts). Returning an invalid trigger halts that visit's activity, increments <code>invalidEvents</code>, and calls <code>onInvalidEvent</code> instead of spinning. External cancellation increments <code>aborted</code> and calls <code>onAbort</code>.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3>State timers vs region timers</h3>
+                <p>
+                  <code>after</code>/<code>at</code> on a state reset whenever you leave that state. <code>afterRegion</code>/<code>atRegion</code> (or <code>after myRegion, ...</code> in <code>drive</code>) start once on region entry and survive all transitions between states inside that region, cancelling only on region exit or <code>stop()</code>.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3>Stop, bounded grace, resume, restore, <code>stopAt</code>, and finality</h3>
+                <p>
+                  <code>await d.stop(grace = InfiniteDuration)</code> (or <code>stop(graceMs = 5000)</code>) cancels tasks/timers, awaits teardown up to <code>grace</code>, and preserves <code>d.state</code> without running exit effects; <code>d.beginStop()</code> / <code>d.pruneEnding()</code> expose synchronous teardown initiation for orchestrators. <code>d.restore(saved)</code> rehydrates persisted state before first start. <code>d.stopAt(state, grace = InfiniteDuration)</code> pauses deterministically right after entering <code>state</code> (cancelling its future with <code>CancelledError</code> if the driver reaches a final state first or the caller cancels). Once <code>d.isFinal</code> becomes true, <code>d.isRunning</code> is guaranteed <code>false</code> (even inside <code>onStep</code>), cleanup <code>stop()</code> fires no spurious <code>onStop</code>, and later <code>start()</code> calls are safe no-ops without <code>onResume</code>.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3>Encapsulation, threads &amp; <code>FsmScheduler</code> cascades</h3>
+                <p>
+                  <code>drive</code> emits a real exported <code>proc newFoo*(...)</code> backed by a shared module-level atomically refcounted <code>FsmSharedMachine</code>, keeping private context fields and helper procs encapsulated across modules and safe across threads under <code>--threads:on</code> (requires Nim 2.2+ with <code>--mm:orc</code> or <code>--mm:arc</code>). Drivers sharing a <code>FsmScheduler</code> execute deterministic FIFO cascades (<code>starts → internal → startEvents → settle → external</code>) bounded by <code>FsmMaxCascadeSteps = 512</code>.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="driver-timeline">Interactive driver timeline</h2>
+            <p>
+              Step through real timestamped traces captured from <code>examples/e06_driver.nim</code>. Watch activity 0 get cancelled when the 60 ms timeout wins, <code>CountRetry</code> run on the transition into <span class="pill pill-state">Backoff</span>, and activity 1 open a clean second visit:
+            </p>
+            <section class="workbench" data-lab="timeline" data-machine="fetch-driver">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">REAL CHRONOS RUN</span>
+                  <strong>Slow answer, then fast</strong>
+                  <span class="wb-hint">Scrub or step through real Chronos timestamps.</span>
+                </div>
+              </div>
+            </section>
+            <section class="workbench" data-lab="timeline" data-machine="fetch-driver" data-budget>
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">RETRY BUDGET</span>
+                  <strong>Comparing retryLimit = 1 vs 2</strong>
+                  <span class="wb-hint">Switch retry budgets on an unresponsive server to inspect total attempts and terminal failure.</span>
+                </div>
+              </div>
+            </section>
+            <details class="fold">
+              <summary>Inspect the full scripted activity and driver launch from <code>examples/e06_driver.nim</code></summary>
+              <snippet file="examples/e06_driver.nim" from="type" to="await d.waitFinal()" machine="fetch-driver" />
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="driver-payloads">Payload events &amp; visit-wide deadlines in <code>drive</code></h2>
+            <p>
+              Bind a typed payload event with <code>drive poll(s: Search, r: Reply):</code>. Activities return a <code>Reply</code>; timers construct a default <code>Reply(trigger: TooLate)</code>. Because <code>NotYet</code> is an internal transition, the activity relaunches for each poll while <code>Connect</code> stays open and the original 100 ms deadline keeps ticking:
+            </p>
+            <div class="code-pair">
+              <snippet file="examples/e07_poll.nim" from="type" to="after Asking, 100.milliseconds, TooLate" machine="poll" />
+              <output-snippet example="e07_poll" from="-- matching third answer" to="ended in Lost" />
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="driver-reference"><code>drive</code> clauses &amp; <code>FsmDriver</code> API reference</h2>
+            <h3><code>drive</code> block clauses</h3>
+            <table class="spec-table">
+              <thead><tr><th>Clause</th><th>Behavior</th></tr></thead>
+              <tbody>
+                <tr><td><code>guard G = expr</code></td><td>Evaluates guard <code>G</code> (immutable access to context and optional event).</td></tr>
+                <tr><td><code>effect E = body</code></td><td>Executes effect <code>E</code>. Lifecycle effects are statically forbidden from reading event payloads.</td></tr>
+                <tr><td><code>activity S = fut</code></td><td>Per-visit async activity (or block form <code>activity S:</code>). Must raise only <code>CancelledError</code>.</td></tr>
+                <tr><td><code>after S, dur, T</code><br /><code>at S, mom, T</code></td><td>Relative or absolute timer on a state, state set, or region name. Validated against accepted triggers.</td></tr>
+                <tr><td><code>handoff Concurrent</code></td><td>Opt out of default <code>Sequential</code> teardown-before-start handoff.</td></tr>
+                <tr><td><code>hooks external</code></td><td>Reuse existing <code>holds</code>/<code>runEffect</code>/<code>unhandled</code> procs instead of generating them.</td></tr>
+                <tr><td><code>onStep [ev,] fired</code></td><td>Unified post-step observer (runs after old visit closes and finality flags update).</td></tr>
+                <tr><td><code>onStop</code> / <code>onResume</code></td><td>Pause and resume lifecycle callbacks (never fired spuriously on final states).</td></tr>
+                <tr><td><code>onDrop ev</code> / <code>onAbort s</code> / <code>onInvalidEvent s, ev</code></td><td>Observability hooks for dropped events, external cancellations, and invalid activity outputs.</td></tr>
+                <tr><td><code>unhandled = body</code></td><td><code>void</code> observer for unmatched events.</td></tr>
+              </tbody>
+            </table>
+
+            <h3>Runtime <code>FsmDriver</code> &amp; <code>FsmScheduler</code> API</h3>
+            <table class="spec-table">
+              <thead><tr><th>Symbol</th><th>Behavior</th></tr></thead>
+              <tbody>
+                <tr><td><code>newFsmSharedMachine(m)</code></td><td>Atomically reference-counted immutable machine wrapper for zero-copy sharing across drivers and threads.</td></tr>
+                <tr><td><code>newFsmDriver(shared, ctx, Ev, sched, handoff)</code></td><td>Constructs a driver in <code>initial</code> (or call the <code>drive</code>-generated <code>newFoo(ctx, ...)</code> proc).</td></tr>
+                <tr><td><code>d.start()</code> / <code>d.start(ev)</code></td><td>Starts fresh (running start effects) or resumes stopped/restored driver; no-op on final driver.</td></tr>
+                <tr><td><code>d.post(ev)</code></td><td>Delivers an event into the active or a new FIFO cascade on <code>d.scheduler</code>.</td></tr>
+                <tr><td><code>await d.stop(grace)</code> / <code>stop(graceMs)</code></td><td>Stops driver, cancels tasks/timers, awaits teardown up to <code>grace</code> (default <code>InfiniteDuration</code>), and preserves <code>d.state</code>.</td></tr>
+                <tr><td><code>d.beginStop()</code> / <code>d.pruneEnding()</code></td><td>Synchronously initiates teardown (returning pending futures) and prunes completed futures from internal teardown lists.</td></tr>
+                <tr><td><code>d.restore(state)</code></td><td>Places a fresh driver directly into a saved state (first <code>start()</code> behaves as resume).</td></tr>
+                <tr><td><code>d.stopAt(state, grace)</code> / <code>d.waitFinal()</code></td><td>Async futures pausing deterministically on state entry (with optional <code>grace</code>) or awaiting any final state.</td></tr>
+                <tr><td><code>d.state</code>, <code>d.isRunning</code>, <code>d.isFinal</code>, <code>d.machineOf</code></td><td>Read-only inspection of current state, lifecycle status, and shared machine (<code>lent</code>).</td></tr>
+                <tr><td><code>d.dropped</code>, <code>d.aborted</code>, <code>d.invalidEvents</code></td><td>Counters paired with <code>onDrop</code>, <code>onAbort</code>, and <code>onInvalidEvent</code>.</td></tr>
+                <tr><td><code>FsmScheduler.new(limit)</code> / <code>sched.cascade:</code></td><td>Coordinated multi-driver FIFO cascades with staged startup and livelock limit (default 512).</td></tr>
+              </tbody>
+            </table>
+            <details class="fold" data-expansion="fetch-drive" data-machine="fetch-driver">
+              <summary>Inspect live macro expansion of <code>drive fetch:</code></summary>
+            </details>
+          </section>
+        </article>
+
+        <!-- ======================================================= VERIFICATION -->
+        <article class="page" id="page-verification" data-group="proofs" data-title="Static Verification">
+          <header class="page-head">
+            <div class="kicker">Pillar III · Static Proofs &amp; Tooling</div>
+            <h1>Static verification</h1>
+            <p class="lede">
+              Before a single line of context code executes, <code>verify</code> exhaustively checks every reachable state and every valid guard assignment across 10 defect classes — on typed <code>FsmMachine</code> values at compile time or runtime, and directly on type-erased <code>FsmModel</code>s and composed <code>FsmProduct</code>s.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="defect-lab">Inject and inspect all 10 defect classes</h2>
+            <section class="workbench" data-lab="mistakes" data-machine="door">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">VERIFIER LAB</span>
+                  <strong>The door with one injected bug</strong>
+                  <span class="wb-hint">Select any defect below to inspect the arrow diff, exact diagnostic text, and highlighted witness path on the diagram.</span>
+                </div>
+              </div>
+              <script type="application/json">{"none": "The original door passes verification with zero findings. Pick any mistake above to inspect what verify reports.", "NoFallback": {"title": "Unhandled trigger", "about": "Removing Locked -- Unlock[!HasKey] leaves Bo's Unlock without a matching transition when HasKey is false."}, "ContradictoryGuard": {"title": "Impossible guard", "about": "Requiring both HasKey and !HasKey on one arrow is unsatisfiable under any context."}, "FallbackFirst": {"title": "Shadowed rule", "about": "Placing unguarded Lock ahead of Lock[HasKey] swallows every Lock event, shadowing the guarded rule and leaving Locked unreachable."}, "NoTrigger": {"title": "Empty trigger set", "about": "A transition with an empty trigger set {} can never fire."}, "OffContract": {"title": "Undeclared trigger", "about": "Opened declares only Close and Kick as local triggers, yet adds a Lock transition."}, "NoWayIn": {"title": "Unreachable state", "about": "Replacing Lock[HasKey] --> Locked with a self-loop leaves Locked and its outgoing rules unreachable from Closed."}, "OutOfTheEnd": {"title": "Final exit", "about": "Broken is a final state, yet a transition attempts to leave it."}, "NoWayOut": {"title": "Trap state", "about": "Opened loses its Kick rules and Close loops back to Opened, creating a reachable state with no local-trigger path to Broken."}, "NoEnd": {"title": "Dead end", "about": "Removing Broken from final leaves a machine with no final states where Broken has no outgoing local-trigger transitions.", "nodiff": "The arrows are identical; only the final state set changes from {Broken} to {}."}, "TriggersAtTheEnd": {"title": "Final triggers", "about": "Broken is final but declares Open as a local trigger, even though final states never process events."}}</script>
+            </section>
+          </section>
+
+          <section class="section">
+            <h2 id="finding-kinds">All 10 <code>FsmFindingKind</code> checks</h2>
+            <table class="spec-table">
+              <thead><tr><th><code>FsmFindingKind</code></th><th>What it catches</th></tr></thead>
+              <tbody>
+                <tr><td><code>Unhandled</code></td><td>A reachable non-final state accepts a trigger, but some valid guard assignment matches no rule. Reports the widest failing fact set and shortest reproducing path.</td></tr>
+                <tr><td><code>Impossible</code></td><td>A rule's guard conjunction cannot be satisfied (direct <code>[A, !A]</code> contradiction or violation of <code>exclusive</code>/<code>implies</code>/<code>oneOf</code> constraints).</td></tr>
+                <tr><td><code>Shadowed</code></td><td>Earlier rules already cover every valid guard assignment satisfying this transition — catching both single-row and multi-row/constraint shadowing (e.g., <code>[A]</code> + <code>[!A]</code> ahead of an unguarded row).</td></tr>
+                <tr><td><code>Empty</code></td><td>A transition specifies an empty trigger set <code>{}</code>.</td></tr>
+                <tr><td><code>Undeclared</code></td><td>A transition handles a trigger outside its source state's accepted contract (neither local nor ambient).</td></tr>
+                <tr><td><code>Unreachable</code></td><td>A state referenced by transitions, regions, effects, or trigger/ambient declarations has no path from <code>initial</code>.</td></tr>
+                <tr><td><code>FinalExit</code></td><td>A final state has an outgoing transition.</td></tr>
+                <tr><td><code>FinalTriggers</code></td><td>A final state declares local triggers.</td></tr>
+                <tr><td><code>Trap</code></td><td>When <code>final != {}</code>, a reachable non-final state has no local-trigger path to any final state.</td></tr>
+                <tr><td><code>DeadEnd</code></td><td>When <code>final == {}</code>, a reachable non-final state has no outgoing local-trigger transition.</td></tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="section">
+            <h2 id="where-verify-runs">Typed machines, models, and runtime constraint soundness</h2>
+            <table class="spec-table">
+              <thead><tr><th>Entry point</th><th>Scope</th></tr></thead>
+              <tbody>
+                <tr><td><code>machine name:</code> / <code>verified(m)</code></td><td>Compile-time verification on constant machines; any finding fails compilation with source line numbers and shortest paths.</td></tr>
+                <tr><td><code>m.verify()</code></td><td>Runtime verification on typed <code>FsmMachine[S, T, G, E]</code> (e.g., sweeping every parameter combination of a parameterized builder).</td></tr>
+                <tr><td><code>verify(model)</code> / <code>verify(toModel(product))</code></td><td>Runs all 10 checks directly on any type-erased <code>FsmModel</code> — including composed multi-machine <code>FsmProduct</code>s.</td></tr>
+                <tr><td>Debug runtime check in <code>resolve</code>/<code>step</code></td><td>Verifies that your live <code>holds</code> hook obeys every declared guard constraint (disable with <code>-d:fefsmNoConstraintCheck</code>; zero cost under <code>-d:release</code>).</td></tr>
+              </tbody>
+            </table>
+          </section>
+        </article>
+
+        <!-- ======================================================= EQUIVALENCE -->
+        <article class="page" id="page-equivalence" data-group="proofs" data-title="Equivalence & Coverage">
+          <header class="page-head">
+            <div class="kicker">Pillar III · Static Proofs &amp; Tooling</div>
+            <h1>Behavioral equivalence and transition coverage</h1>
+            <p class="lede">
+              Structural verification guarantees a table has no holes or traps. Behavioral equivalence proves a refactor preserves exact observable policy across every reachable input sequence, while <code>FsmCoverage</code> tracks which transition–trigger pairs your runtime tests actually fired.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="equiv-lab">Lockstep equivalence lab</h2>
+            <p>
+              Compare six refactored or subtly broken turnstiles against the original. <code>gate</code> (renamed states), <code>merged</code> (grouped arrows), and <code>paid</code> (extra internal state) are behaviorally identical; <code>silent</code>, <code>leaky</code>, <code>picky</code>, and <code>eager</code> return the shortest diverging trace immediately:
+            </p>
+            <section class="workbench" data-lab="equivalence" data-machine="turnstile">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">EQUIVALENCE CHECKER</span>
+                  <strong>Turnstile vs variant</strong>
+                  <span class="wb-hint">Select a variant, step both machines in lockstep, and inspect the exact counterexample returned by <code>equivalent</code>.</span>
+                </div>
+              </div>
+              <snippet file="docs/gen/gequiv.nim" from="machine gate:" to="triggers Open, {Coin, Push}" machine="gate" variant="gate" />
+              <snippet file="docs/gen/gequiv.nim" from="machine merged:" to="triggers Unlocked, {Coin, Push}" machine="merged" variant="merged" hidden />
+              <snippet file="docs/gen/gequiv.nim" from="machine paid:" to="triggers Paid, {Coin, Push}" machine="paid" variant="paid" hidden />
+              <snippet file="docs/gen/gequiv.nim" from="machine silent:" to="triggers Unlocked, {Coin, Push}" machine="silent" variant="silent" hidden />
+              <snippet file="docs/gen/gequiv.nim" from="machine leaky:" to="triggers Unlocked, {Coin, Push}" machine="leaky" variant="leaky" hidden />
+              <snippet file="docs/gen/gequiv.nim" from="machine picky:" to="triggers Unlocked, {Push}" machine="picky" variant="picky" hidden />
+              <snippet file="docs/gen/gequiv.nim" from="machine eager:" to="triggers Unlocked, {Coin, Push}" machine="eager" variant="eager" hidden />
+            </section>
+            <div class="two-col">
+              <div class="concept-box">
+                <h3>Default vs <code>strict = true</code></h3>
+                <p>
+                  Default mode compares accepted trigger unions and unordered effect sets (ideal when proving a multi-machine <code>FsmProduct</code> matches a monolithic spec). Strict mode enforces exact ordered effect sequences with multiplicity, distinguishes internal transitions from self-loops, and separates local vs ambient triggers.
+                </p>
+              </div>
+              <div class="concept-box">
+                <h3><code>FsmNameView</code> projections</h3>
+                <p>
+                  Use <code>withoutParts()</code> to strip component prefixes (<code>worker.SendReply → SendReply</code>) or <code>withoutParts(["logger"])</code> to hide auxiliary instrumentation effects. Views that collapse two distinct triggers in the same state or two guards on the same transition are rejected immediately.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="section">
+            <h2 id="coverage-lab">Transition–trigger coverage</h2>
+            <p>
+              Initialize a tracker with <code>initCoverage(m)</code>, pass every <code>FsmFiredTransition</code> returned by <code>step</code> into <code>cover.record(fired)</code>, merge tables across test cases with <code>cover.merge(other)</code>, and summarize with <code>cover.hitCount(m)</code>, <code>cover.missedCount(m)</code>, <code>cover.totalTransitions(m)</code>, and <code>cover.summary(m)</code>. <code>cover.missed(m)</code> reports every individual trigger inside braced sets (such as <code>{Timeout, ServerError}</code>) that never executed:
+            </p>
+            <section class="workbench" data-lab="coverage" data-machine="fetch">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">COVERAGE TRACKER</span>
+                  <strong>Cover every transition–trigger pair</strong>
+                  <span class="wb-hint">Step through fetch and toggle <code>CanRetry</code> to cover both Timeout branches; Reset keeps recorded coverage.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e04_async.nim" from="machine fetch:" to="triggers Backoff, {Tick}" machine="fetch" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+          </section>
+        </article>
+
+        <!-- ======================================================= COMPOSITION -->
+        <article class="page" id="page-composition" data-group="proofs" data-title="Multi-Machine Composition">
+          <header class="page-head">
+            <div class="kicker">Pillar III · Static Proofs &amp; Tooling</div>
+            <h1>Multi-machine composition and cascades</h1>
+            <p class="lede">
+              Model orthogonal or coupled subsystems as small, independently verified machines wired together in a <code>FsmCircuit</code>. Offline <code>compose(circuit)</code> computes the exact reachable product over FIFO cascades, propagates guard constraints, verifies with <code>verify(toModel(product))</code>, and matches live Chronos <code>FsmScheduler</code> execution step for step.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="compose-workbench">Interactive client–worker composition workbench</h2>
+            <p>
+              In <code>examples/e09_compose.nim</code>, <code>client.SendReq</code> wires to <code>worker.Req</code> and <code>worker.SendReply</code> wires back to <code>client.Reply</code>. When <code>worker.Cached</code> holds, a single <code>client.Submit</code> cascades straight through both machines into <code>(Done, Done)</code>; on a cache miss it settles in <code>(Waiting, Busy)</code> until <code>worker.Complete</code> finishes the second cascade:
+            </p>
+            <section class="workbench" data-lab="composition" data-machine="compose-product">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">COMPOSED CIRCUIT</span>
+                  <strong>client × worker → Product</strong>
+                  <span class="wb-hint">Toggle <code>worker.Cached</code> and step the composed product below. Component diagrams highlight each machine's live sub-state in lockstep.</span>
+                </div>
+              </div>
+            </section>
+            <div class="code-pair">
+              <snippet file="examples/e09_compose.nim" from="let circuit = FsmCircuit(" to=")" machine="compose-client compose-worker" />
+              <output-snippet example="e09_compose" from="-- composed product" to="@[&quot;client.SendReq&quot;, &quot;worker.StartWork&quot;, &quot;worker.SendReply&quot;, &quot;client.RecordReply&quot;]" />
+            </div>
+            <details class="fold">
+              <summary>Full client, worker, and live <code>FsmScheduler</code> cascade source (<code>examples/e09_compose.nim</code>)</summary>
+              <snippet file="examples/e09_compose.nim" from="machine client:" to="doAssert verify(toModel(product)).len == 0" machine="compose-client compose-worker" />
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="compose-findings">Composition findings &amp; product verification</h2>
+            <table class="spec-table">
+              <thead><tr><th>Finding / Check</th><th>What it catches</th></tr></thead>
+              <tbody>
+                <tr><td><code>Incompatible</code></td><td>A wired effect delivers a trigger to a target part in a state where no transition matches under some valid guard assignment.</td></tr>
+                <tr><td><code>Livelock</code></td><td>Wired effects form a feedback cycle or exceed <code>FsmMaxCascadeSteps</code> (512), reporting the guard assignment that triggers the loop.</td></tr>
+                <tr><td><code>TooManySteps</code></td><td>One part evaluates guards in more steps of a single cascade than <code>circuit.occurrences</code> allocates.</td></tr>
+                <tr><td><code>GuardedStart</code></td><td>A startup cascade hits a guarded transition (start arrows are unguarded).</td></tr>
+                <tr><td><code>verify(toModel(product))</code></td><td>Runs all 10 structural verification checks on the composed product model (catching product-level <code>Trap</code>, <code>DeadEnd</code>, or <code>Unhandled</code> bugs; note that if <code>finalParts</code> is non-empty yet zero final product states are reachable, use <code>traps(product)</code>).</td></tr>
+                <tr><td><code>traps(product)</code> / <code>deadEnds(product)</code></td><td><code>traps</code> detects product states that cannot reach all final parts via local triggers (even when zero final product states are reachable; empty if no part has final states). <code>deadEnds</code> finds any reached non-final state with no local transition.</td></tr>
+              </tbody>
+            </table>
+          </section>
+        </article>
+
+        <!-- ======================================================= DELIVERY -->
+        <article class="page" id="page-delivery" data-group="proofs" data-title="Case Study: Message Delivery">
+          <header class="page-head">
+            <div class="kicker">Pillar III · Real-World Case Study</div>
+            <h1>Case study: message delivery with regions</h1>
+            <p class="lede">
+              Modeled after <a href="https://github.com/logos-messaging/logos-delivery/pull/4791"><code>logos-delivery</code> PR 4791</a>, <code>examples/e05_delivery.nim</code> publishes a message across transports, waits for Store confirmation inside <code>region waiting</code>, handles proof refreshes and resends with a region-scoped deadline, and proves strict equivalence against a 4-machine decomposition across 26 configurations.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="delivery-stepper">Interactive delivery machine</h2>
+            <p>
+              <code>region waiting = {AwaitingStore, StoreResend}</code> runs <code>StartStoreWait</code> once on entry and arms <code>at waiting, t.storeBy, StoreWindowElapsed</code>. Polling misses and resends cycle inside <code>waiting</code> without resetting the Store deadline or requiring boolean flags in the context:
+            </p>
+            <section class="workbench" data-lab="stepper" data-machine="send">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">DELIVERY MACHINE</span>
+                  <strong>send (with region waiting)</strong>
+                  <span class="wb-hint">Enable <code>Reliable</code> and <code>CanResend</code>, send Started → Published → StoreMissed → ProofRejected to trace the resend policy.</span>
+                </div>
+              </div>
+              <div class="wb-split">
+                <div class="wb-pane wb-code">
+                  <snippet file="examples/e05_delivery.nim" from="machine send:" to="triggers StoreResend, pushReplies + {AttemptTimedOut, StoreReported, StoreWindowElapsed}" machine="send" class="tall-code" />
+                </div>
+                <div class="wb-pane wb-stage"></div>
+              </div>
+            </section>
+            <details class="fold">
+              <summary>Read the TCP driver and region-timer implementation (<code>examples/e05_delivery.nim</code>)</summary>
+              <snippet file="examples/e05_delivery.nim" from="drive send(t: Task):" to="t.storeBy = Moment.fromNow(t.storeLeft)" to-after="onResume:" machine="send" />
+              <output-snippet example="e05_delivery" from="visits: Admission" to="events: propagated, sent, finish" />
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="delivery-proof">Catching a subtle policy regression via equivalence</h2>
+            <p>
+              Changing <code>StoreResend -- ProofRejected</code> to abort into <code>NotPropagated</code> leaves the graph structurally valid (<code>verify</code> reports 0 findings), yet drops messages whose original copy still lands in Store. <code>equivalent(..., strict = true)</code> catches the exact 4-step counterexample with zero mocks:
+            </p>
+            <snippet file="tests/test_send.nim" from="test &quot;policy change is caught by equivalence even when structure stays valid&quot;:" to="&quot;Finish&quot; in diff.get()" machine="send" />
+          </section>
+
+          <section class="section">
+            <h2 id="delivery-configs">26 verified delivery configurations</h2>
+            <p>
+              Explore all 26 valid combinations of anonymity level, transport sets, and resend mode from <code>tests/delivery/delivery_machine.nim</code> — each also proven equivalent to a 4-machine composed circuit in <code>tests/test_send_composition.nim</code>:
+            </p>
+            <section class="workbench" data-lab="configurations">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">26 CONFIGURATIONS</span>
+                  <strong>Delivery policy matrix</strong>
+                  <span class="wb-hint">Toggle anonymity level, transports, and resend to inspect each generated graph and verification count.</span>
+                </div>
+              </div>
+            </section>
+          </section>
+        </article>
+
+        <!-- ======================================================= RENDERING -->
+        <article class="page" id="page-rendering" data-group="proofs" data-title="Rendering, Diffs & Benchmarks">
+          <header class="page-head">
+            <div class="kicker">Pillar III · Tooling &amp; Performance</div>
+            <h1>Rendering, diffs, and step latency</h1>
+            <p class="lede">
+              Every <code>FsmMachine</code> exports directly to canonical round-trippable arrow text (<code>$m</code>), minimal line diffs (<code>diff</code>), Mermaid <code>stateDiagram-v2</code> (with nested region containers), and Graphviz DOT — while executing at single-digit nanoseconds per step.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="output-views">Interactive output views</h2>
+            <section class="workbench" data-lab="views" data-machine="fetch-full">
+              <div class="wb-bar">
+                <div class="wb-title">
+                  <span class="wb-tag">EXPORT FORMATS</span>
+                  <strong>fetch(cache = true, retry = true)</strong>
+                  <span class="wb-hint">Switch between the interactive SVG graph, canonical arrow text, Mermaid, and Graphviz DOT exports.</span>
+                </div>
+              </div>
+            </section>
+            <details class="fold">
+              <summary>Nested laminar region export in Mermaid (<code>examples/e08_regions_constraints.nim</code>)</summary>
+              <output-snippet example="e08_regions_constraints" from="stateDiagram-v2" to="Done --> [*]" />
+            </details>
+          </section>
+
+          <section class="section">
+            <h2 id="benchmarks">Release step latency benchmark</h2>
+            <p>
+              <code>nimble bench</code> verifies identical behavior for every <code>(state, trigger, guard)</code> combination before timing 20 million steps in a <code>-d:release</code> build. <code>step</code> performs zero heap allocations, caches guards lazily, and compiles out debug constraint assertions completely:
+            </p>
+            <table class="spec-table">
+              <thead><tr><th>Implementation</th><th>Latency (Nim 2.2.6, <code>-d:release</code>)</th><th>Heap allocations / step</th></tr></thead>
+              <tbody>
+                <tr><td>Hand-written <code>case</code></td><td>~2.1 ns/step</td><td>0</td></tr>
+                <tr><td><code>fefsm.step</code></td><td>~5.4 ns/step</td><td>0</td></tr>
+              </tbody>
+            </table>
+          </section>
+        </article>
+
+        <!-- ======================================================= REFERENCE -->
+        <article class="page" id="page-reference" data-group="reference" data-title="API Reference & Limits">
+          <header class="page-head">
+            <div class="kicker">Reference · Generated via nim jsondoc</div>
+            <h1>API reference and limits</h1>
+            <p class="lede">
+              Live symbol index generated directly from all 11 modules of <code>fefsm</code>. Filter by name or signature, or press <kbd>Ctrl K</kbd> anywhere on the site to jump straight to any symbol.
+            </p>
+          </header>
+
+          <section class="section">
+            <h2 id="modules">Module overview</h2>
+            <table class="spec-table">
+              <thead><tr><th>Module</th><th>Responsibility</th></tr></thead>
+              <tbody>
+                <tr><td><code>fefsm</code></td><td>Umbrella re-export of the 9 core non-async modules below (explicitly import <code>fefsm/fsm_composition</code> and <code>fefsm/fsm_driver</code> as needed).</td></tr>
+                <tr><td><code>fefsm/fsm_core</code></td><td><code>FsmMachine[S, T, G, E]</code>, <code>FsmSharedMachine</code>, laminar <code>FsmRegion</code>, guard constraints, <code>start</code>, <code>step</code>, <code>resolve</code> (ref &amp; <code>var</code> contexts).</td></tr>
+                <tr><td><code>fefsm/fsm_uml</code></td><td>Arrow notation (<code>--</code>, <code>--&gt;</code>, <code>/</code>, <code>!</code>, bare <code>/ Effect</code> shorthand), <code>notation</code>, <code>build</code>, <code>verified</code>, <code>addText</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_declaration</code></td><td><code>machine</code> macro for verified fixed machines and parameterized builders.</td></tr>
+                <tr><td><code>fefsm/fsm_implementation</code></td><td>Pure <code>implement</code> macro (supporting <code>ref</code> and <code>var</code> contexts) and compile-time binding validators.</td></tr>
+                <tr><td><code>fefsm/fsm_verification</code></td><td>Static verifier for both typed <code>FsmMachine</code> and type-erased <code>FsmModel</code>/<code>FsmProduct</code> (10 finding kinds, <code>path</code>, <code>reachable</code>, <code>targets</code>).</td></tr>
+                <tr><td><code>fefsm/fsm_render</code></td><td>Canonical arrow text (<code>$</code>, <code>lines</code>), <code>diff</code>, nested-region <code>toMermaid</code>, and <code>toDot</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_coverage</code></td><td>Runtime transition–trigger coverage tracking (<code>FsmCoverage</code>, <code>initCoverage</code>, <code>record</code>, <code>merge</code>, <code>missed</code>, <code>hitCount</code>, <code>missedCount</code>, <code>totalTransitions</code>, <code>summary</code>).</td></tr>
+                <tr><td><code>fefsm/fsm_equivalence</code></td><td>Behavioral equivalence checker (<code>equivalent</code> default &amp; <code>strict</code>, <code>FsmNameView</code> projections).</td></tr>
+                <tr><td><code>fefsm/fsm_erasure</code></td><td>Type-erased <code>FsmModel</code>, word-level <code>FsmBits</code>, <code>toModel</code>, <code>validateModel</code>, <code>stepEffects</code>, and constraint solver.</td></tr>
+                <tr><td><code>fefsm/fsm_composition</code></td><td><em>(Explicit import)</em> Multi-machine <code>FsmCircuit</code>, <code>FsmWire</code>, <code>FsmProduct</code>, <code>compose</code>, <code>toModel</code>, <code>traps</code>, <code>deadEnds</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_driver</code></td><td><em>(Explicit import, requires Chronos)</em> Optional Chronos <code>FsmDriver</code>, <code>FsmScheduler</code>, <code>FsmHandoffMode</code>, state &amp; region timers, bounded <code>stop(grace)</code>/<code>beginStop</code>/<code>pruneEnding</code>, and <code>drive</code> macro.</td></tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="section">
+            <h2 id="limits">Architectural limits</h2>
+            <ul class="clean-list">
+              <li>Enum parameters <code>S</code>, <code>T</code>, <code>G</code>, <code>E</code> must be contiguous 0-based enums fitting in Nim <code>set[T]</code> (up to 65,536 values). Verification enumerates valid subsets of up to <code>FsmMaxCandidateGuards = 16</code> distinct guards referenced on a single <code>(state, trigger)</code> pair.</li>
+              <li>Synchronous hooks (<code>holds</code>, <code>runEffect</code>, <code>unhandled</code>) must be <code>{.raises: [].}</code>. Perform async I/O inside Chronos activities or your own loop around <code>step</code>.</li>
+              <li>Regions form a laminar containment forest (disjoint or strictly nested; partial overlaps rejected), normalized outer-to-inner on entry and inner-to-outer on exit. Orthogonal parallel regions are modeled as independent machines wired via <code>compose</code> and <code>FsmScheduler</code>.</li>
+              <li><code>machine</code>, <code>implement</code>, and <code>drive</code> blocks must be declared at module top level so exported types and procs receive clean module scope.</li>
+              <li><code>fefsm/fsm_driver</code> requires Chronos (<code>chronos &gt;= 4.4.0</code>), <code>{.gcsafe.}</code> callbacks, and a reference/handle context (not <code>var</code>); import the full module (or also <code>import chronos</code>). Core <code>fefsm</code> has zero external dependencies and supports stack-allocated <code>var</code> value contexts.</li>
+            </ul>
+          </section>
+
+          <section class="section">
+            <h2 id="symbol-index">Symbol index</h2>
+            <div data-lab="reference"></div>
+          </section>
+        </article>
+      </main>
+    </div>
+
+    <div class="cmd-backdrop" id="cmd-modal" hidden>
+      <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="Jump to section or symbol">
+        <div class="cmd-input-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
+            <line x1="10.8" y1="10.8" x2="14.2" y2="14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <input id="cmd-input" type="search" placeholder="Search pages, headings, or API symbols…" autocomplete="off" />
+          <kbd>Esc</kbd>
+        </div>
+        <ul class="cmd-results" id="cmd-results"></ul>
+      </div>
+    </div>
+
+    <script src="assets/data.js"></script>
+    <script src="assets/sim.js"></script>
+    <script src="assets/site.js"></script>
+  </body>
+</html>

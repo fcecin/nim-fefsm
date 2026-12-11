@@ -1,0 +1,97 @@
+## Chronos driver running a fetch with timeouts, retries, stop/resume, and
+## dropped events after completion.
+
+import fefsm, fefsm/fsm_driver
+
+machine fetch:
+  initial Idle
+  final {Done, Failed}
+  ambient Begin
+  effects CountRetry
+
+  {Idle, Asking, Backoff} -- Begin --> Asking
+  Asking -- Got --> Done
+  Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Asking -- Timeout --> Failed
+  Backoff -- Tick --> Asking
+
+  triggers Idle, {Begin}
+  triggers Asking, {Got, Timeout}
+  triggers Backoff, {Tick}
+
+type
+  Answer = enum
+    Fast ## Answers immediately.
+    Slow ## Waits until cancelled by a timeout or stop.
+
+  Job = ref object
+    answers: seq[Answer]
+    asked, retries: int
+    retryLimit: int = 2
+    start: Moment
+    events: seq[(Duration, string)]
+
+proc note(job: Job, text: string) =
+  job.events.add((Moment.now() - job.start, text))
+
+proc ask(job: Job): Future[FetchTrigger] {.async: (raises: [CancelledError]).} =
+  let n = job.asked
+  inc job.asked
+  job.note("activity " & $n & " asks the server")
+  if job.answers[n] == Slow:
+    try:
+      await Future[void].Raising([CancelledError]).init("the server")
+    except CancelledError as e:
+      job.note("driver cancels activity " & $n)
+      raise e
+  job.note("activity " & $n & " receives answer")
+  return Got
+
+drive fetch(job: Job):
+  guard CanRetry = job.retries < job.retryLimit
+  effect CountRetry = inc job.retries
+  activity Asking = job.ask()
+  after Asking, 60.milliseconds, Timeout
+  after Backoff, 30.milliseconds, Tick
+  onStep fired = job.note($fired)
+  onStop = job.note("driver stops in " & $driver.state)
+
+proc run(answers: seq[Answer], retryLimit = 2): Future[Job] {.async.} =
+  let job = Job(answers: answers, retryLimit: retryLimit, start: Moment.now())
+  let d = newFetch(job)
+  d.start(Begin)
+  await d.waitFinal()
+  job
+
+proc stopAndStart(): Future[Job] {.async.} =
+  let job = Job(answers: @[Slow, Fast], start: Moment.now())
+  let d = newFetch(job)
+  d.start(Begin)
+  await d.stop()
+  await sleepAsync(10.milliseconds)
+  d.start(Begin)
+  await d.waitFinal()
+  job
+
+proc afterTheEnd(): Future[Job] {.async.} =
+  let job = Job(answers: @[Fast], start: Moment.now())
+  let d = newFetch(job)
+  d.start(Begin)
+  await d.waitFinal()
+  d.post(Begin)
+  job.note("driver dropped " & $d.dropped & " event")
+  job
+
+proc runs(): Future[seq[(string, Job)]] {.async.} =
+  result.add(("fast answer", await run(@[Fast])))
+  result.add(("slow answer, then fast", await run(@[Slow, Fast])))
+  result.add(("retries exhausted", await run(@[Slow, Slow, Slow])))
+  result.add(("one retry, no answer", await run(@[Slow, Slow, Slow], retryLimit = 1)))
+  result.add(("stop and restart", await stopAndStart()))
+  result.add(("event after completion", await afterTheEnd()))
+
+when isMainModule:
+  for (name, job) in waitFor runs():
+    echo "-- ", name
+    for (_, text) in job.events:
+      echo text

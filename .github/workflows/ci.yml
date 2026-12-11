@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core-zero-deps:
+    name: Core (zero external deps, ${{ matrix.mm }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Run core suites without Chronos installed
+        run: |
+          mkdir -p build
+          for t in tests/test_*.nim; do
+            case "$t" in
+              *test_driver*|*test_differential*|*test_implement*|*test_internal*|*test_machine_errors*|*test_names*|*test_selective_import*|*test_send.nim) continue ;;
+            esac
+            echo "=== $t (${{ matrix.mm }}) ==="
+            nim c -r --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
+          done
+          echo "=== core examples (no chronos) ==="
+          for ex in e01_turnstile e02_door e03_config e04_async e08_regions_constraints; do
+            nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
+            "build/$ex" > "build/$ex.out"
+            diff -u "examples/expected/$ex.txt" "build/$ex.out"
+          done
+
+  full-suite:
+    name: Full suite + Chronos driver (${{ matrix.mm }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install optional Chronos driver dependency
+        run: nimble install -y "chronos@>=4.4.0"
+      - name: Run all tests
+        run: |
+          mkdir -p build
+          for t in tests/test_*.nim; do
+            echo "=== $t (${{ matrix.mm }}) ==="
+            nim c -r --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
+          done
+      - name: Run all examples
+        run: |
+          mkdir -p build
+          for ex in examples/e*.nim; do
+            base=$(basename "$ex" .nim)
+            nim c --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$ex"
+            "build/$base" > "build/$base.out"
+            diff -u "examples/expected/$base.txt" "build/$base.out"
+          done
+      - name: Run release benchmark
+        if: matrix.mm == 'orc'
+        run: nimble bench

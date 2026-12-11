@@ -1,0 +1,34 @@
+-- machine with cache and retries
+Idle -- Start --> Cache
+Cache -- Start --> Cache
+Cache -- Hit --> Done
+Cache -- Miss --> Fetch
+Fetch -- Start --> Cache
+Fetch -- Got / {Store} --> Done
+Fetch -- {Timeout, ServerError}[CanRetry] / {CountRetry} --> Backoff
+Fetch -- {Timeout, ServerError} --> Failed
+Backoff -- Start --> Cache
+Backoff -- Tick --> Fetch
+-- diff from plain fetch
+- Idle -- Start --> Fetch
+- Fetch -- Start --> Fetch
++ Idle -- Start --> Cache
++ Cache -- Start --> Cache
++ Cache -- Hit --> Done
++ Cache -- Miss --> Fetch
++ Fetch -- Start --> Cache
++ Fetch -- {Timeout, ServerError}[CanRetry] / {CountRetry} --> Backoff
++ Backoff -- Start --> Cache
++ Backoff -- Tick --> Fetch
+-- diagram (ambient restarts hidden except where local)
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Cache : Start
+  Cache --> Done : Hit
+  Cache --> Fetch : Miss
+  Fetch --> Done : Got / Store
+  Fetch --> Backoff : Timeout, ServerError [CanRetry] / CountRetry
+  Fetch --> Failed : Timeout, ServerError
+  Backoff --> Fetch : Tick
+  Done --> [*]
+  Failed --> [*]
