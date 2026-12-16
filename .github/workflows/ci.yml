@@ -11,49 +11,124 @@ permissions:
 
 jobs:
   core-zero-deps:
-    name: Core (zero external deps, ${{ matrix.mm }})
-    runs-on: ubuntu-latest
+    name: Core zero-deps (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        mm: [orc, arc]
+        include:
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: arc
+          - os: ubuntu-latest
+            nim: "2.2.0"
+            mm: orc
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
     steps:
       - uses: actions/checkout@v7
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: "2.2.6"
+          nim-version: ${{ matrix.nim }}
       - name: Run core suites without Chronos installed
+        shell: bash
         run: |
           mkdir -p build
           for t in tests/test_*.nim; do
             case "$t" in
-              *test_driver*|*test_differential*|*test_implement*|*test_internal*|*test_machine_errors*|*test_names*|*test_selective_import*|*test_send.nim) continue ;;
+              *test_driver*|*test_differential*|*test_send.nim) continue ;;
             esac
-            echo "=== $t (${{ matrix.mm }}) ==="
-            nim c -r --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
+            echo "=== $t (${{ matrix.mm }}, zero-deps) ==="
+            nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
           echo "=== core examples (no chronos) ==="
           for ex in e01_turnstile e02_door e03_config e04_async e08_regions_constraints; do
             nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
-            "build/$ex" > "build/$ex.out"
-            diff -u "examples/expected/$ex.txt" "build/$ex.out"
+            "build/$ex" | tr -d '\r' > "build/$ex.out"
+            tr -d '\r' < "examples/expected/$ex.txt" > "build/$ex.exp"
+            diff -u "build/$ex.exp" "build/$ex.out"
           done
+      - name: Verify nimble install as external consumer
+        if: matrix.os == 'ubuntu-latest' && matrix.mm == 'orc' && matrix.nim == '2.2.6'
+        shell: bash
+        run: |
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          nimble install -y --nimbleDir:"$TMPDIR/nimble"
+          cat > "$TMPDIR/consumer.nim" <<'EOF'
+          import fefsm, fefsm/fsm_composition, fefsm/fsm_scheduler
+
+          machine gate:
+            initial Closed
+            final Done
+            ambient Reset
+            Closed -- Open --> OpenState
+            OpenState -- Finish --> Done
+            OpenState -- Reset --> Closed
+            triggers Closed, Open
+            triggers OpenState, Finish
+            ambient Closed, {}
+
+          doAssert gate.verify().len == 0
+          let s = FsmScheduler.new()
+          var ran = 0
+          s.cascade:
+            inc ran
+          doAssert ran == 1
+          let p = compose(FsmCircuit(names: @["g"], parts: @[toModel(gate)]))
+          doAssert p.findings.len == 0
+          EOF
+          PKG=$(ls -d "$TMPDIR"/nimble/pkgs*/fefsm-* | head -n 1)
+          (cd "$TMPDIR" && nim c -r --noNimblePath --path:"$PKG" --hints:off --outdir:"$TMPDIR" consumer.nim)
 
   full-suite:
-    name: Full suite + Chronos driver (${{ matrix.mm }})
-    runs-on: ubuntu-latest
+    name: Full suite + Chronos (${{ matrix.os }}, ${{ matrix.mm }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        mm: [orc, arc]
+        include:
+          - os: ubuntu-latest
+            mm: orc
+          - os: ubuntu-latest
+            mm: arc
+          - os: macos-latest
+            mm: orc
+          - os: windows-latest
+            mm: orc
     steps:
       - uses: actions/checkout@v7
       - uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: "2.2.6"
+      - name: Run core suites without Chronos installed (macOS)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          mkdir -p build
+          for t in tests/test_*.nim; do
+            case "$t" in
+              *test_driver*|*test_differential*|*test_send.nim) continue ;;
+            esac
+            echo "=== $t (${{ matrix.mm }}, zero-deps) ==="
+            nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
+          done
+          echo "=== core examples (no chronos) ==="
+          for ex in e01_turnstile e02_door e03_config e04_async e08_regions_constraints; do
+            nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
+            "build/$ex" | tr -d '\r' > "build/$ex.out"
+            tr -d '\r' < "examples/expected/$ex.txt" > "build/$ex.exp"
+            diff -u "build/$ex.exp" "build/$ex.out"
+          done
       - name: Install optional Chronos driver dependency
+        shell: bash
         run: nimble install -y "chronos@>=4.4.0"
       - name: Run all tests
+        shell: bash
         run: |
           mkdir -p build
           for t in tests/test_*.nim; do
@@ -61,14 +136,16 @@ jobs:
             nim c -r --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
       - name: Run all examples
+        shell: bash
         run: |
           mkdir -p build
           for ex in examples/e*.nim; do
             base=$(basename "$ex" .nim)
             nim c --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$ex"
-            "build/$base" > "build/$base.out"
-            diff -u "examples/expected/$base.txt" "build/$base.out"
+            "build/$base" | tr -d '\r' > "build/$base.out"
+            tr -d '\r' < "examples/expected/$base.txt" > "build/$base.exp"
+            diff -u "build/$base.exp" "build/$base.out"
           done
       - name: Run release benchmark
-        if: matrix.mm == 'orc'
+        if: matrix.os == 'ubuntu-latest' && matrix.mm == 'orc'
         run: nimble bench

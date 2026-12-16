@@ -132,3 +132,35 @@ suite "Erasure and FsmModel":
       b.isEmpty
       b == FsmBits()
       hash(b) == hash(FsmBits())
+
+  test "validateModel rejects out-of-range declared, ambientDeclared, partsStepped, and missing guardPart":
+    # Regression: validateModel previously did not range-check `declared`, `ambientDeclared`,
+    # or per-transition `partsStepped`, and did not enforce that models carrying `triggerPart`
+    # provenance alongside guards also supply `guardPart`, allowing malformed manual FsmModels
+    # to crash downstream in verify/equivalent/compose.
+    let m = M.build(initial = Idle, final = {Done}):
+      Idle -- Go[G1] --> Done
+      Idle -- Go[!G1] --> Done
+      triggers Idle, Go
+    let base = toModel(m)
+
+    var badDeclared = base
+    badDeclared.declared.incl(99)
+    expect AssertionDefect:
+      validateModel(badDeclared)
+
+    var badAmbDecl = base
+    badAmbDecl.ambientDeclared.incl(99)
+    expect AssertionDefect:
+      validateModel(badAmbDecl)
+
+    var badPartsStepped = base
+    badPartsStepped.transitions[0][0].partsStepped = toBits([70_000])
+    expect AssertionDefect:
+      validateModel(badPartsStepped)
+
+    var badGuardPart = base
+    badGuardPart.triggerPart = @[0, 0, 0]
+    badGuardPart.guardPart = @[]
+    expect AssertionDefect:
+      validateModel(badGuardPart)

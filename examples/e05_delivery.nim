@@ -5,7 +5,7 @@
 ## without boolean flags in the context.
 
 import std/strutils
-import fefsm, fefsm/fsm_driver
+import chronos, fefsm, fefsm/fsm_driver
 
 machine send:
   initial Initial
@@ -153,12 +153,12 @@ drive send(t: Task):
   onStep fired:
     t.visits.add(fired.target)
 
-  onStop:
-    if driver.state in waiting:
+  onStop st:
+    if st in waiting:
       t.storeLeft = max(ZeroDuration, t.storeBy - Moment.now())
 
-  onResume:
-    if driver.state in waiting:
+  onResume st:
+    if st in waiting:
       t.storeBy = Moment.fromNow(t.storeLeft)
 
 proc serve(s: StreamServer) {.async.} =

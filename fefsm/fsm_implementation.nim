@@ -17,27 +17,11 @@
 import std/macros
 import ./private/[hookgen, parts]
 
-macro fefsmRefuse*(problem: static string, place: untyped) =
-  if problem.len > 0:
-    error(problem, place)
-
-macro fefsmNoValue*(code: typed): untyped =
-  if code.typeKind != ntyVoid:
-    let place = newLit(0)
-    place.copyLineInfo(lastExpression(code))
-    let chkBlock = nnkBlockStmt.newTree(
-      newEmptyNode(),
-      newStmtList(code.copyNimTree, nnkDiscardStmt.newTree(newEmptyNode())),
-    )
-    return nnkWhenStmt.newTree(
-      nnkElifBranch.newTree(newCall(bindSym"compiles", chkBlock), code),
-      nnkElse.newTree(newCall(bindSym"fefsmRefuse", newLit(unhandledValueText), place)),
-    )
-  code
-
 template fefsmCheckBinding*(problem: string, place: untyped) =
   ## Fails compilation at `place` if `problem` is non-empty and statically
   ## evaluable; otherwise raises `AssertionDefect` at runtime initialization.
+  ## Kept exported as a macro-authoring helper for downstream libraries built on
+  ## `fefsm` (filtered from end-user API docs).
   when compiles(static(problem)):
     fefsmRefuse(problem, place)
   else:

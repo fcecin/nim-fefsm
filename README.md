@@ -73,7 +73,7 @@ nimble install https://github.com/fcecin/nim-fefsm
 Or add to your `.nimble` file:
 
 ```nimble
-requires "https://github.com/fcecin/nim-fefsm >= 1.0.0"
+requires "https://github.com/fcecin/nim-fefsm >= 1.1.0"
 ```
 
 To use the optional Chronos async driver (`import fefsm/fsm_driver`), add `requires "chronos >= 4.4.0"` to your application's `.nimble` file (or run `nimble install "chronos@>=4.4.0"`).
@@ -159,7 +159,7 @@ stateDiagram-v2
 A `FsmMachine` is a passive transition table — it owns no event loop, timer, or async task. You drive it in one of two ways:
 
 1. **Roll your own driver loop (`implement` + `step`):** Drive the machine synchronously, in a game/actor loop, or with `std/asyncdispatch` ([examples/e04_async.nim](examples/e04_async.nim)). Core `fefsm` has zero Chronos dependency, works with stack-allocated `var` value contexts, and requires no `{.gcsafe.}` annotations.
-2. **Use the Chronos `FsmDriver` (`fefsm/fsm_driver`):** When async activities, timeouts, cancellation races, pause/resume/restore, or coupled machines run on Chronos, `drive` compiles hooks, per-state activities, state/region timers, and observers into an exported `proc newFoo*(...)` backed by a zero-copy `FsmSharedMachine` (preserving cross-module encapsulation and safe across threads under `--threads:on`).
+2. **Use the Chronos `FsmDriver` (`fefsm/fsm_driver`):** When async activities, timeouts, cancellation races, pause/resume/restore, or coupled machines run on Chronos, `drive` compiles hooks, per-state activities, state/region timers, and observers into an exported `proc newFoo*(...)` (plus `FooDriver*` / `FooFired*` type aliases when not already declared in scope) backed by a zero-copy `FsmSharedMachine` (preserving cross-module encapsulation and safe across threads under `--threads:on`).
 
 From [examples/e06_driver.nim](examples/e06_driver.nim):
 
@@ -171,7 +171,7 @@ drive fetch(job: Job):
   after Asking, 60.milliseconds, Timeout
   after Backoff, 30.milliseconds, Tick
   onStep fired = job.note($fired)
-  onStop = job.note("driver stops in " & $driver.state)
+  onStop st = job.note("driver stops in " & $st)
 ```
 
 Timed-out attempt 0 is cancelled cleanly before retry 1 succeeds:
@@ -235,7 +235,7 @@ let circuit = FsmCircuit(
 
 ## Modules
 
-Importing `fefsm` re-exports the 9 core modules below (keeping Chronos and multi-machine composition opt-in via explicit `import fefsm/fsm_driver` and `import fefsm/fsm_composition`):
+Importing `fefsm` re-exports the 9 core modules below (keeping the pure scheduler handle, multi-machine composition, and optional Chronos driver opt-in via explicit `import fefsm/fsm_scheduler`, `import fefsm/fsm_composition`, and `import fefsm/fsm_driver`):
 
 | Module | Responsibility |
 | --- | --- |
@@ -250,6 +250,7 @@ Importing `fefsm` re-exports the 9 core modules below (keeping Chronos and multi
 | [fefsm/fsm_equivalence.nim](fefsm/fsm_equivalence.nim) | Behavioral equivalence (`equivalent`, `FsmNameView`, default & `strict` modes). |
 | [fefsm/fsm_erasure.nim](fefsm/fsm_erasure.nim) | Type-erased `FsmModel`, word-level `FsmBits`, `toModel`, `validateModel`, `stepEffects`, constraint solver. |
 | [fefsm/fsm_composition.nim](fefsm/fsm_composition.nim) | *(Explicit import)* Multi-machine `FsmCircuit`, `FsmWire`, `FsmProduct`, `compose`, `toModel`, `traps`, `deadEnds`. |
+| [fefsm/fsm_scheduler.nim](fefsm/fsm_scheduler.nim) | *(Explicit import, zero external deps)* Pure-Nim `FsmScheduler` handle and `cascade` boundary helper (also re-exported by `fefsm/fsm_driver`). |
 | [fefsm/fsm_driver.nim](fefsm/fsm_driver.nim) | *(Explicit import, requires Chronos)* Optional Chronos `FsmDriver`, `FsmScheduler`, `FsmHandoffMode`, state/region timers, bounded `stop(grace)`/`beginStop`/`pruneEnding`, and `drive` macro. |
 
 ## Examples and tasks
@@ -271,18 +272,18 @@ Run project tasks with Nimble (`nimble test` and `nimble examples` cover the opt
 - `nimble test` — run all 22 unit, differential, adversarial Chronos, ORC soak, multi-thread, macro-error, and doc suites.
 - `nimble examples` — compile and run all 9 examples and verify output against `examples/expected/`.
 - `nimble bench` — run the release-mode step latency benchmark ([benchmarks/bench_step.nim](benchmarks/bench_step.nim)).
-- `nimble docs` — rebuild the interactive manual, verify Nim↔JS simulator parity, and audit layout, links, IDs, and labs in headless Chrome.
+- `nimble docs` — rebuild the interactive manual, verify Nim↔JS simulator parity, and audit layout, links, IDs, and labs in headless Chrome (requires `nph`, Node.js/npm, and Chrome/Chromium).
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Limits
 
-- Requires Nim `>= 2.2.0`. Core `fefsm` is zero-allocation and leak-free under both `--mm:orc` (default) and `--mm:arc`. `fefsm/fsm_driver` is verified leak-free under `--mm:orc` (`--threads:on`), including unreached `stopAt`/`waitFinal` futures; under `--mm:arc` (which has no cycle collector), hooks capturing `driver` (e.g. `driver.post(...)`) and unreached `stopAt`/`waitFinal` futures form reference cycles unless cleared or cancelled before dropping the driver.
-- State, trigger, guard, and effect enums must be contiguous 0-based enums fitting in Nim `set[T]` (at most 65,536 values; up to `FsmMaxCandidateGuards = 16` distinct guards per `(state, trigger)` pair during verification).
+- Requires Nim `>= 2.2.0`. Core `fefsm` is zero-allocation and leak-free under both `--mm:orc` (default) and `--mm:arc`. `fefsm/fsm_driver` is verified leak-free under `--mm:orc` (`--threads:on`), including unreached `stopAt`/`waitFinal` futures; under `--mm:arc` (which has no cycle collector), prefer 1-arg `onStop st:`/`onResume st:` (or `onStopState`/`onResumeState`) over capturing `driver`, and clear or cancel any driver-capturing hooks or unreached `stopAt`/`waitFinal` futures before dropping the driver.
+- State, trigger, guard, and effect enums must be contiguous 0-based enums fitting in Nim `set[T]` (at most 65,536 values; up to `FsmMaxCandidateGuards = 16` distinct guards per `(state, trigger)` pair during verification, and `FsmMaxSatNodes = 65_536` backtracking nodes in the guard constraint SAT solver).
 - Synchronous hooks (`holds`, `runEffect`, `unhandled`) must be `{.raises: [].}`; async work belongs in Chronos activities or caller loops around `step`.
 - Regions form a laminar containment forest (disjoint or strictly nested; partial overlaps rejected). Orthogonal parallel regions are modeled by composing separate machines via `compose` and `FsmScheduler`.
-- Composition and runtime `FsmScheduler` cascades are bounded by `FsmMaxCascadeSteps = 512` (`compose` bounds wired trigger deliveries per cascade at `min(max(FsmMaxCascadeSteps * 3, 64), 1536)`; `FsmScheduler` bounds internal queued jobs at `max(limit * 4, 64)` = `2048` by default).
-- When using `fefsm/fsm_driver`, import the full module (`import fefsm/fsm_driver` or also `import chronos`) so Chronos's `{.async.}` macros have full symbol visibility.
+- Composition and runtime `FsmScheduler` cascades are bounded by `FsmMaxCascadeSteps = 512` (`compose` bounds reachable product states at `FsmMaxProductStates = 65_536` / `FsmCircuit.maxStates` and wired trigger deliveries per cascade at `min(max(FsmMaxCascadeSteps * 3, 64), 1536)`; `FsmScheduler` bounds internal queued jobs at `max(limit * 4, 64)` = `2048` by default).
+- When using `fefsm/fsm_driver`, import `fefsm/fsm_driver` (or pair selective `from fefsm/fsm_driver import drive` with `import chronos/asyncloop` or `import chronos`) so Chronos's own `Raising`/`{.async.}` macros have symbol visibility. Callers using Chronos transport or sync APIs (such as `StreamServer`) import `chronos` explicitly.
 
 ## License
 

@@ -28,8 +28,10 @@ proc outputs(): seq[string] =
 func holdsLines(source, text: string): bool =
   ## True when `text` is not empty and its lines are whole lines of `source`,
   ## one after the other. A part of a line at the start or at the end of
-  ## `text` does not count.
-  text.len > 0 and ("\n" & text & "\n") in ("\n" & source & "\n")
+  ## `text` does not count. Normalizes CRLF for Windows checkouts.
+  let src = source.replace("\r\n", "\n")
+  let txt = text.replace("\r\n", "\n")
+  txt.len > 0 and ("\n" & txt & "\n") in ("\n" & src & "\n")
 
 proc blocks(text = readme): seq[tuple[lang, text: string]] =
   ## The fenced code blocks of `text`, with their language. A fence that does
@@ -129,6 +131,8 @@ suite "README":
     let source = "Locked with 3 coins and 2 alarms\nOpened\nClosed"
     check:
       source.holdsLines("Opened")
+      # Regression: Windows checkouts use CRLF while fenced blocks join with LF.
+      "Locked with 3 coins and 2 alarms\r\nOpened\r\nClosed".holdsLines("Opened")
       source.holdsLines("Locked with 3 coins and 2 alarms\nOpened")
       source.holdsLines(source)
       not source.holdsLines("Locked with 3 coins")

@@ -431,6 +431,12 @@ func validateModel*(m: FsmModel) =
   for st in m.final:
     if st notin 0 ..< n:
       raiseAssert "FsmModel final state " & $st & " is out of range (0 ..< " & $n & ")"
+  for st in m.declared:
+    if st notin 0 ..< n:
+      raiseAssert "FsmModel declared state " & $st & " is out of range (0 ..< " & $n & ")"
+  for st in m.ambientDeclared:
+    if st notin 0 ..< n:
+      raiseAssert "FsmModel ambientDeclared state " & $st & " is out of range (0 ..< " & $n & ")"
   for e in m.startEffects:
     if e notin 0 ..< m.effects.len:
       raiseAssert "FsmModel start effect " & $e & " is out of range"
@@ -462,6 +468,9 @@ func validateModel*(m: FsmModel) =
       raiseAssert "FsmModel triggerPart entry " & $p & " is out of range (0 .. 65535)"
   if m.guardPart.len != 0 and m.guardPart.len != m.guards.len:
     raiseAssert "FsmModel guardPart length must be 0 or " & $m.guards.len
+  if m.triggerPart.len > 0 and m.guards.len > 0 and m.guardPart.len == 0:
+    raiseAssert "FsmModel has triggerPart provenance and guards, so guardPart must have length " &
+      $m.guards.len
   for p in m.guardPart:
     if p notin 0 .. 65535:
       raiseAssert "FsmModel guardPart entry " & $p & " is out of range (0 .. 65535)"
@@ -495,3 +504,7 @@ func validateModel*(m: FsmModel) =
       for e in tr.effects:
         if e notin 0 ..< m.effects.len:
           raiseAssert "FsmModel effect " & $e & " is out of range"
+      for p in tr.partsStepped:
+        if p notin 0 .. 65535:
+          raiseAssert "FsmModel transition partsStepped entry " & $p &
+            " is out of range (0 .. 65535)"

@@ -483,3 +483,47 @@ suite "Composition":
       nestedM.guardPart == flatM.guardPart
       nestedM.transitions[0].len == flatM.transitions[0].len
       nestedM.transitions[0][0].partsStepped == flatM.transitions[0][0].partsStepped
+
+  test "compose rejects parts with globally contradictory guard constraints":
+    # Regression: compose previously only checked guard constraints during cascade step
+    # expansion, so a part whose guard constraints were globally unsatisfiable could pass
+    # unchecked when its guarded rows were not reached or silently prune all branches.
+    let badPart = Server.build(initial = SIdle, final = {SBusy}):
+      exhaustive {SOk}
+      implies SOk, SAlt
+      exclusive {SOk, SAlt}
+      SIdle -- SReq --> SBusy
+      triggers SIdle, SReq
+    expect AssertionDefect:
+      discard compose(FsmCircuit(names: @["bad"], parts: @[toModel(badPart)]))
+
+  test "compose stops cleanly with TooManyStates finding when maxStates limit is reached":
+    # Regression: compose previously explored the Cartesian product without any state-count
+    # cap, risking OOM or hang on combinatorial circuits. Reaching `maxStates` (default
+    # FsmMaxProductStates) must halt state growth with a TooManyStates finding, and
+    # negative `maxStates` must fail fast with AssertionDefect.
+    let counter = Client.build(initial = CIdle):
+      CIdle -- CGo --> CWait
+      CWait -- CGo --> CDone
+      CDone -- CGo --> CIdle
+      triggers CIdle, CGo
+      triggers CWait, CGo
+      triggers CDone, CGo
+    # 3^2 = 9 reachable product states, capped at maxStates = 4.
+    let net = FsmCircuit(
+      names: @["a", "b"],
+      parts: @[toModel(counter), toModel(counter)],
+      maxStates: 4,
+    )
+    let p = compose(net)
+    check:
+      p.partStates.len == 4
+      FsmCompositionKind.TooManyStates in p.findings.mapIt(it.kind)
+      p.findings.anyIt(
+        it.kind == FsmCompositionKind.TooManyStates and "exceeded 4 reachable states" in $it
+      )
+    # Negative maxStates is rejected cleanly.
+    expect AssertionDefect:
+      discard compose(
+        FsmCircuit(names: @["a"], parts: @[toModel(counter)], maxStates: -1)
+      )

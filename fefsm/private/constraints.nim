@@ -4,6 +4,10 @@
 
 {.push raises: [].}
 
+const FsmMaxSatNodes* = 65_536
+  ## Upper bound on DPLL search nodes in `solveGuardConstraints` to prevent
+  ## exponential compile-time hangs on large synthetic SAT constraint sets.
+
 func isEmpty*[G](s: set[G]): bool {.inline.} =
   s == {}
 
@@ -11,8 +15,13 @@ func solveStep[SetT, ElemT](
     exclusives, exhaustives: openArray[SetT],
     implications: openArray[(ElemT, ElemT)],
     t0, f0: SetT,
+    nodesLeft: var int,
 ): bool =
   mixin isEmpty, incl, card, contains, items, `+`, `-`, `*`, `<=`
+  if nodesLeft <= 0:
+    raiseAssert "guard constraint solver exceeded FsmMaxSatNodes (" & $FsmMaxSatNodes &
+      ") search nodes; simplify exhaustive guard constraints"
+  dec nodesLeft
   var t = t0
   var f = f0
   var changed = true
@@ -51,7 +60,7 @@ func solveStep[SetT, ElemT](
       for g in group - f:
         var nextT = t
         nextT.incl(g)
-        if solveStep(exclusives, exhaustives, implications, nextT, curF):
+        if solveStep(exclusives, exhaustives, implications, nextT, curF, nodesLeft):
           return true
         curF.incl(g)
       return false
@@ -80,6 +89,12 @@ func solveGuardConstraints*[SetT, ElemT](
     constrained.incl(a)
     constrained.incl(b)
 
+  var nodesLeft = FsmMaxSatNodes
   solveStep(
-    exclusives, exhaustives, implications, mustTrue * constrained, mustFalse * constrained
+    exclusives,
+    exhaustives,
+    implications,
+    mustTrue * constrained,
+    mustFalse * constrained,
+    nodesLeft,
   )

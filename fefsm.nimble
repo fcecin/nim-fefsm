@@ -1,7 +1,7 @@
 import std/[algorithm, strutils]
 
 # Package
-version = "1.0.0"
+version = "1.1.0"
 author = "Fabiana Cecin"
 description =
   "Extended finite state machines in Nim using UML arrow notation. Machines are pure values that verify at compile time, support regions and guard constraints, compose into circuits, and run asynchronously on chronos."
@@ -27,10 +27,17 @@ task test, "Run the test suites":
 task examples, "Compile and run all examples, verifying their output":
   for ex in namesOf("examples", "e"):
     exec "nim c --outdir:build --hints:off examples/" & ex & ".nim"
-    let (output, code) = gorgeEx("build/" & ex)
+    let bin =
+      when defined(windows):
+        "build\\" & ex & ".exe"
+      else:
+        "build/" & ex
+    let (output, code) = gorgeEx(bin)
     if code != 0:
       quit("examples/" & ex & ".nim exited with " & $code)
-    if output.strip != readFile("examples/expected/" & ex & ".txt").strip:
+    let got = output.replace("\r\n", "\n").strip
+    let want = readFile("examples/expected/" & ex & ".txt").replace("\r\n", "\n").strip
+    if got != want:
       echo output
       quit("examples/" & ex & ".nim does not match examples/expected/" & ex & ".txt")
     echo ex, " matches expected output"

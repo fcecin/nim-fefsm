@@ -243,6 +243,76 @@ machine chainedSlash(flag: bool):
   triggers Idle, Go
   triggers Busy, Finish
 
+machine perStateAmbientFixed:
+  initial Idle
+  final Done
+  ambient Cancel, Reset
+  region working = {Busy, Hold}
+  Idle -- Go --> Busy
+  Busy -- Pause --> Hold
+  Hold -- Resume --> Busy
+  Busy -- Finish --> Done
+  Idle -- {Cancel, Reset} --> Done
+  Busy -- Cancel --> Done
+  triggers Idle, Go
+  triggers Busy, {Pause, Finish}
+  triggers Hold, Resume
+  ambient Busy, {Cancel}
+  ambient Hold, {}
+
+machine perStateAmbientParam(lockHold: bool):
+  initial Idle
+  final Done
+  ambient Cancel
+  region working = {Busy, Hold}
+  if true:
+    let
+      Idle = 10
+      nextVal = Idle + 1
+    doAssert nextVal == 11
+    var
+      Busy = 30
+      busyPlus = Busy + 3
+    doAssert busyPlus == 33
+    const
+      Go = 20
+      goPlus = Go + 2
+    doAssert goPlus == 22
+  Idle -- Go --> Busy
+  Busy -- Pause --> Hold
+  Hold -- Resume --> Busy
+  Busy -- Finish --> Done
+  Idle -- Cancel --> Done
+  Busy -- Cancel --> Done
+  if lockHold:
+    ambient Hold, {}
+  else:
+    Hold -- Cancel --> Done
+  # Regression: inner per-state `ambient` structurally identical to top-level
+  # machine-wide `ambient` (`ambient Cancel, Reset`) must NOT be dropped by `n == c.ambientLine`.
+  if lockHold:
+    let Hold2 = Hold
+    ambient Hold2, {}
+  triggers Idle, Go
+  triggers Busy, {Pause, Finish}
+  triggers Hold, Resume
+
+machine shadowAmbientLine(overrideIdle: bool):
+  initial Idle
+  final Done
+  ambient A, B
+  Idle -- Go --> Busy
+  Busy -- Finish --> Done
+  Busy -- {A, B} --> Done
+  if overrideIdle:
+    let A = Idle
+    ambient A, B
+    Idle -- B --> Done
+  else:
+    Idle -- {A, B} --> Done
+  triggers Idle, Go
+  triggers Busy, Finish
+
 suite "FsmMachine declaration macro":
   test "fixed machine generates pure 4-param types without Unreported":
     check:
@@ -347,3 +417,33 @@ suite "FsmMachine declaration macro":
       mTrue.transitions(ChainedSlashState.Idle)[0].effects == {ChainedSlashEffect.Mark}
       mFalse.transitions(ChainedSlashState.Idle)[0].effects == {ChainedSlashEffect.Open}
       mTrue.transitions(ChainedSlashState.Busy)[0].effects == {ChainedSlashEffect.Open}
+
+  test "machine supports per-state ambient overrides and sequential let/const shadowing":
+    # Regression 1: `machine` previously accepted only machine-wide `ambient` despite
+    # README and `build`/`addText` documenting per-state ambient overrides (`ambient S, {}`).
+    # Regression 2: in parameterized `machine`, multi-def `let`/`var`/`const` blocks
+    # previously qualified every definition against the outer scope instead of shadowing
+    # sequentially, mis-qualifying `nextVal = Idle + 1` as `State.Idle + 1`.
+    check:
+      perStateAmbientFixed.verify().len == 0
+      perStateAmbientFixed.ambientOf(PerStateAmbientFixedState.Idle) ==
+        {PerStateAmbientFixedTrigger.Cancel, PerStateAmbientFixedTrigger.Reset}
+      perStateAmbientFixed.ambientOf(PerStateAmbientFixedState.Busy) ==
+        {PerStateAmbientFixedTrigger.Cancel}
+      perStateAmbientFixed.ambientOf(PerStateAmbientFixedState.Hold) == {}
+      perStateAmbientFixed.isAmbientDeclared(PerStateAmbientFixedState.Hold)
+
+    let locked = perStateAmbientParam(true)
+    let open = perStateAmbientParam(false)
+    let over = shadowAmbientLine(true)
+    let plain = shadowAmbientLine(false)
+    check:
+      locked.verify().len == 0
+      open.verify().len == 0
+      locked.ambientOf(PerStateAmbientParamState.Hold) == {}
+      open.ambientOf(PerStateAmbientParamState.Hold) == {PerStateAmbientParamTrigger.Cancel}
+      over.verify().len == 0
+      plain.verify().len == 0
+      over.ambientOf(ShadowAmbientLineState.Idle) == {ShadowAmbientLineTrigger.B}
+      plain.ambientOf(ShadowAmbientLineState.Idle) ==
+        {ShadowAmbientLineTrigger.A, ShadowAmbientLineTrigger.B}

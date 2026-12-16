@@ -56,6 +56,7 @@ when not defined(gcArc) and not defined(gcOrc) and not defined(gcAtomicArc) and 
   {.error: "fefsm requires --mm:orc or --mm:arc (Nim 2.x default memory manager)".}
 
 export options
+export constraints.FsmMaxSatNodes
 
 type
   FsmNoGuard* = enum
@@ -238,6 +239,9 @@ func init*[S, T, G, E](
 ): M =
   ## Creates an empty machine with the given initial state, final states,
   ## ambient triggers, and start effects.
+  when E is FsmNoEffect:
+    if startEffects != {}:
+      raiseAssert "start effects cannot be non-empty when machine uses FsmNoEffect"
   M(initial: initial, final: final, ambient: ambient, startEffects: startEffects)
 
 func nimIdentEq(a, b: string): bool {.inline.} =
@@ -266,6 +270,9 @@ func addRegion*[S, T, G, E](
     raiseAssert "a region must have a non-empty name"
   if states == {}:
     raiseAssert "region `" & name & "` must contain at least one state"
+  when E is FsmNoEffect:
+    if entries != {} or exits != {}:
+      raiseAssert "region `" & name & "` has effects, but machine uses FsmNoEffect"
   if m.regionIndex(name) >= 0:
     raiseAssert "machine already has a region named `" & name & "`"
   var insertAt = m.regions.len
@@ -346,6 +353,10 @@ func addAt*[S, T, G, E](
       if arrow.guards != {} or arrow.negated != {}:
         raiseAssert "transition out of " & $arrow.source &
           " has a guard, but machine uses FsmNoGuard"
+    when E is FsmNoEffect:
+      if arrow.effects != {}:
+        raiseAssert "transition out of " & $arrow.source &
+          " has an effect, but machine uses FsmNoEffect"
     if arrow.internal and arrow.target != arrow.source:
       raiseAssert "internal transition out of " & $arrow.source & " has target " &
         $arrow.target & "; internal transitions must keep their source state"
@@ -369,6 +380,9 @@ template add*[S, T, G, E](
 
 func add*[S, T, G, E](m: var FsmMachine[S, T, G, E], effects: FsmStateEffects[S, E]) =
   ## Attaches state or region entry/exit effects.
+  when E is FsmNoEffect:
+    if effects.effects != {}:
+      raiseAssert "state/region effects cannot be non-empty when machine uses FsmNoEffect"
   if effects.regionName.len > 0:
     let idx = m.regionIndex(effects.regionName)
     if idx < 0:
@@ -545,11 +559,6 @@ func target*[S, T, G, E](fired: FsmFiredTransition[S, T, G, E]): S {.inline.} =
   ## State after the step.
   fired.transition.target
 
-template fefsmRegions*(names: static string) {.pragma.}
-  ## Internal compile-time metadata pragma attached to `machine`-generated state
-  ## enums so `drive` can verify region names across selective and `import nil`
-  ## module imports without relying on unqualified lexical visibility.
-
 template evalGuard(ctx, guard, event: typed): bool =
   mixin holds
   when compiles(holds(ctx, guard, event)):
@@ -599,7 +608,7 @@ template execTransitionEffect(ctx, effect, event: typed) =
   else:
     runEffect(ctx, effect, event)
 
-template execLifecycleEffect(ctx, effect: typed) =
+template execLifecycleEffect(ctx, effect: typed; hasThreeArg: static bool) =
   mixin runEffect
   when compiles(runEffect(ctx, effect)):
     runEffect(ctx, effect)
@@ -613,7 +622,16 @@ template execLifecycleEffect(ctx, effect: typed) =
       error:
         "start/step requires a mutable `var` context variable because 2-argument `runEffect` takes `var`"
     .}
+  elif compiles(
+    (proc(c: typeof(ctx), e: typeof(effect)) {.raises: [Exception].} = runEffect(c, e))
+  ) or compiles(
+    (proc(c: var typeof(ctx), e: typeof(effect)) {.raises: [Exception].} = runEffect(c, e))
+  ):
+    runEffect(ctx, effect)
+  elif hasThreeArg:
+    raiseAssert "start, state, and region effects require a 2-argument proc `runEffect(ctx, effect)`"
   else:
+    refuseMissingLifecycleEffect(runEffect, ctx, effect)
     raiseAssert "start, state, and region effects require a 2-argument proc `runEffect(ctx, effect)`"
 
 template checkConstraintsAtRuntime[S, T, G, E](
@@ -692,12 +710,26 @@ template stepImpl(m, ctx, state, event, accepted: typed): untyped =
     return fired
   let target = fired.target
   when E isnot FsmNoEffect:
+    mixin runEffect
+    const hasStepThreeArg =
+      compiles(runEffect(ctx, default(E), event)) or
+      compiles(
+        (
+          proc(c: typeof(ctx), e: E, ev: typeof(event)) {.raises: [Exception].} =
+            runEffect(c, e, ev)
+        )
+      ) or compiles(
+        (
+          proc(c: var typeof(ctx), e: E, ev: typeof(event)) {.raises: [Exception].} =
+            runEffect(c, e, ev)
+        )
+      )
     for effect in m.exits[source]:
-      execLifecycleEffect(ctx, effect)
+      execLifecycleEffect(ctx, effect, hasStepThreeArg)
     for i in countdown(m.regions.high, 0):
       if source in m.regions[i].states and target notin m.regions[i].states:
         for effect in m.regions[i].exits:
-          execLifecycleEffect(ctx, effect)
+          execLifecycleEffect(ctx, effect, hasStepThreeArg)
   state = target
   when E isnot FsmNoEffect:
     for effect in fired.transition.effects:
@@ -705,9 +737,9 @@ template stepImpl(m, ctx, state, event, accepted: typed): untyped =
     for i in 0 .. m.regions.high:
       if source notin m.regions[i].states and target in m.regions[i].states:
         for effect in m.regions[i].entries:
-          execLifecycleEffect(ctx, effect)
+          execLifecycleEffect(ctx, effect, hasStepThreeArg)
     for effect in m.entries[target]:
-      execLifecycleEffect(ctx, effect)
+      execLifecycleEffect(ctx, effect, hasStepThreeArg)
   fired
 
 proc step*[S, T, G, E, C, Ev](
@@ -743,14 +775,18 @@ proc step*[S, T, G, E, C, Ev](
 template startImpl(m, ctx, state: typed) =
   state = m.initial
   when E isnot FsmNoEffect:
+    mixin runEffect
+    const hasStartThreeArg =
+      compiles((proc(c: typeof(ctx), e: E, ev: T) {.raises: [Exception].} = runEffect(c, e, ev))) or
+      compiles((proc(c: var typeof(ctx), e: E, ev: T) {.raises: [Exception].} = runEffect(c, e, ev)))
     for effect in m.startEffects:
-      execLifecycleEffect(ctx, effect)
+      execLifecycleEffect(ctx, effect, hasStartThreeArg)
     for i in 0 .. m.regions.high:
       if m.initial in m.regions[i].states:
         for effect in m.regions[i].entries:
-          execLifecycleEffect(ctx, effect)
+          execLifecycleEffect(ctx, effect, hasStartThreeArg)
     for effect in m.entries[m.initial]:
-      execLifecycleEffect(ctx, effect)
+      execLifecycleEffect(ctx, effect, hasStartThreeArg)
 
 proc start*[S, T, G, E, C](
     m: FsmMachine[S, T, G, E], ctx: C, state: var S

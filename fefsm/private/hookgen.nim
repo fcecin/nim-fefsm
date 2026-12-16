@@ -55,10 +55,28 @@ type HookBranch* = tuple[name: string, code, loc: NimNode]
 const unhandledValueText* =
   "`unhandled` must not return a value; unhandled events observe only and never change state"
 
+macro fefsmRefuse*(problem: static string, place: untyped) =
+  if problem.len > 0:
+    error(problem, place)
+
 func lastExpression*(n: NimNode): NimNode =
   result = n
   while result.kind in {nnkStmtList, nnkStmtListExpr} and result.len > 0:
     result = result[^1]
+
+macro fefsmNoValue*(code: typed): untyped =
+  if code.typeKind != ntyVoid:
+    let place = newLit(0)
+    place.copyLineInfo(lastExpression(code))
+    let chkBlock = nnkBlockStmt.newTree(
+      newEmptyNode(),
+      newStmtList(code.copyNimTree, nnkDiscardStmt.newTree(newEmptyNode())),
+    )
+    return nnkWhenStmt.newTree(
+      nnkElifBranch.newTree(newCall(bindSym"compiles", chkBlock), code),
+      nnkElse.newTree(newCall(bindSym"fefsmRefuse", newLit(unhandledValueText), place)),
+    )
+  code
 
 proc givesState*(n: NimNode, states: openArray[string], stateType: NimNode): bool =
   case n.kind

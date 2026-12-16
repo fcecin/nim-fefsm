@@ -87,8 +87,18 @@ proc messages*(root: string, cases: openArray[MessageCase]): JsonNode =
         options = {poUsePath, poStdErrToStdOut},
       )
     )
+  proc readToEof(s: Stream): string =
+    var buf: array[4096, char]
+    while true:
+      let n = s.readData(addr buf[0], buf.len)
+      if n <= 0:
+        break
+      let prev = result.len
+      result.setLen(prev + n)
+      copyMem(addr result[prev], addr buf[0], n)
+
   for i, process in processes:
-    let output = process.outputStream.readAll()
+    let output = readToEof(process.outputStream)
     let code = process.waitForExit()
     process.close()
     let c = cases[i]
@@ -101,5 +111,5 @@ proc messages*(root: string, cases: openArray[MessageCase]): JsonNode =
     result[c.key] = %*{
       "file": c.file,
       "code": c.code.strip(),
-      "message": first.replace(dirs[i] & "/", ""),
+      "message": first.replace(dirs[i] & DirSep, ""),
     }

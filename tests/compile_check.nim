@@ -35,12 +35,30 @@ func linesOf*(prelude: string): int =
 proc pathOf*(directory: string, c: Case): string =
   directory / c.file & ".nim"
 
+proc readToEof(s: Stream): string =
+  ## Reads a process pipe until true EOF (`readData == 0`).
+  ## `streams.readAll` breaks early on short pipe reads (`readBytes < 1024`)
+  ## on Windows `FileHandleStream`.
+  var buf: array[4096, char]
+  while true:
+    let n = s.readData(addr buf[0], buf.len)
+    if n <= 0:
+      break
+    let prev = result.len
+    result.setLen(prev + n)
+    copyMem(addr result[prev], addr buf[0], n)
+
 proc commandOf(directory: string, c: Case): seq[string] =
   ## `nim check` for a case with a message. A case with no message compiles
-  ## and runs. It has a cache of its own, because the cases compile at the
-  ## same time.
+  ## and runs. Each case has a cache of its own, because cases run in parallel.
   if c.message.len > 0:
-    @["check", "--hints:off", "--colors:off", directory.pathOf(c)]
+    @[
+      "check",
+      "--hints:off",
+      "--colors:off",
+      "--nimcache:" & directory / "cache" / c.file,
+      directory.pathOf(c),
+    ]
   else:
     @[
       "c",
@@ -48,7 +66,7 @@ proc commandOf(directory: string, c: Case): seq[string] =
       "--hints:off",
       "--colors:off",
       "--nimcache:" & directory / "cache" / c.file,
-      "--out:" & directory / "bin" / c.file,
+      "--out:" & (directory / "bin" / c.file).addFileExt(ExeExt),
       directory.pathOf(c),
     ]
 
@@ -88,7 +106,7 @@ proc outcomes*(
     # The test reads the oldest process to its end. A younger process whose
     # pipe fills waits for its turn, and no process waits for another one.
     let (i, process) = running.popFirst()
-    let output = process.outputStream.readAll()
+    let output = readToEof(process.outputStream)
     # The first error with at most three lines of its message. A case checks
     # a part of the text.
     result[i] = Outcome(code: process.waitForExit(), error: firstError(output, 3))

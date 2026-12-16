@@ -26,7 +26,7 @@
         </button>
         <a class="brand" href="#overview">
           <span class="brand-name">nim-fefsm</span><span class="brand-arrow">--&gt;</span>
-          <span class="brand-ver">1.0</span>
+          <span class="brand-ver">1.1</span>
         </a>
         <nav class="pillar-tabs" aria-label="Primary sections">
           <a href="#overview" data-group="overview">Overview</a>
@@ -471,7 +471,7 @@
           <section class="section">
             <h2 id="local-vs-ambient">Local triggers vs ambient interrupts</h2>
             <p>
-              Write <code>triggers State, {T, U}</code> to declare the local triggers a state expects from its own work or timers. Declare machine-wide external interrupts (such as <code>Start</code> or <code>Cancel</code>) with <code>ambient</code> (overridable per state via <code>setAmbient</code>). Every non-final state must handle all of its local and ambient triggers across every valid guard assignment — but progress checks (<code>Trap</code> and <code>DeadEnd</code>) only follow <em>local</em> triggers so an ambient restart can never disguise a stalled state.
+              Write <code>triggers State, {T, U}</code> to declare the local triggers a state expects from its own work or timers. Declare machine-wide external interrupts (such as <code>Start</code> or <code>Cancel</code>) with <code>ambient</code>, and override them per state with <code>ambient State, {T}</code> / <code>ambient {S1, S2}, {}</code> (or <code>setAmbient</code> on a value). Every non-final state must handle all of its local and ambient triggers across every valid guard assignment — but progress checks (<code>Trap</code> and <code>DeadEnd</code>) only follow <em>local</em> triggers so an ambient restart can never disguise a stalled state.
             </p>
             <section class="workbench" data-lab="matrix" data-machine="fetch">
               <div class="wb-bar">
@@ -547,7 +547,7 @@
                 <p>
                   When network activities, timeouts, cancellation races, pause/resume/restore, or coupled machines interact on Chronos, <code>fefsm/fsm_driver</code> eliminates ad-hoc boolean flags and race conditions with visit-scoped execution.
                 </p>
-                <snippet file="examples/e06_driver.nim" from="drive fetch(job: Job):" to="onStop = job.note(&quot;driver stops in &quot; &amp; $driver.state)" machine="fetch-driver" />
+                <snippet file="examples/e06_driver.nim" from="drive fetch(job: Job):" to="onStop st = job.note(&quot;driver stops in &quot; &amp; $st)" machine="fetch-driver" />
               </div>
             </div>
           </section>
@@ -673,7 +673,7 @@
                 <tr><td><code>handoff Concurrent</code></td><td>Opt out of default <code>Sequential</code> teardown-before-start handoff.</td></tr>
                 <tr><td><code>hooks external</code></td><td>Reuse existing <code>holds</code>/<code>runEffect</code>/<code>unhandled</code> procs instead of generating them.</td></tr>
                 <tr><td><code>onStep [ev,] fired</code></td><td>Unified post-step observer (runs after old visit closes and finality flags update).</td></tr>
-                <tr><td><code>onStop</code> / <code>onResume</code></td><td>Pause and resume lifecycle callbacks (never fired spuriously on final states).</td></tr>
+                <tr><td><code>onStop [st]</code> / <code>onResume [st]</code></td><td>Pause and resume lifecycle callbacks (never fired spuriously on final states). Prefer the 1-arg form (or <code>onStopState</code> / <code>onResumeState</code>) under <code>--mm:arc</code> to avoid capturing the driver in a reference cycle.</td></tr>
                 <tr><td><code>onDrop ev</code> / <code>onAbort s</code> / <code>onInvalidEvent s, ev</code></td><td>Observability hooks for dropped events, external cancellations, and invalid activity outputs.</td></tr>
                 <tr><td><code>unhandled = body</code></td><td><code>void</code> observer for unmatched events.</td></tr>
               </tbody>
@@ -684,7 +684,7 @@
               <thead><tr><th>Symbol</th><th>Behavior</th></tr></thead>
               <tbody>
                 <tr><td><code>newFsmSharedMachine(m)</code></td><td>Atomically reference-counted immutable machine wrapper for zero-copy sharing across drivers and threads.</td></tr>
-                <tr><td><code>newFsmDriver(shared, ctx, Ev, sched, handoff)</code></td><td>Constructs a driver in <code>initial</code> (or call the <code>drive</code>-generated <code>newFoo(ctx, ...)</code> proc).</td></tr>
+                <tr><td><code>newFsmDriver(shared, ctx, Ev, sched, handoff)</code></td><td>Constructs a driver in <code>initial</code> (or call the <code>drive</code>-generated <code>newFoo(ctx, ...)</code> proc, which also exports <code>FooDriver</code> and <code>FooFired</code> aliases when not already declared in scope).</td></tr>
                 <tr><td><code>d.start()</code> / <code>d.start(ev)</code></td><td>Starts fresh (running start effects) or resumes stopped/restored driver; no-op on final driver.</td></tr>
                 <tr><td><code>d.post(ev)</code></td><td>Delivers an event into the active or a new FIFO cascade on <code>d.scheduler</code>.</td></tr>
                 <tr><td><code>await d.stop(grace)</code> / <code>stop(graceMs)</code></td><td>Stops driver, cancels tasks/timers, awaits teardown up to <code>grace</code> (default <code>InfiniteDuration</code>), and preserves <code>d.state</code>.</td></tr>
@@ -872,7 +872,8 @@
                 <tr><td><code>Livelock</code></td><td>Wired effects form a feedback cycle or exceed <code>FsmMaxCascadeSteps</code> (512), reporting the guard assignment that triggers the loop.</td></tr>
                 <tr><td><code>TooManySteps</code></td><td>One part evaluates guards in more steps of a single cascade than <code>circuit.occurrences</code> allocates.</td></tr>
                 <tr><td><code>GuardedStart</code></td><td>A startup cascade hits a guarded transition (start arrows are unguarded).</td></tr>
-                <tr><td><code>verify(toModel(product))</code></td><td>Runs all 10 structural verification checks on the composed product model (catching product-level <code>Trap</code>, <code>DeadEnd</code>, or <code>Unhandled</code> bugs; note that if <code>finalParts</code> is non-empty yet zero final product states are reachable, use <code>traps(product)</code>).</td></tr>
+                <tr><td><code>TooManyStates</code></td><td>Reachable product states exceeded <code>circuit.maxStates</code> (default <code>FsmMaxProductStates = 65_536</code>).</td></tr>
+                <tr><td><code>verify(toModel(product))</code></td><td>Runs all 10 structural verification checks on the composed product model (catching product-level <code>Trap</code>, <code>DeadEnd</code>, or <code>Unhandled</code> bugs, including when <code>finalParts</code> is non-empty and zero final product states are reachable).</td></tr>
                 <tr><td><code>traps(product)</code> / <code>deadEnds(product)</code></td><td><code>traps</code> detects product states that cannot reach all final parts via local triggers (even when zero final product states are reachable; empty if no part has final states). <code>deadEnds</code> finds any reached non-final state with no local transition.</td></tr>
               </tbody>
             </table>
@@ -911,7 +912,7 @@
             </section>
             <details class="fold">
               <summary>Read the TCP driver and region-timer implementation (<code>examples/e05_delivery.nim</code>)</summary>
-              <snippet file="examples/e05_delivery.nim" from="drive send(t: Task):" to="t.storeBy = Moment.fromNow(t.storeLeft)" to-after="onResume:" machine="send" />
+              <snippet file="examples/e05_delivery.nim" from="drive send(t: Task):" to="t.storeBy = Moment.fromNow(t.storeLeft)" to-after="onResume st:" machine="send" />
               <output-snippet example="e05_delivery" from="visits: Admission" to="events: propagated, sent, finish" />
             </details>
           </section>
@@ -989,7 +990,7 @@
             <div class="kicker">Reference · Generated via nim jsondoc</div>
             <h1>API reference and limits</h1>
             <p class="lede">
-              Live symbol index generated directly from all 11 modules of <code>fefsm</code>. Filter by name or signature, or press <kbd>Ctrl K</kbd> anywhere on the site to jump straight to any symbol.
+              Live symbol index generated directly from all 12 modules of <code>fefsm</code>. Filter by name or signature, or press <kbd>Ctrl K</kbd> anywhere on the site to jump straight to any symbol.
             </p>
           </header>
 
@@ -998,7 +999,7 @@
             <table class="spec-table">
               <thead><tr><th>Module</th><th>Responsibility</th></tr></thead>
               <tbody>
-                <tr><td><code>fefsm</code></td><td>Umbrella re-export of the 9 core non-async modules below (explicitly import <code>fefsm/fsm_composition</code> and <code>fefsm/fsm_driver</code> as needed).</td></tr>
+                <tr><td><code>fefsm</code></td><td>Umbrella re-export of the 9 core non-async modules below (explicitly import <code>fefsm/fsm_scheduler</code>, <code>fefsm/fsm_composition</code>, and <code>fefsm/fsm_driver</code> as needed).</td></tr>
                 <tr><td><code>fefsm/fsm_core</code></td><td><code>FsmMachine[S, T, G, E]</code>, <code>FsmSharedMachine</code>, laminar <code>FsmRegion</code>, guard constraints, <code>start</code>, <code>step</code>, <code>resolve</code> (ref &amp; <code>var</code> contexts).</td></tr>
                 <tr><td><code>fefsm/fsm_uml</code></td><td>Arrow notation (<code>--</code>, <code>--&gt;</code>, <code>/</code>, <code>!</code>, bare <code>/ Effect</code> shorthand), <code>notation</code>, <code>build</code>, <code>verified</code>, <code>addText</code>.</td></tr>
                 <tr><td><code>fefsm/fsm_declaration</code></td><td><code>machine</code> macro for verified fixed machines and parameterized builders.</td></tr>
@@ -1008,6 +1009,7 @@
                 <tr><td><code>fefsm/fsm_coverage</code></td><td>Runtime transition–trigger coverage tracking (<code>FsmCoverage</code>, <code>initCoverage</code>, <code>record</code>, <code>merge</code>, <code>missed</code>, <code>hitCount</code>, <code>missedCount</code>, <code>totalTransitions</code>, <code>summary</code>).</td></tr>
                 <tr><td><code>fefsm/fsm_equivalence</code></td><td>Behavioral equivalence checker (<code>equivalent</code> default &amp; <code>strict</code>, <code>FsmNameView</code> projections).</td></tr>
                 <tr><td><code>fefsm/fsm_erasure</code></td><td>Type-erased <code>FsmModel</code>, word-level <code>FsmBits</code>, <code>toModel</code>, <code>validateModel</code>, <code>stepEffects</code>, and constraint solver.</td></tr>
+                <tr><td><code>fefsm/fsm_scheduler</code></td><td><em>(Explicit import, zero external deps)</em> Pure-Nim <code>FsmScheduler</code> handle, <code>FsmScheduler.new</code>, and <code>cascade</code> cascade-boundary helper (also re-exported by <code>fefsm/fsm_driver</code>).</td></tr>
                 <tr><td><code>fefsm/fsm_composition</code></td><td><em>(Explicit import)</em> Multi-machine <code>FsmCircuit</code>, <code>FsmWire</code>, <code>FsmProduct</code>, <code>compose</code>, <code>toModel</code>, <code>traps</code>, <code>deadEnds</code>.</td></tr>
                 <tr><td><code>fefsm/fsm_driver</code></td><td><em>(Explicit import, requires Chronos)</em> Optional Chronos <code>FsmDriver</code>, <code>FsmScheduler</code>, <code>FsmHandoffMode</code>, state &amp; region timers, bounded <code>stop(grace)</code>/<code>beginStop</code>/<code>pruneEnding</code>, and <code>drive</code> macro.</td></tr>
               </tbody>
@@ -1017,11 +1019,12 @@
           <section class="section">
             <h2 id="limits">Architectural limits</h2>
             <ul class="clean-list">
-              <li>Enum parameters <code>S</code>, <code>T</code>, <code>G</code>, <code>E</code> must be contiguous 0-based enums fitting in Nim <code>set[T]</code> (up to 65,536 values). Verification enumerates valid subsets of up to <code>FsmMaxCandidateGuards = 16</code> distinct guards referenced on a single <code>(state, trigger)</code> pair.</li>
+              <li>Enum parameters <code>S</code>, <code>T</code>, <code>G</code>, <code>E</code> must be contiguous 0-based enums fitting in Nim <code>set[T]</code> (up to 65,536 values). Verification enumerates valid subsets of up to <code>FsmMaxCandidateGuards = 16</code> distinct guards referenced on a single <code>(state, trigger)</code> pair, and guard-constraint SAT backtracking is capped at <code>FsmMaxSatNodes = 65_536</code> nodes.</li>
+              <li><code>compose</code> bounds single cascades at <code>FsmMaxCascadeSteps = 512</code> steps and reachable product states at <code>circuit.maxStates</code> (default <code>FsmMaxProductStates = 65_536</code>).</li>
               <li>Synchronous hooks (<code>holds</code>, <code>runEffect</code>, <code>unhandled</code>) must be <code>{.raises: [].}</code>. Perform async I/O inside Chronos activities or your own loop around <code>step</code>.</li>
               <li>Regions form a laminar containment forest (disjoint or strictly nested; partial overlaps rejected), normalized outer-to-inner on entry and inner-to-outer on exit. Orthogonal parallel regions are modeled as independent machines wired via <code>compose</code> and <code>FsmScheduler</code>.</li>
               <li><code>machine</code>, <code>implement</code>, and <code>drive</code> blocks must be declared at module top level so exported types and procs receive clean module scope.</li>
-              <li><code>fefsm/fsm_driver</code> requires Chronos (<code>chronos &gt;= 4.4.0</code>), <code>{.gcsafe.}</code> callbacks, and a reference/handle context (not <code>var</code>); import the full module (or also <code>import chronos</code>). Core <code>fefsm</code> has zero external dependencies and supports stack-allocated <code>var</code> value contexts.</li>
+              <li><code>fefsm/fsm_driver</code> requires Chronos (<code>chronos &gt;= 4.4.0</code>), <code>{.gcsafe.}</code> callbacks, and a reference/handle context (not <code>var</code>); import the full module (or also <code>import chronos/asyncloop</code>). Under <code>--mm:arc</code> (without ORC's cycle collector), prefer 1-arg <code>onStop st:</code> / <code>onResume st:</code> or <code>onStopState</code> / <code>onResumeState</code> so callbacks do not capture the driver in a reference cycle. Core <code>fefsm</code> and <code>fefsm/fsm_scheduler</code> have zero external dependencies and support stack-allocated <code>var</code> value contexts.</li>
             </ul>
           </section>
 

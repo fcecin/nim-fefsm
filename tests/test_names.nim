@@ -2,7 +2,11 @@
 ## of `fefsm` do not collide with common application identifiers or module names.
 
 import std/[os, osproc, unittest]
-import fefsm, fefsm/fsm_driver, fefsm/fsm_composition
+import fefsm, fefsm/fsm_composition
+when defined(fefsmNoChronos):
+  import fefsm/fsm_scheduler
+else:
+  import fefsm/fsm_driver
 
 # Top-level variables sharing common module names must NOT collide with
 # `fefsm/fsm_*` imports!
@@ -110,6 +114,7 @@ suite "Namespace hygiene":
       refuse("size", "too large") == "size:too large"
       noValue(41) == 42
       FsmCircuit().parts.len == 0
+      not FsmScheduler.new().isNil
 
   test "cross-module external types named Driver, Region, Bits, Circuit, Scheduler do not clash with fefsm":
     let root = currentSourcePath().parentDir().parentDir()
@@ -134,10 +139,15 @@ proc newDriver*(x: int): Driver = Driver(id: x)
 func refuse*(a, b: string): string = a & b
 """,
     )
+    let driverImport =
+      when defined(fefsmNoChronos):
+        "import fefsm, fefsm/fsm_scheduler, fefsm/fsm_composition\n"
+      else:
+        "import fefsm, fefsm/fsm_driver, fefsm/fsm_composition\n"
     writeFile(
       dir / "caller.nim",
-      """
-import fefsm, fefsm/fsm_driver, fefsm/fsm_composition
+      driverImport &
+        """
 import ./driver
 
 let extD: Driver = driver.newDriver(7)

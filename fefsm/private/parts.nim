@@ -455,7 +455,7 @@ proc usesIdent*(n: NimNode, name: string): bool =
   of nnkExprColonExpr, nnkExprEqExpr:
     # Field name in object constructor or named call arg: only check RHS value.
     n.len >= 2 and usesIdent(n[1], name)
-  of nnkBlockStmt:
+  of nnkBlockStmt, nnkBlockExpr:
     n.len >= 2 and usesIdent(n[1], name)
   of nnkBreakStmt:
     false
@@ -493,7 +493,7 @@ proc usesIdent*(n: NimNode, name: string): bool =
       elif usesIdent(ch, name):
         return true
     false
-  of nnkElifBranch, nnkWhileStmt:
+  of nnkElifBranch, nnkElifExpr, nnkWhileStmt:
     if n.len >= 2:
       if usesIdent(n[0], name):
         return true
@@ -575,3 +575,14 @@ proc usesIdent*(n: NimNode, name: string): bool =
       if usesIdent(child, name):
         return true
     false
+
+template fefsmRegions*(names: static string) {.pragma.}
+  ## Internal compile-time metadata pragma attached to `machine`-generated state
+  ## enums so `drive` can verify region names across selective and `import nil`
+  ## module imports without relying on unqualified lexical visibility.
+
+func fefsmEffectSet*[E](effects: set[E]): set[E] {.inline.} =
+  effects
+
+func fefsmEffectSet*[E: enum](effect: E): set[E] {.inline.} =
+  {effect}

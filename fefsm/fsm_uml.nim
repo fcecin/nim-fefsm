@@ -16,24 +16,16 @@
 
 import std/[macros, strutils]
 import ./[fsm_core, fsm_verification]
-import ./private/parts
+import ./private/[parts, uml_internal]
+
+export uml_internal.FsmGuardTerm, uml_internal.FsmArrowGuardLabel
 
 type
-  FsmGuardTerm*[G] = object
-    ## A positive (`G`) or negated (`!G` / `not G`) guard term.
-    guard*: G
-    negated*: bool
-
   FsmArrowLabel*[T, G, E] = object
     triggers*: set[T]
     guards*: set[G]
     negated*: set[G]
     effects*: set[E]
-
-  FsmArrowGuardLabel*[T, G] = object
-    triggers*: set[T]
-    guards*: set[G]
-    negated*: set[G]
 
   FsmArrowEffectLabel*[T, E] = object
     triggers*: set[T]
@@ -52,12 +44,6 @@ type
     target*: S
     effects*: set[E]
 
-func fefsmGuardTerm*[G: enum](g: G): FsmGuardTerm[G] {.inline.} =
-  FsmGuardTerm[G](guard: g, negated: false)
-
-func fefsmGuardTerm*[G: enum](term: FsmGuardTerm[G]): FsmGuardTerm[G] {.inline.} =
-  term
-
 func `!`*[G: enum](g: G): FsmGuardTerm[G] {.inline.} =
   ## Negates a guard in an arrow label: `A -- T[!Ready] --> B`.
   FsmGuardTerm[G](guard: g, negated: true)
@@ -66,58 +52,23 @@ func `not`*[G: enum](g: G): FsmGuardTerm[G] {.inline.} =
   ## Negates a guard in an arrow label: `A -- T[not Ready] --> B`.
   FsmGuardTerm[G](guard: g, negated: true)
 
-func fefsmGuardLabel*[T: enum, G: enum](
-    trigger: T, guards: varargs[FsmGuardTerm[G]]
-): FsmArrowGuardLabel[T, G] =
-  ## Builds a guard label from explicit `FsmGuardTerm`s (used by `machine` and `build`).
-  result.triggers = {trigger}
-  for term in guards:
-    if term.negated:
-      result.negated.incl(term.guard)
-    else:
-      result.guards.incl(term.guard)
+macro `[]`*[T: enum](trigger: T, guards: varargs[untyped]): untyped =
+  ## Attaches positive (`G`) and/or negated (`!G` / `not G`) guards to a trigger
+  ## in direct arrow notation: `A -- Go[Ready, !Fast] --> B`.
+  if guards.len == 0:
+    error("empty guard list `[]` is not allowed", trigger)
+  result = newCall(bindSym"fefsmGuardLabel", trigger)
+  for g in guards:
+    result.add(newCall(bindSym"fefsmGuardTerm", g))
 
-func fefsmGuardLabel*[T: enum, G: enum](
-    triggers: set[T], guards: varargs[FsmGuardTerm[G]]
-): FsmArrowGuardLabel[T, G] =
-  result.triggers = triggers
-  for term in guards:
-    if term.negated:
-      result.negated.incl(term.guard)
-    else:
-      result.guards.incl(term.guard)
-
-func `[]`*[T: enum, G: enum](trigger: T, guards: varargs[G]): FsmArrowGuardLabel[T, G] =
-  result.triggers = {trigger}
-  for guard in guards:
-    result.guards.incl(guard)
-
-func `[]`*[T: enum, G: enum](
-    triggers: set[T], guards: varargs[G]
-): FsmArrowGuardLabel[T, G] =
-  result.triggers = triggers
-  for guard in guards:
-    result.guards.incl(guard)
-
-func `[]`*[T: enum, G: enum](
-    trigger: T, guards: varargs[FsmGuardTerm[G], fefsmGuardTerm]
-): FsmArrowGuardLabel[T, G] =
-  result.triggers = {trigger}
-  for term in guards:
-    if term.negated:
-      result.negated.incl(term.guard)
-    else:
-      result.guards.incl(term.guard)
-
-func `[]`*[T: enum, G: enum](
-    triggers: set[T], guards: varargs[FsmGuardTerm[G], fefsmGuardTerm]
-): FsmArrowGuardLabel[T, G] =
-  result.triggers = triggers
-  for term in guards:
-    if term.negated:
-      result.negated.incl(term.guard)
-    else:
-      result.guards.incl(term.guard)
+macro `[]`*[T: enum](triggers: set[T], guards: varargs[untyped]): untyped =
+  ## Attaches positive (`G`) and/or negated (`!G` / `not G`) guards to a trigger
+  ## set in direct arrow notation: `A -- {Go, Retry}[Ready, !Fast] --> B`.
+  if guards.len == 0:
+    error("empty guard list `[]` is not allowed", triggers)
+  result = newCall(bindSym"fefsmGuardLabel", triggers)
+  for g in guards:
+    result.add(newCall(bindSym"fefsmGuardTerm", g))
 
 func `/`*[T: enum, E: enum](trigger: T, effects: set[E]): FsmArrowEffectLabel[T, E] =
   FsmArrowEffectLabel[T, E](triggers: {trigger}, effects: effects)
@@ -209,12 +160,6 @@ func `/`*[S, E: enum](se: FsmStateEffects[S, E], effect: E): FsmStateEffects[S, 
   result = se
   result.effects.incl(effect)
 
-func fefsmEffectSet*[E](effects: set[E]): set[E] {.inline.} =
-  effects
-
-func fefsmEffectSet*[E: enum](effect: E): set[E] {.inline.} =
-  {effect}
-
 func initial*[S: enum, E: enum](label: FsmArrowEffectLabel[S, E]): FsmStartArrow[S, E] =
   if label.triggers.card != 1:
     raiseAssert "initial transition must target exactly one state"
@@ -223,6 +168,9 @@ func initial*[S: enum, E: enum](label: FsmArrowEffectLabel[S, E]): FsmStartArrow
   result.effects = label.effects
 
 func add*[S, T, G, E](m: var FsmMachine[S, T, G, E], arrow: FsmStartArrow[S, E]) =
+  when E is FsmNoEffect:
+    if arrow.effects != {}:
+      raiseAssert "start effects cannot be non-empty when machine uses FsmNoEffect"
   m.initial = arrow.target
   m.startEffects = arrow.effects
 

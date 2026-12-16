@@ -582,3 +582,40 @@ suite "Verification":
     var dummy: VerifyDummyCtx
     let fired = mFinalExit.resolve(dummy, Done, Go, {Go})
     check not fired.handled
+
+  test "guard constraint SAT solver enforces FsmMaxSatNodes cap on exponential instances":
+    # Regression: solveGuardConstraints previously had no node limit on DPLL branching,
+    # allowing pathological unsatisfiable guard constraints to hang the Nim VM or runtime
+    # indefinitely. Pigeonhole principle PHP(10, 9) (10 pigeons into 9 holes: 90 guards,
+    # 10 exhaustives of size 9, 9 exclusives of size 10; 9! = 362,880 > FsmMaxSatNodes)
+    # must fail fast with AssertionDefect instead of hanging.
+    const
+      pigeons = 10
+      holes = 9
+    var model = FsmModel(
+      states: @["Idle", "Done"],
+      triggers: @["Go"],
+      guards: newSeq[string](pigeons * holes),
+      initial: 0,
+      final: toBits([1]),
+      transitions: @[@[FsmModelTransition(triggers: toBits([0]), target: 1)], @[]],
+      stateTriggers: @[toBits([0]), FsmBits()],
+      declared: toBits([0]),
+      ambient: @[FsmBits(), FsmBits()],
+      entries: @[@[], @[]],
+      exits: @[@[], @[]],
+    )
+    for i in 0 ..< pigeons * holes:
+      model.guards[i] = "p" & $i
+    for p in 0 ..< pigeons:
+      var row: FsmBits
+      for h in 0 ..< holes:
+        row.incl(p * holes + h)
+      model.exhaustives.add(row)
+    for h in 0 ..< holes:
+      var col: FsmBits
+      for p in 0 ..< pigeons:
+        col.incl(p * holes + h)
+      model.exclusives.add(col)
+    expect AssertionDefect:
+      discard model.isSatisfiable(FsmBits(), FsmBits())

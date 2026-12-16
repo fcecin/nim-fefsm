@@ -66,8 +66,10 @@ proc outputBlocks(): seq[CodeBlock] =
 
 func holdsLines(source, text: string): bool =
   ## True when `text` is not empty and its lines are whole lines of `source`,
-  ## one after the other.
-  text.len > 0 and ("\n" & text & "\n") in ("\n" & source & "\n")
+  ## one after the other. Normalizes CRLF for Windows checkouts.
+  let src = source.replace("\r\n", "\n")
+  let txt = text.replace("\r\n", "\n")
+  txt.len > 0 and ("\n" & txt & "\n") in ("\n" & src & "\n")
 
 proc data(): JsonNode =
   let text = readFile(root / "docs" / "assets" / "data.js")
@@ -233,7 +235,18 @@ suite "The site":
       ("fsm_coverage", "summary"),
       ("fsm_erasure", "validateModel"),
       ("fsm_uml", "`/`"),
-      ("fsm_uml", "fefsmEffectSet"),
+      ("fsm_uml", "regionEntry"),
+      ("fsm_scheduler", "FsmScheduler"),
+      ("fsm_scheduler", "cascade"),
     ]:
       checkpoint(module & "." & sym)
       check hasSym(module, sym)
+    # Internal macro helpers and ARC/ORC hooks must never appear in API docs.
+    for module, info in api:
+      for entry in info["entries"]:
+        let nm = entry["name"].getStr()
+        checkpoint(module & "." & nm)
+        check:
+          not nm.startsWith("fefsm")
+          not nm.startsWith("=")
+          not nm.startsWith("`=")

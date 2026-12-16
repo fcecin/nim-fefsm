@@ -90,7 +90,7 @@ proc macroExpansions(examples: openArray[(string, string, string)]): JsonNode =
 
 const apiModules = [
   "fsm_core", "fsm_uml", "fsm_declaration", "fsm_implementation", "fsm_verification", "fsm_render", "fsm_coverage",
-  "fsm_equivalence", "fsm_erasure", "fsm_composition", "fsm_driver",
+  "fsm_equivalence", "fsm_erasure", "fsm_composition", "fsm_scheduler", "fsm_driver",
 ]
 
 func unescaped(html: string): string =
@@ -112,9 +112,12 @@ proc api(): JsonNode =
     let doc = parseFile(folder / (module & ".json"))
     var entries = newJArray()
     for entry in doc["entries"]:
+      let symName = unescaped(entry["name"].getStr)
+      if symName.startsWith("fefsm") or symName.startsWith("=") or symName.startsWith("`="):
+        continue
       entries.add(
         %*{
-          "name": unescaped(entry["name"].getStr),
+          "name": symName,
           "kind": entry["type"],
           "line": entry["line"],
           "code": entry["code"],
@@ -159,9 +162,19 @@ proc runModules(): seq[JsonNode] =
         options = {poUsePath, poStdErrToStdOut},
       )
     )
+  proc readToEof(s: Stream): string =
+    var buf: array[4096, char]
+    while true:
+      let n = s.readData(addr buf[0], buf.len)
+      if n <= 0:
+        break
+      let prev = result.len
+      result.setLen(prev + n)
+      copyMem(addr result[prev], addr buf[0], n)
+
   var outputs: seq[(int, string)]
   for process in processes:
-    let output = process.outputStream.readAll()
+    let output = readToEof(process.outputStream)
     outputs.add((process.waitForExit(), output))
     process.close()
   for i, (code, output) in outputs:

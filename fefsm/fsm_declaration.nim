@@ -25,7 +25,7 @@
 
 import std/[macros, strutils]
 import ./[fsm_core, fsm_uml, fsm_verification]
-import ./private/parts
+import ./private/[parts, uml_internal]
 
 type
   Kind = enum
@@ -49,7 +49,9 @@ type
     parameterized: bool
     initial: NimNode
     startEffects: seq[NimNode]
-    final, ambient: NimNode
+    final, ambient, ambientLine: NimNode
+    ambientRaw: seq[tuple[line: NimNode, inControlFlow: bool, locals: seq[string]]]
+    ambientDecls: seq[tuple[states, trigs: NimNode, locals: seq[string]]]
     extraStates: seq[NimNode]
     effects: seq[NimNode]
     guardsLine: NimNode
@@ -731,7 +733,7 @@ proc scanDirective(
   let head =
     if rawHead.eqIdent("oneOf"): "oneOf"
     else: rawHead.toLowerAscii
-  if inControlFlow and head in ["initial", "final", "states", "ambient", "effects", "guards"]:
+  if inControlFlow and head in ["initial", "final", "states", "effects", "guards"]:
     error(
       "`" & rawHead & "` must be declared at the top level of `machine`, not inside control flow",
       line,
@@ -773,10 +775,12 @@ proc scanDirective(
       c.extraStates.add(st)
     true
   of "ambient":
-    once(c.ambient, line)
-    c.ambient = setOf(line, 1, "`ambient` takes trigger names, e.g. `ambient Stop, Reset`")
-    if parameterized:
-      checkNoLocalRef(c.ambient, "ambient", scopeLocals)
+    if inControlFlow and line.len < 3:
+      error(
+        "machine-wide `ambient` must be declared at the top level of `machine`; use `ambient State, {Triggers}` inside control flow",
+        line,
+      )
+    c.ambientRaw.add((line, inControlFlow, @scopeLocals))
     true
   of "effects":
     for effect in line[1 ..^ 1]:
@@ -1077,9 +1081,56 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
     for state in names:
       c.states.addName($state)
 
+  proc isAmbientStateTarget(n: NimNode): bool =
+    if n.kind != nnkIdent:
+      return true
+    if c.states.hasName($n):
+      return true
+    let idx = c.aliasIndex($n)
+    if idx >= 0:
+      if c.aliases[idx].isRegion:
+        return true
+      var leaves: seq[NimNode]
+      c.leaves(c.aliases[idx].value, leaves, includeSubtracted = false)
+      if leaves.len > 0:
+        for lf in leaves:
+          if not c.states.hasName($lf):
+            return false
+        return true
+    false
+
+  for (line, inCf, locs) in c.ambientRaw:
+    let isPerState =
+      if inCf:
+        true
+      elif line.len == 2:
+        false
+      elif line[1].kind != nnkIdent or line[2].kind != nnkIdent:
+        true
+      else:
+        isAmbientStateTarget(line[1])
+    if isPerState:
+      let stExpr = line[1]
+      let trExpr = setOf(
+        line, 2, "`ambient` takes state(s) and triggers, e.g. `ambient Idle, {Cancel}` or `ambient Idle, {}`"
+      )
+      var stNames: seq[NimNode]
+      c.leaves(stExpr, stNames, localVars = locs, includeSubtracted = false)
+      for st in stNames:
+        c.states.addName($st)
+      c.ambientDecls.add((stExpr, trExpr, locs))
+    else:
+      once(c.ambient, line)
+      c.ambientLine = line
+      c.ambient = setOf(line, 1, "`ambient` takes trigger names, e.g. `ambient Stop, Reset`")
+      if parameterized:
+        checkNoLocalRef(c.ambient, "ambient", locs)
+
   var triggerSets: seq[tuple[trigs: NimNode, locals: seq[string]]]
   if not c.ambient.isNil:
     triggerSets.add((c.ambient, @[]))
+  for (_, trigs, locs) in c.ambientDecls:
+    triggerSets.add((trigs, locs))
   for (_, trigs, locs) in c.triggerDecls:
     triggerSets.add((trigs, locs))
   for item in c.extraTriggerSets:
@@ -1107,6 +1158,8 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
     c.expect(r.value, State, machineName)
   for cr in c.condRegions:
     c.expect(cr.value, State, machineName, cr.locals)
+  for (stExpr, _, locs) in c.ambientDecls:
+    c.expect(stExpr, State, machineName, locs)
   for (tset, locs) in triggerSets:
     c.expect(tset, Trigger, machineName, locs)
 
@@ -1329,6 +1382,20 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
           c.qualifySetExpr(trigs, triggerType),
         )
       )
+    for (stExpr, trigs, _) in c.ambientDecls:
+      let stateArg =
+        if stExpr.kind == nnkIdent and c.aliasIndex($stExpr) < 0:
+          c.qualify(stExpr, stateType)
+        else:
+          c.qualifySetExpr(stExpr, stateType)
+      buildLines.add(
+        newCall(
+          bindSym"setAmbient",
+          machineVar,
+          stateArg,
+          c.qualifySetExpr(trigs, triggerType),
+        )
+      )
   else:
     # Hoist top-level `const` aliases and `region` state sets in dependency order
     # so `final`, `ambient`, `initial / fx`, and forward references all work.
@@ -1404,7 +1471,7 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
             result.add(n[0])
           for i in 1 ..< n.len:
             result.add(qualifyExpr(n[i], scopeLocals, activeRegions))
-      of nnkBlockStmt:
+      of nnkBlockStmt, nnkBlockExpr:
         result = copyNimNode(n)
         if n.len >= 2:
           result.add(n[0], qualifyExpr(n[1], scopeLocals, activeRegions))
@@ -1414,23 +1481,42 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
       of nnkBreakStmt:
         result = n
       of nnkLetSection, nnkVarSection:
+        var curLocals = @scopeLocals
+        var curRegions = @activeRegions
         result = copyNimNode(n)
         for def in n:
           if def.kind in {nnkIdentDefs, nnkVarTuple}:
             var nd = copyNimNode(def)
             for i in 0 ..< def.len - 1:
               nd.add(def[i])
-            nd.add(qualifyExpr(def[^1], scopeLocals, activeRegions))
+            nd.add(qualifyExpr(def[^1], curLocals, curRegions))
             result.add(nd)
+            var added: seq[string]
+            if def.kind == nnkIdentDefs:
+              for i in 0 ..< def.len - 2:
+                collectDeclPattern(def[i], added)
+            else:
+              for i in 0 ..< def.len - 1:
+                collectDeclPattern(def[i], added)
+            for nm in added:
+              curLocals.addName(nm)
+            dropNames(curRegions, added)
           else:
             result.add(def)
       of nnkConstSection:
+        var curLocals = @scopeLocals
+        var curRegions = @activeRegions
         result = copyNimNode(n)
         for def in n:
           if def.kind == nnkConstDef and def.len >= 3:
             var nd = copyNimNode(def)
-            nd.add(def[0], def[1], qualifyExpr(def[2], scopeLocals, activeRegions))
+            nd.add(def[0], def[1], qualifyExpr(def[2], curLocals, curRegions))
             result.add(nd)
+            var added: seq[string]
+            collectDeclPattern(def[0], added)
+            for nm in added:
+              curLocals.addName(nm)
+            dropNames(curRegions, added)
           else:
             result.add(def)
       else:
@@ -1495,6 +1581,8 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
       of nnkConstSection:
         if not inControlFlow:
           return newEmptyNode()
+        var curLocals = scopeLocals
+        var curRegions = activeRegions
         result = newStmtList()
         for def in n:
           if def.kind == nnkCommentStmt:
@@ -1504,17 +1592,45 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
           result.add(
             nnkConstSection.newTree(
               nnkConstDef.newTree(
-                def[0], def[1], qualifyExpr(def[2], scopeLocals, activeRegions)
+                def[0], def[1], qualifyExpr(def[2], curLocals, curRegions)
               )
             ).withPlace(def)
           )
+          var added: seq[string]
+          collectDeclPattern(def[0], added)
+          for nm in added:
+            curLocals.addName(nm)
+          dropNames(curRegions, added)
       of nnkCommand:
         if n[0].kind == nnkIdent:
           let rawH = $n[0]
           let h = if rawH.eqIdent("oneOf"): "oneOf" else: rawH.toLowerAscii
           case h
-          of "initial", "final", "states", "ambient", "effects", "guards":
+          of "initial", "final", "states", "effects", "guards":
             return newEmptyNode()
+          of "ambient":
+            if not inControlFlow and n == c.ambientLine:
+              return newEmptyNode()
+            let trigs = setOf(n, 2, "`ambient` takes state(s) and triggers")
+            let trigExpr =
+              if trigs.kind == nnkIdent and scopeLocals.hasName($trigs):
+                trigs
+              else:
+                c.qualifySetExpr(trigs, triggerType, scopeLocals)
+            let stateExpr =
+              if n[1].kind == nnkIdent and
+                  (scopeLocals.hasName($n[1]) or activeRegions.hasName($n[1])):
+                n[1]
+              elif n[1].kind == nnkIdent and c.aliasIndex($n[1]) < 0:
+                qualifyExpr(n[1], scopeLocals, activeRegions)
+              else:
+                c.qualifySetExpr(n[1], stateType, scopeLocals, activeRegions)
+            return newCall(
+              bindSym"setAmbient",
+              machineVar,
+              stateExpr,
+              trigExpr,
+            ).withPlace(n)
           of "region":
             let rName = $n[1][0]
             if not inControlFlow:
@@ -1645,28 +1761,6 @@ proc buildMachine(name, head, body: NimNode, parameterized: bool): NimNode =
     ),
   )
   built.copyLineInfo(name)
-
-  let regNameParam = ident"name"
-  let cmpSym = bindSym"cmpIgnoreStyle"
-  var regCheck: NimNode = newLit(false)
-  for rName in declaredRegions:
-    let firstChar = newLit(rName[0])
-    let rLit = newLit(rName)
-    let oneCheck = quote do:
-      `regNameParam`.len > 0 and `regNameParam`[0] == `firstChar` and
-        `cmpSym`(`regNameParam`, `rLit`) == 0
-    regCheck =
-      if regCheck.kind == nnkIdent or regCheck.kind == nnkIntLit or
-          (regCheck.kind == nnkSym and $regCheck == "false"):
-        oneCheck
-      else:
-        infix(regCheck, "or", oneCheck)
-  let stTypeIdent = ident(prefix & "State")
-  result.add quote do:
-    func fefsmHasDeclaredRegion*(
-        _: typedesc[`stTypeIdent`], `regNameParam`: string
-    ): bool {.compileTime.} =
-      `regCheck`
 
   if not parameterized:
     let checked = newCall(bindSym"verified", built)

@@ -92,6 +92,8 @@ macro refuseUnfit(
 proc unwrapTypeDesc(n: NimNode): NimNode =
   if n.kind == nnkBracketExpr and n.len == 2 and n[0].eqIdent("typedesc"):
     return n[1]
+  if n.kind == nnkCall and n.len == 3 and n[1].eqIdent("typedesc"):
+    return n[2]
   n
 
 macro refuseWrongEvent*(
@@ -126,6 +128,114 @@ macro refuseWrongEvent*(
       "`, got `" & gotName & "`",
     loc,
   )
+
+proc isOpenParamType(t: NimNode): bool =
+  t.kind == nnkEmpty or
+    (t.kind in {nnkIdent, nnkSym} and
+      ($t).toLowerAscii in ["auto", "untyped", "typed", "any"])
+
+proc mentionsAnyIdent(n: NimNode, names: openArray[string]): bool =
+  case n.kind
+  of nnkIdent, nnkSym:
+    for nm in names:
+      if eqIdent($n, nm):
+        return true
+    false
+  else:
+    for ch in n:
+      if mentionsAnyIdent(ch, names):
+        return true
+    false
+
+macro refuseMissingLifecycleEffect*(hooks: typed, ctx, effect: typed): untyped =
+  ## Fails compilation when no 2-arg `runEffect(ctx, effect)` compiles AND no
+  ## 3-arg `runEffect(ctx, effect, _)` matches `(ctx, effect)` — preventing
+  ## unrelated `runEffect` overloads in scope from masking a forgotten binding.
+  ## Delegates overload matching to Nim's own `compiles(...)` so subtypes,
+  ## generic aliases, `ref`/`ptr`/tuple/typeclass parameters, `auto`, and
+  ## templates follow exact Nim 2.2 semantics.
+  var procs: seq[NimNode]
+  if hooks.kind == nnkSym:
+    procs.add(hooks)
+  elif hooks.kind in {nnkClosedSymChoice, nnkOpenSymChoice}:
+    for choice in hooks:
+      procs.add(choice)
+  var checks: seq[NimNode]
+  for routine in procs:
+    let impl = routine.getImpl
+    if impl.kind notin {nnkProcDef, nnkFuncDef, nnkTemplateDef}:
+      continue
+    let types = parameterTypes(impl)
+    if types.len != 3 or types[0].isNil or types[1].isNil or types[2].isNil:
+      continue
+    var genNames: seq[string]
+    if impl[2].kind == nnkGenericParams:
+      for def in impl[2]:
+        for i in 0 ..< def.len - 2:
+          if def[i].kind in {nnkIdent, nnkSym}:
+            genNames.add($def[i])
+    let t0 = if types[0].kind == nnkVarTy: types[0][0] else: types[0]
+    let t1 = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
+    let p0 = genSym(nskProc, "probeCtx")
+    let p1 = genSym(nskProc, "probeEff")
+    let check0 =
+      if isOpenParamType(t0) or mentionsAnyIdent(t0, genNames):
+        newLit(true)
+      else:
+        quote do:
+          compiles(
+            (
+              block:
+                proc `p0`(x: `t0`) = discard
+                `p0`(`ctx`)
+            )
+          )
+    let check1 =
+      if isOpenParamType(t1) or mentionsAnyIdent(t1, genNames):
+        newLit(true)
+      else:
+        quote do:
+          compiles(
+            (
+              block:
+                proc `p1`(x: `t1`) = discard
+                `p1`(`effect`)
+            )
+          )
+    let fallbackCheck = infix(check0, "and", check1)
+    let evTy = types[2]
+    if impl.kind != nnkTemplateDef and not isOpenParamType(evTy) and
+        not mentionsAnyIdent(evTy, genNames):
+      checks.add quote do:
+        (
+          compiles((proc(ev: `evTy`) = discard)) and (
+            compiles(
+              (
+                proc(c: typeof(`ctx`), e: typeof(`effect`), ev: `evTy`) {.raises: [Exception].} =
+                  `routine`(c, e, ev)
+              )
+            ) or compiles(
+              (
+                proc(c: var typeof(`ctx`), e: typeof(`effect`), ev: `evTy`) {.raises: [Exception].} =
+                  `routine`(c, e, ev)
+              )
+            )
+          )
+        ) or (not compiles((proc(ev: `evTy`) = discard)) and (`fallbackCheck`))
+    else:
+      checks.add fallbackCheck
+  let msg =
+    "missing `runEffect(ctx, effect)` hook for start/state/region effects; " &
+    "bind the machine with `implement` or define `proc runEffect(ctx, effect)`"
+  if checks.len == 0:
+    error(msg, ctx)
+  var anyMatch = checks[0]
+  for i in 1 ..< checks.len:
+    anyMatch = infix(anyMatch, "or", checks[i])
+  let errPragma = nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", newLit(msg)))
+  result = quote do:
+    when not (`anyMatch`):
+      `errPragma`
 
 template refuseUnfitUnhandled*(ctx, state, event: typed) =
   ## Fails compilation if an `unhandled` proc matches `(ctx, state, _)` with

@@ -9,6 +9,8 @@
 ##
 ## * Import `fefsm` for core machines, the `machine` and `implement` macros,
 ##   verification, rendering, coverage, and equivalence checking.
+## * Import `fefsm/fsm_scheduler` for the pure-Nim (zero-dependency) `FsmScheduler`
+##   handle and `cascade` boundary helper (also re-exported by `fefsm/fsm_driver`).
 ## * Import `fefsm/fsm_driver` to run machines asynchronously with `chronos`
 ##   (including the `drive` macro, visits, activities, timers, and cascades).
 ## * Import `fefsm/fsm_composition` to wire multiple machines into a `FsmCircuit` and

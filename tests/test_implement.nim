@@ -3,8 +3,11 @@
 ## machines), `hooks external`, and cross-module encapsulation of private fields
 ## and helpers.
 
-import std/[os, osproc, strformat, sugar, unittest]
-import fefsm, fefsm/fsm_driver
+import std/[strformat, sugar, unittest]
+import fefsm
+when not defined(fefsmNoChronos):
+  import std/[os, osproc]
+  import fefsm/fsm_driver
 
 machine guardShapes:
   initial A
@@ -129,50 +132,55 @@ machine jobFlow(withRetry: bool):
   else:
     triggers Working, {Ok, Fail}
 
-type JobCtx = ref object
-  retries: int
-  answers: seq[JobFlowTrigger]
-  stepLog: seq[string]
-  invalidLog: seq[string]
+when not defined(fefsmNoChronos):
+  type JobCtx = ref object
+    retries: int
+    answers: seq[JobFlowTrigger]
+    stepLog: seq[string]
+    invalidLog: seq[string]
+    invalidHit: Future[void].Raising([CancelledError])
 
-const retryStates = {JobFlowState.Retry}
+  const retryStates = {JobFlowState.Retry}
 
-drive JobFlowMachine(j: JobCtx):
-  guard CanRetry = j.retries < 1
-  effect Bump = inc j.retries
+  drive JobFlowMachine(j: JobCtx):
+    guard CanRetry = j.retries < 1
+    effect Bump = inc j.retries
 
-  activity Working:
-    await sleepAsync(2.milliseconds)
-    let ans = j.answers[0]
-    j.answers.delete(0)
-    return ans
+    activity Working:
+      await sleepAsync(ZeroDuration)
+      let ans = j.answers[0]
+      j.answers.delete(0)
+      return ans
 
-  # State-set alias timer AND unquoted region timer on a parameterized FsmMachine type!
-  after retryStates, 5.milliseconds, Tick
-  after active, 200.milliseconds, Timeout
-  onStep ev, fired = j.stepLog.add($ev & "->" & $fired.target)
-  onInvalidEvent st, ev = j.invalidLog.add($st & ":" & $ev)
+    # State-set alias timer AND unquoted region timer on a parameterized FsmMachine type!
+    after retryStates, ZeroDuration, Tick
+    after active, 2.seconds, Timeout
+    onStep ev, fired = j.stepLog.add($ev & "->" & $fired.target)
+    onInvalidEvent st, ev:
+      j.invalidLog.add($st & ":" & $ev)
+      if not j.invalidHit.isNil and not j.invalidHit.finished():
+        j.invalidHit.complete()
 
-# Separate `implement` + `drive` with `hooks external`
-machine mini:
-  initial Off
-  final Done
-  effects Click
-  Off -- Push / {Click} --> Done
-  triggers Off, Push
+  # Separate `implement` + `drive` with `hooks external`
+  machine mini:
+    initial Off
+    final Done
+    effects Click
+    Off -- Push / {Click} --> Done
+    triggers Off, Push
 
-type MiniCtx = ref object
-  clicks: int
+  type MiniCtx = ref object
+    clicks: int
 
-proc runEffect(m: MiniCtx, e: MiniEffect) {.gcsafe, raises: [].} =
-  case e
-  of Click: inc m.clicks
+  proc runEffect(m: MiniCtx, e: MiniEffect) {.gcsafe, raises: [].} =
+    case e
+    of Click: inc m.clicks
 
-drive mini(m: MiniCtx):
-  hooks external
-  activity Off:
-    await sleepAsync(2.milliseconds)
-    return Push
+  drive mini(m: MiniCtx):
+    hooks external
+    activity Off:
+      await sleepAsync(ZeroDuration)
+      return Push
 
 machine valGate:
   initial Locked / {Boot}
@@ -278,126 +286,175 @@ implement peerRelay(c: PeerCtx, ev: PeerEv):
   effect Record = c.log.add("rec:" & ev.tag)
   unhandled = c.log.add("unh:" & $state & ":" & ev.tag)
 
-# Var machine with string region timer + holder.mach field access + context-reading timer event!
-type MachHolder = object
-  heldFlow: JobFlowMachine
+when not defined(fefsmNoChronos):
+  # Var machine with string region timer + holder.mach field access + context-reading timer event!
+  type MachHolder = object
+    heldFlow: JobFlowMachine
 
-var holder = MachHolder(heldFlow: jobFlow(withRetry = true))
+  var holder = MachHolder(heldFlow: jobFlow(withRetry = true))
 
-type HeldCtx = ref object
-  hits: int
+  type HeldCtx = ref object
+    hits: int
 
-drive holder.heldFlow(c: HeldCtx):
-  guard CanRetry = false
-  effect Bump = inc c.hits
-  after "active", 100.milliseconds, Timeout
+  drive holder.heldFlow(c: HeldCtx):
+    guard CanRetry = false
+    effect Bump = inc c.hits
+    after "active", 100.milliseconds, Timeout
 
-machine ctxTimerMach:
-  initial Asking
-  final Done
-  effects Save
-  Asking -- Timeout / {Save} --> Done
-  triggers Asking, Timeout
+  machine ctxTimerMach:
+    initial Asking
+    final Done
+    effects Save
+    Asking -- Timeout / {Save} --> Done
+    triggers Asking, Timeout
 
-type
-  CtxTimerEv = object
-    trigger: CtxTimerMachTrigger
-    tag: string
-  CtxTimerCtx = ref object
-    tag: string
-    saved: string
+  type
+    CtxTimerEv = object
+      trigger: CtxTimerMachTrigger
+      tag: string
+    CtxTimerCtx = ref object
+      tag: string
+      saved: string
 
-drive ctxTimerMach(c: CtxTimerCtx, ev: CtxTimerEv):
-  effect Save:
-    c.saved = ev.tag
-  after Asking, 5.milliseconds, CtxTimerEv(trigger: CtxTimerMachTrigger.Timeout, tag: c.tag)
+  drive ctxTimerMach(c: CtxTimerCtx, ev: CtxTimerEv):
+    effect Save:
+      c.saved = ev.tag
+    after Asking, 5.milliseconds, CtxTimerEv(trigger: CtxTimerMachTrigger.Timeout, tag: c.tag)
 
-# Plain value `object` context with `hooks external` `var` hooks: drive callbacks
-# and activities must observe the live `driver.ctx`, not a stale construction copy!
-type
-  ValDriveSink = ref object
-    seenInStep: seq[int]
-    seenInAct: seq[int]
-  ValDriveCtx = object
-    count: int
-    sink: ValDriveSink
+  # Plain value `object` context with `hooks external` `var` hooks: drive callbacks
+  # and activities must observe the live `driver.ctx`, not a stale construction copy!
+  type
+    ValDriveSink = ref object
+      seenInStep: seq[int]
+      seenInAct: seq[int]
+    ValDriveCtx = object
+      count: int
+      sink: ValDriveSink
 
-machine valDriveMach:
-  initial Idle
-  final Done
-  effects Bump
-  Idle -- Go / {Bump} --> Work
-  Work -- Finish / {Bump} --> Done
-  triggers Idle, Go
-  triggers Work, Finish
+  machine valDriveMach:
+    initial Idle
+    final Done
+    effects Bump
+    Idle -- Go / {Bump} --> Work
+    Work -- Finish / {Bump} --> Done
+    triggers Idle, Go
+    triggers Work, Finish
 
-proc runEffect(c: var ValDriveCtx, e: ValDriveMachEffect) {.gcsafe, raises: [].} =
-  case e
-  of Bump: inc c.count
+  proc runEffect(c: var ValDriveCtx, e: ValDriveMachEffect) {.gcsafe, raises: [].} =
+    case e
+    of Bump: inc c.count
 
-drive valDriveMach(c: ValDriveCtx):
-  hooks external
-  activity Work:
-    c.sink.seenInAct.add(c.count)
-    await sleepAsync(2.milliseconds)
-    return ValDriveMachTrigger.Finish
-  onStep ev:
-    c.sink.seenInStep.add(c.count)
+  drive valDriveMach(c: ValDriveCtx):
+    hooks external
+    activity Work:
+      c.sink.seenInAct.add(c.count)
+      await sleepAsync(2.milliseconds)
+      return ValDriveMachTrigger.Finish
+    onStep ev:
+      c.sink.seenInStep.add(c.count)
 
-# Machine type with context parameter named `machine` + 1-arg `onStep ev:`!
-type NamedMachCtx = ref object
-  steps: int
+  # Machine type with context parameter named `machine` + 1-arg `onStep ev:`!
+  type NamedMachCtx = ref object
+    steps: int
 
-drive JobFlowMachine(machine: NamedMachCtx):
-  guard CanRetry = false
-  effect Bump: discard
-  onStep ev:
-    inc machine.steps
+  # Regression for drive timer scoping and evaluation count:
+  # 1. Timer targets referencing ctx (like `c.targetStates`) previously failed to
+  #    compile when the static check was emitted at module top level outside initProc.
+  # 2. Side-effecting delay/event expressions previously ran at import time and/or
+  #    once per state in a multi-state `after` loop instead of once at construction.
+  # 3. A ctx field sharing a region name (`c.waiting` vs `region waiting`) must bind
+  #    a state-set timer on `c.waiting`, NOT hijack into a region timer for `"waiting"`.
+  machine singleEvalTimerMach:
+    initial Idle
+    final Done
+    region waiting = {S1, S2}
+    Idle -- Go --> S1
+    S1 -- Hop --> S2
+    {S1, S2} -- Timeout --> Done
+    triggers Idle, Go
+    triggers S1, {Hop, Timeout}
+    triggers S2, Timeout
 
-# Hand-written named alias with FsmNoGuard (`[H2]`), typeof alias (`[M9]`),
-# plus `onAbort`/`onDrop` clauses (`[M7]`) and qualified region timer (`[M30]`)!
-type
-  ManS = enum ManIdle, ManWork, ManDone
-  ManT = enum ManGo, ManEnd
-  ManE = enum ManPing
-  ManualNoGuardMach = FsmMachine[ManS, ManT, FsmNoGuard, ManE]
-  ManCtx = ref object
-    pings: int
-    aborts: seq[ManS]
-    drops: seq[ManT]
+  type
+    SingleEvalEv = object
+      trigger: SingleEvalTimerMachTrigger
+      seqNo: int
+    SingleEvalCfg = object
+      waiting: set[SingleEvalTimerMachState]
+    SingleEvalCtx = ref object
+      delayCalls: int
+      evCalls: int
+      waiting: set[SingleEvalTimerMachState]
+      cfg: SingleEvalCfg
 
-notation(ManS, ManT, FsmNoGuard, ManE)
+  proc mkSingleDelay(c: SingleEvalCtx): Duration {.gcsafe, raises: [].} =
+    inc c.delayCalls
+    ZeroDuration
 
-drive ManualNoGuardMach(c: ManCtx):
-  effect ManPing = inc c.pings
-  activity ManWork:
-    await sleepAsync(200.milliseconds)
-    return ManEnd
-  onAbort st = c.aborts.add(st)
-  onDrop ev = c.drops.add(ev)
+  proc mkSingleEv(c: SingleEvalCtx): SingleEvalEv {.gcsafe, raises: [].} =
+    inc c.evCalls
+    SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Timeout, seqNo: c.evCalls)
 
-type MiniAliasType = typeof(mini)
-type MiniAliasCtx = ref object
-  hits: int
+  drive singleEvalTimerMach(c: SingleEvalCtx, ev: SingleEvalEv):
+    after c.waiting, c.mkSingleDelay(), c.mkSingleEv()
+    # Regression: nested field `c.cfg.waiting` (where `targetNode[0]` is nnkDotExpr,
+    # not nnkIdent) previously inverted the region-dot guard and hijacked into
+    # `region waiting` instead of reading `c.cfg.waiting`.
+    after c.cfg.waiting, ZeroDuration, SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Timeout, seqNo: 99)
 
-drive MiniAliasType(c: MiniAliasCtx):
-  effect Click = inc c.hits
+  drive JobFlowMachine(machine: NamedMachCtx):
+    guard CanRetry = false
+    effect Bump: discard
+    onStep ev:
+      inc machine.steps
 
-machine qualRegMach:
-  initial Idle
-  final Done
-  region waitZone = {WaitA, WaitB}
-  Idle -- Go --> WaitA
-  WaitA -- Hop --> WaitB
-  WaitB -- Hop --> WaitA
-  {WaitA, WaitB} -- Timeout --> Done
-  triggers Idle, Go
-  triggers WaitA, {Hop, Timeout}
-  triggers WaitB, {Hop, Timeout}
+  # Hand-written named alias with FsmNoGuard, typeof alias,
+  # plus `onAbort`/`onDrop` clauses and qualified region timer.
+  type
+    ManS = enum ManIdle, ManWork, ManDone
+    ManT = enum ManGo, ManEnd
+    ManE = enum ManPing
+    ManualNoGuardMach = FsmMachine[ManS, ManT, FsmNoGuard, ManE]
+    ManCtx = ref object
+      pings: int
+      aborts: seq[ManS]
+      drops: seq[ManT]
+      workStarted: Future[void].Raising([CancelledError])
 
-type QualRegCtx = ref object
-drive qualRegMach(c: QualRegCtx):
-  after test_implement.waitZone, 25.milliseconds, Timeout
+  notation(ManS, ManT, FsmNoGuard, ManE)
+
+  drive ManualNoGuardMach(c: ManCtx):
+    effect ManPing = inc c.pings
+    activity ManWork:
+      if not c.workStarted.isNil and not c.workStarted.finished():
+        c.workStarted.complete()
+      await Future[void].Raising([CancelledError]).init("manwork")
+      return ManEnd
+    onAbort st = c.aborts.add(st)
+    onDrop ev = c.drops.add(ev)
+
+  type MiniAliasType = typeof(mini)
+  type MiniAliasCtx = ref object
+    hits: int
+
+  drive MiniAliasType(c: MiniAliasCtx):
+    effect Click = inc c.hits
+
+  machine qualRegMach:
+    initial Idle
+    final Done
+    region waitZone = {WaitA, WaitB}
+    Idle -- Go --> WaitA
+    WaitA -- Hop --> WaitB
+    WaitB -- Hop --> WaitA
+    {WaitA, WaitB} -- Timeout --> Done
+    triggers Idle, Go
+    triggers WaitA, {Hop, Timeout}
+    triggers WaitB, {Hop, Timeout}
+
+  type QualRegCtx = ref object
+  drive qualRegMach(c: QualRegCtx):
+    after test_implement.waitZone, ZeroDuration, Timeout
 
 implement reqMach(c: ReqCtx, ev: ReqEvent):
   guard Ok = ev.id > 0
@@ -462,56 +519,57 @@ implement reqMach(c: ReqCtx, ev: ReqEvent):
     else:
       c.noteDiscardable()
 
-type GenDrvCtx = ref object
-  hits: int
+when not defined(fefsmNoChronos):
+  type GenDrvCtx = ref object
+    hits: int
 
-drive MyGenericMachine[State](c: GenDrvCtx, ev: ReqEvent):
-  guard Ok = ev.id > 0
-  effect BootLet = inc c.hits
-  effect BootFor: discard
-  effect BootBlock: discard
-  effect BootExcept: discard
-  effect BootWhen: discard
-  effect BootSugar: discard
-  effect ActTab = inc c.hits
-  effect ActAmp: discard
-  effect ActFmtCall: discard
-  effect ActFmtDot: discard
-  effect ActFmtColon: discard
-  after State.Ready, 50.milliseconds, ReqEvent(trigger: Trigger.Go, id: 1)
+  drive MyGenericMachine[State](c: GenDrvCtx, ev: ReqEvent):
+    guard Ok = ev.id > 0
+    effect BootLet = inc c.hits
+    effect BootFor: discard
+    effect BootBlock: discard
+    effect BootExcept: discard
+    effect BootWhen: discard
+    effect BootSugar: discard
+    effect ActTab = inc c.hits
+    effect ActAmp: discard
+    effect ActFmtCall: discard
+    effect ActFmtDot: discard
+    effect ActFmtColon: discard
+    after State.Ready, 50.milliseconds, ReqEvent(trigger: Trigger.Go, id: 1)
 
-var dynFlow: JobFlowMachine
+  var dynFlow: JobFlowMachine
 
-type VarFlowCtx = ref object
-  steps: int
+  type VarFlowCtx = ref object
+    steps: int
 
-# Same-named foreign symbol (`active`) must NOT clash with bare region timer `after active`!
-const active = 42
+  # Same-named foreign symbol (`active`) must NOT clash with bare region timer `after active`!
+  const active = 42
 
-drive dynFlow(c: VarFlowCtx):
-  guard CanRetry = false
-  effect Bump = inc c.steps
-  after active, 100.milliseconds, Timeout
+  drive dynFlow(c: VarFlowCtx):
+    guard CanRetry = false
+    effect Bump = inc c.steps
+    after active, 100.milliseconds, Timeout
 
-let letFlow = jobFlow(withRetry = false)
+  let letFlow = jobFlow(withRetry = false)
 
-type LetCtx = ref object
-  steps: int
+  type LetCtx = ref object
+    steps: int
 
-drive letFlow(c: LetCtx):
-  guard CanRetry = false
-  effect Bump = inc c.steps
-  activity Working:
-    await sleepAsync(1.milliseconds)
-    return JobFlowTrigger.Ok
+  drive letFlow(c: LetCtx):
+    guard CanRetry = false
+    effect Bump = inc c.steps
+    activity Working:
+      await sleepAsync(1.milliseconds)
+      return JobFlowTrigger.Ok
 
-type MachineParamCtx = ref object
-  hits: int
+  type MachineParamCtx = ref object
+    hits: int
 
-drive JobFlowMachine(m: MachineParamCtx):
-  guard CanRetry = false
-  effect Bump = inc m.hits
-  after active, 100.milliseconds, Timeout
+  drive JobFlowMachine(m: MachineParamCtx):
+    guard CanRetry = false
+    effect Bump = inc m.hits
+    after active, 100.milliseconds, Timeout
 
 suite "implement and drive":
   test "implement supports ref object events and separates 2-arg lifecycle from 3-arg transition effects":
@@ -537,55 +595,57 @@ suite "implement and drive":
       c.state == Done
       c.log[^1] == "exit"
 
-  test "drive binds parameterized machine type and validates per configuration":
-    let mRetry = jobFlow(withRetry = true)
-    let j1 = JobCtx(answers: @[JobFlowTrigger.Fail, JobFlowTrigger.Ok])
-    let d1 = newJobFlowMachine(mRetry, j1)
-    d1.start(Go)
-    waitFor d1.waitFinal().wait(2.seconds)
-    check:
-      d1.state == Done
-      j1.retries == 1
-      j1.stepLog == @["Go->Working", "Fail->Retry", "Tick->Working", "Ok->Done"]
+  when not defined(fefsmNoChronos):
+    test "drive binds parameterized machine type and validates per configuration":
+      let mRetry = jobFlow(withRetry = true)
+      let j1 = JobCtx(answers: @[JobFlowTrigger.Fail, JobFlowTrigger.Ok])
+      let d1 = newJobFlowMachine(mRetry, j1)
+      d1.start(Go)
+      waitFor d1.waitFinal().wait(2.seconds)
+      check:
+        d1.state == Done
+        j1.retries == 1
+        j1.stepLog == @["Go->Working", "Fail->Retry", "Tick->Working", "Ok->Done"]
 
-    # FsmSharedMachine overload works too (region `active` and state `Retry` absent -> skipped cleanly!)
-    let shared = newFsmSharedMachine(jobFlow(withRetry = false))
-    let j2 = JobCtx(answers: @[Fail])
-    let d2 = newJobFlowMachine(shared, j2)
-    d2.start(Go)
-    waitFor d2.waitFinal().wait(2.seconds)
-    check:
-      d2.state == JobFlowState.Failed
-      j2.retries == 0
-      j2.stepLog == @["Go->Working", "Fail->Failed"]
+      # FsmSharedMachine overload works too (region `active` and state `Retry` absent -> skipped cleanly!)
+      let shared = newFsmSharedMachine(jobFlow(withRetry = false))
+      let j2 = JobCtx(answers: @[Fail])
+      let d2 = newJobFlowMachine(shared, j2)
+      d2.start(Go)
+      waitFor d2.waitFinal().wait(2.seconds)
+      check:
+        d2.state == JobFlowState.Failed
+        j2.retries == 0
+        j2.stepLog == @["Go->Working", "Fail->Failed"]
 
-    # Two-arg `onInvalidEvent st, ev = ...` fires when activity returns a non-local trigger
-    let j3 = JobCtx(answers: @[JobFlowTrigger.Go])
-    let d3 = newJobFlowMachine(shared, j3)
-    d3.start(Go)
-    waitFor sleepAsync(20.milliseconds)
-    check:
-      d3.invalidEvents == 1
-      j3.invalidLog == @["Working:Go"]
-    waitFor d3.stop()
+      # Two-arg `onInvalidEvent st, ev = ...` fires when activity returns a non-local trigger
+      let invalidHit = Future[void].Raising([CancelledError]).init("job.invalid")
+      let j3 = JobCtx(answers: @[JobFlowTrigger.Go], invalidHit: invalidHit)
+      let d3 = newJobFlowMachine(shared, j3)
+      d3.start(Go)
+      waitFor invalidHit.wait(2.seconds)
+      check:
+        d3.invalidEvents == 1
+        j3.invalidLog == @["Working:Go"]
+      waitFor d3.stop()
 
-  test "drive with hooks external reuses hand-written or implement hooks":
-    let m = MiniCtx()
-    let d = newMini(m)
-    d.start()
-    waitFor d.waitFinal().wait(2.seconds)
-    check:
-      d.state == Done
-      m.clicks == 1
+    test "drive with hooks external reuses hand-written or implement hooks":
+      let m = MiniCtx()
+      let d = newMini(m)
+      d.start()
+      waitFor d.waitFinal().wait(2.seconds)
+      check:
+        d.state == Done
+        m.clicks == 1
 
-  test "drive generates a real proc preserving cross-module encapsulation of private fields and helpers":
-    let root = currentSourcePath().parentDir().parentDir()
-    let dir = root / "build" / "cross_mod_encap"
-    createDir(dir)
-    # Module A defines private fields on Ctx and private helper procs, and exports ONLY newWorker + Ctx constructor!
-    writeFile(
-      dir / "worker_mod.nim",
-      """
+    test "drive generates a real proc preserving cross-module encapsulation of private fields and helpers":
+      let root = currentSourcePath().parentDir().parentDir()
+      let dir = root / "build" / "cross_mod_encap"
+      createDir(dir)
+      # Module A defines private fields on Ctx and private helper procs, and exports ONLY newWorker + Ctx constructor!
+      writeFile(
+        dir / "worker_mod.nim",
+        """
 import fefsm, fefsm/fsm_driver
 
 machine worker:
@@ -622,11 +682,11 @@ drive worker(w: WorkerCtx):
   onStop = w.privateHelper("stopped")
   unhandled = w.privateHelper("unh:" & $state)
 """,
-    )
-    # Module B selectively imports ONLY newWorker/newWorkerCtx/WorkerTrigger (NO hooks imported!)
-    writeFile(
-      dir / "caller_mod.nim",
-      """
+      )
+      # Module B selectively imports ONLY newWorker/newWorkerCtx/WorkerTrigger (NO hooks imported!)
+      writeFile(
+        dir / "caller_mod.nim",
+        """
 import fefsm/fsm_driver
 from ./worker_mod import WorkerCtx, WorkerTrigger, newWorkerCtx, newWorker, count, logs
 
@@ -642,15 +702,15 @@ proc main() {.async.} =
 
 waitFor main()
 """,
-    )
-    let (output, code) = execCmdEx(
-      "nim c -r --hints:off --outdir:" & quoteShell(dir / "bin") &
-        " --nimcache:" & quoteShell(dir / "cache") & " " &
-        quoteShell(dir / "caller_mod.nim"),
-      workingDir = root,
-    )
-    checkpoint(output)
-    check code == 0
+      )
+      let (output, code) = execCmdEx(
+        "nim c -r --hints:off --outdir:" & quoteShell(dir / "bin") &
+          " --nimcache:" & quoteShell(dir / "cache") & " " &
+          quoteShell(dir / "caller_mod.nim"),
+        workingDir = root,
+      )
+      checkpoint(output)
+      check code == 0
 
   test "implement supports stack-allocated var value contexts and concrete generic contexts":
     var v = ValGateCtx(ready: false)
@@ -678,13 +738,14 @@ waitFor main()
       b.state == ValGateState.Done
       b.log == @["boot:7", "open:7"]
 
-  test "FsmSharedMachine and drive execute concurrently across threads under --threads:on":
-    let root = currentSourcePath().parentDir().parentDir()
-    let dir = root / "build" / "threads_shared"
-    createDir(dir)
-    writeFile(
-      dir / "threads_main.nim",
-      """
+  when not defined(fefsmNoChronos):
+    test "FsmSharedMachine and drive execute concurrently across threads under --threads:on":
+      let root = currentSourcePath().parentDir().parentDir()
+      let dir = root / "build" / "threads_shared"
+      createDir(dir)
+      writeFile(
+        dir / "threads_main.nim",
+        """
 import std/atomics
 import fefsm, fefsm/fsm_driver
 
@@ -733,15 +794,15 @@ for i in 0 ..< threads.len:
   joinThread(threads[i])
 doAssert completed.load() == 4
 """,
-    )
-    let (output, code) = execCmdEx(
-      "nim c -r --threads:on --hints:off --outdir:" & quoteShell(dir / "bin") &
-        " --nimcache:" & quoteShell(dir / "cache") & " " &
-        quoteShell(dir / "threads_main.nim"),
-      workingDir = root,
-    )
-    checkpoint(output)
-    check code == 0
+      )
+      let (output, code) = execCmdEx(
+        "nim c -r --threads:on --hints:off --outdir:" & quoteShell(dir / "bin") &
+          " --nimcache:" & quoteShell(dir / "cache") & " " &
+          quoteShell(dir / "threads_main.nim"),
+        workingDir = root,
+      )
+      checkpoint(output)
+      check code == 0
 
   test "implement supports generic machine aliases, requiresInit events, Guard/Effect names, discardable/UFCS unhandled, and usesIdent edge cases":
     let c = ReqCtx()
@@ -756,45 +817,46 @@ doAssert completed.load() == 4
       c.resets == 1
       c.seen == 6
 
-  test "drive allows context named `m` and unquoted region timers on machine types":
-    let ctx = MachineParamCtx()
-    let d = newJobFlowMachine(jobFlow(withRetry = true), ctx)
-    d.start(JobFlowTrigger.Go)
-    check d.state == JobFlowState.Working
-    waitFor d.stop()
-
-  test "drive on module-level let machine is gcsafe inside async procs":
-    proc runAsync(): Future[void] {.async.} =
-      let c = LetCtx()
-      let d = newLetFlow(c)
+  when not defined(fefsmNoChronos):
+    test "drive allows context named `m` and unquoted region timers on machine types":
+      let ctx = MachineParamCtx()
+      let d = newJobFlowMachine(jobFlow(withRetry = true), ctx)
       d.start(JobFlowTrigger.Go)
-      await d.waitFinal().wait(2.seconds)
-      doAssert d.state == JobFlowState.Done
-      doAssert c.steps == 0
-    waitFor runAsync()
+      check d.state == JobFlowState.Working
+      waitFor d.stop()
 
-  test "drive supports generic machine type, qualified timers, var machines, and non-clashing foreign region symbols":
-    # Generic machine type + qualified timer target `State.Ready`
-    let gCtx = GenDrvCtx()
-    let gd = newMyGenericMachine(reqMach, gCtx)
-    gd.start()
-    waitFor gd.waitFinal().wait(2.seconds)
-    check:
-      gd.state == State.Done
-      gCtx.hits == 2
+    test "drive on module-level let machine is gcsafe inside async procs":
+      proc runAsync(): Future[void] {.async.} =
+        let c = LetCtx()
+        let d = newLetFlow(c)
+        d.start(JobFlowTrigger.Go)
+        await d.waitFinal().wait(2.seconds)
+        doAssert d.state == JobFlowState.Done
+        doAssert c.steps == 0
+      waitFor runAsync()
 
-    # Mutable var machine assigned AFTER `drive` + foreign `const active = 42`
-    dynFlow = jobFlow(withRetry = true)
-    let vCtx = VarFlowCtx()
-    let vd = newDynFlow(vCtx)
-    vd.start(JobFlowTrigger.Go)
-    check vd.state == JobFlowState.Working
-    waitFor vd.stop()
+    test "drive supports generic machine type, qualified timers, var machines, and non-clashing foreign region symbols":
+      # Generic machine type + qualified timer target `State.Ready`
+      let gCtx = GenDrvCtx()
+      let gd = newMyGenericMachine(reqMach, gCtx)
+      gd.start()
+      waitFor gd.waitFinal().wait(2.seconds)
+      check:
+        gd.state == State.Done
+        gCtx.hits == 2
 
-    # Reassigning `var` machine without region `active` is re-checked at construction time!
-    dynFlow = jobFlow(withRetry = false)
-    expect AssertionDefect:
-      discard newDynFlow(VarFlowCtx())
+      # Mutable var machine assigned AFTER `drive` + foreign `const active = 42`
+      dynFlow = jobFlow(withRetry = true)
+      let vCtx = VarFlowCtx()
+      let vd = newDynFlow(vCtx)
+      vd.start(JobFlowTrigger.Go)
+      check vd.state == JobFlowState.Working
+      waitFor vd.stop()
+
+      # Reassigning `var` machine without region `active` is re-checked at construction time!
+      dynFlow = jobFlow(withRetry = false)
+      expect AssertionDefect:
+        discard newDynFlow(VarFlowCtx())
 
   test "implement lifecycle effect stepping peer instance sees 3-arg runEffect and unhandled":
     let peer = PeerCtx(state: PeerRelayState.Idle)
@@ -806,80 +868,82 @@ doAssert completed.load() == 4
       main.log == @["rec:root"]
       peer.log == @["rec:from-peer", "unh:Active:bad-on-peer"]
 
-  test "drive handles mutable field machine with string region timer and context-reading timer event":
-    holder.heldFlow = jobFlow(withRetry = true)
-    let hc = HeldCtx()
-    let hd = newHeldFlow(hc)
-    hd.start(JobFlowTrigger.Go)
-    check hd.state == JobFlowState.Working
-    waitFor hd.stop()
+  when not defined(fefsmNoChronos):
+    test "drive handles mutable field machine with string region timer and context-reading timer event":
+      holder.heldFlow = jobFlow(withRetry = true)
+      let hc = HeldCtx()
+      let hd = newHeldFlow(hc)
+      hd.start(JobFlowTrigger.Go)
+      check hd.state == JobFlowState.Working
+      waitFor hd.stop()
 
-    # Mutating holder.heldFlow to drop region "active" must be caught at next construction!
-    holder.heldFlow = jobFlow(withRetry = false)
-    expect AssertionDefect:
-      discard newHeldFlow(HeldCtx())
+      # Mutating holder.heldFlow to drop region "active" must be caught at next construction!
+      holder.heldFlow = jobFlow(withRetry = false)
+      expect AssertionDefect:
+        discard newHeldFlow(HeldCtx())
 
-    # Timer event expression reading context (`c.tag`) evaluates cleanly inside the driver constructor.
-    let tc = CtxTimerCtx(tag: "hello-ctx")
-    let td = newCtxTimerMach(tc)
-    td.start()
-    waitFor td.waitFinal().wait(2.seconds)
-    check:
-      td.state == CtxTimerMachState.Done
-      tc.saved == "hello-ctx"
+      # Timer event expression reading context (`c.tag`) evaluates cleanly inside the driver constructor.
+      let tc = CtxTimerCtx(tag: "hello-ctx")
+      let td = newCtxTimerMach(tc)
+      td.start()
+      waitFor td.waitFinal().wait(2.seconds)
+      check:
+        td.state == CtxTimerMachState.Done
+        tc.saved == "hello-ctx"
 
-  test "drive reads live driver.ctx for plain object contexts and allows context named `machine` and 1-arg `onStep ev`":
-    let sink = ValDriveSink()
-    let vd = newValDriveMach(ValDriveCtx(count: 0, sink: sink))
-    vd.start(ValDriveMachTrigger.Go)
-    waitFor vd.waitFinal().wait(2.seconds)
-    check:
-      vd.state == ValDriveMachState.Done
-      vd.ctx.count == 2
-      sink.seenInStep == @[1, 2]
-      sink.seenInAct == @[1]
+    test "drive reads live driver.ctx for plain object contexts and allows context named `machine` and 1-arg `onStep ev`":
+      let sink = ValDriveSink()
+      let vd = newValDriveMach(ValDriveCtx(count: 0, sink: sink))
+      vd.start(ValDriveMachTrigger.Go)
+      waitFor vd.waitFinal().wait(2.seconds)
+      check:
+        vd.state == ValDriveMachState.Done
+        vd.ctx.count == 2
+        sink.seenInStep == @[1, 2]
+        sink.seenInAct == @[1]
 
-    let nmc = NamedMachCtx()
-    let nd = newJobFlowMachine(jobFlow(withRetry = false), nmc)
-    nd.start(JobFlowTrigger.Go)
-    nd.post(JobFlowTrigger.Ok)
-    check:
-      nd.state == JobFlowState.Done
-      nmc.steps == 2
+      let nmc = NamedMachCtx()
+      let nd = newJobFlowMachine(jobFlow(withRetry = false), nmc)
+      nd.start(JobFlowTrigger.Go)
+      nd.post(JobFlowTrigger.Ok)
+      check:
+        nd.state == JobFlowState.Done
+        nmc.steps == 2
 
-  test "drive handles hand-written FsmNoGuard alias, typeof alias, onAbort/onDrop clauses, and qualified region timers":
-    let manM = ManualNoGuardMach.build(initial = ManIdle, final = {ManDone}):
-      ManIdle -- ManGo / {ManPing} --> ManWork
-      ManWork -- ManEnd --> ManDone
-      triggers ManIdle, ManGo
-      triggers ManWork, ManEnd
-    let mc = ManCtx()
-    let md = newManualNoGuardMach(manM, mc)
-    md.post(ManGo) # dropped before start -> exercises `onDrop` clause!
-    md.start(ManGo)
-    waitFor sleepAsync(5.milliseconds)
-    md.post(ManEnd)
-    waitFor md.waitFinal().wait(2.seconds)
-    check:
-      md.state == ManDone
-      mc.pings == 1
-      mc.drops == @[ManGo]
+    test "drive handles hand-written FsmNoGuard alias, typeof alias, onAbort/onDrop clauses, and qualified region timers":
+      let manM = ManualNoGuardMach.build(initial = ManIdle, final = {ManDone}):
+        ManIdle -- ManGo / {ManPing} --> ManWork
+        ManWork -- ManEnd --> ManDone
+        triggers ManIdle, ManGo
+        triggers ManWork, ManEnd
+      let workStarted = Future[void].Raising([CancelledError]).init("man.work")
+      let mc = ManCtx(workStarted: workStarted)
+      let md = newManualNoGuardMach(manM, mc)
+      md.post(ManGo) # dropped before start -> exercises `onDrop` clause!
+      md.start(ManGo)
+      waitFor workStarted.wait(2.seconds)
+      md.post(ManEnd)
+      waitFor md.waitFinal().wait(2.seconds)
+      check:
+        md.state == ManDone
+        mc.pings == 1
+        mc.drops == @[ManGo]
 
-    # typeof(mini) alias
-    let ac = MiniAliasCtx()
-    let ad = newMiniAliasType(mini, ac)
-    ad.start(MiniTrigger.Push)
-    check:
-      ad.state == MiniState.Done
-      ac.hits == 1
+      # typeof(mini) alias
+      let ac = MiniAliasCtx()
+      let ad = newMiniAliasType(mini, ac)
+      ad.start(MiniTrigger.Push)
+      check:
+        ad.state == MiniState.Done
+        ac.hits == 1
 
-    # Qualified region timer `test_implement.waitZone` survives WaitA -> WaitB intra-region hop!
-    let qd = newQualRegMach(QualRegCtx())
-    qd.start(QualRegMachTrigger.Go)
-    waitFor sleepAsync(10.milliseconds)
-    qd.post(QualRegMachTrigger.Hop) # WaitA -> WaitB (stays inside waitZone!)
-    waitFor qd.waitFinal().wait(2.seconds)
-    check qd.state == QualRegMachState.Done
+      # Qualified region timer `test_implement.waitZone` survives WaitA -> WaitB intra-region hop!
+      let qd = newQualRegMach(QualRegCtx())
+      qd.start(QualRegMachTrigger.Go)
+      qd.post(QualRegMachTrigger.Hop) # WaitA -> WaitB (stays inside waitZone!)
+      check qd.state == QualRegMachState.WaitB
+      waitFor qd.waitFinal().wait(2.seconds)
+      check qd.state == QualRegMachState.Done
 
   test "implement supports multi-statement return/result/try/block/doc guard bodies":
     for n in [1, 2, 5, 6, 7]:
@@ -897,20 +961,56 @@ doAssert completed.load() == 4
     discard guardShapes.step(noneMatch, st, GuardShapesTrigger.Go)
     check st == GuardShapesState.A
 
-  test "copied value-context drive hook remains memory-safe after driver destruction":
-    let sink = ValDriveSink()
-    var savedStep: proc(
-      ev: ValDriveMachTrigger,
-      fired: FsmFiredTransition[ValDriveMachState, ValDriveMachTrigger, FsmNoGuard, ValDriveMachEffect],
-    ) {.gcsafe, raises: [].}
-    block:
-      let vd = newValDriveMach(ValDriveCtx(count: 0, sink: sink))
-      vd.start(ValDriveMachTrigger.Go)
-      waitFor vd.waitFinal().wait(2.seconds)
-      savedStep = vd.onStep
-    # Calling the copied hook after `vd` has gone out of scope reads the shared FsmLiveBox safely!
-    savedStep(
-      ValDriveMachTrigger.Go,
-      FsmFiredTransition[ValDriveMachState, ValDriveMachTrigger, FsmNoGuard, ValDriveMachEffect](),
-    )
-    check sink.seenInStep == @[1, 2, 2]
+  when not defined(fefsmNoChronos):
+    test "copied value-context drive hook remains memory-safe after driver destruction":
+      let sink = ValDriveSink()
+      var savedStep: proc(
+        ev: ValDriveMachTrigger,
+        fired: FsmFiredTransition[ValDriveMachState, ValDriveMachTrigger, FsmNoGuard, ValDriveMachEffect],
+      ) {.gcsafe, raises: [].}
+      block:
+        let vd = newValDriveMach(ValDriveCtx(count: 0, sink: sink))
+        vd.start(ValDriveMachTrigger.Go)
+        waitFor vd.waitFinal().wait(2.seconds)
+        savedStep = vd.onStep
+      # Calling the copied hook after `vd` has gone out of scope reads the shared FsmLiveBox safely!
+      savedStep(
+        ValDriveMachTrigger.Go,
+        FsmFiredTransition[ValDriveMachState, ValDriveMachTrigger, FsmNoGuard, ValDriveMachEffect](),
+      )
+      check sink.seenInStep == @[1, 2, 2]
+
+    test "drive evaluates ctx-targeted multi-state timer delay and event exactly once at construction":
+      # Regression: drive timers previously emitted static checks at module top level
+      # (failing when target referenced ctx and evaluating side-effecting event exprs
+      # at import time), looped over multi-state `after` targets (re-evaluating delay/event),
+      # and matched `c.waiting` against `region waiting` instead of the ctx field.
+      # Verify a multi-state (2-element) set still evaluates delay & event exactly once
+      # (guards against reverting to a per-state `for st in statesSet: d.after(...)` loop).
+      let scMulti = SingleEvalCtx(
+        waiting: {SingleEvalTimerMachState.S1, SingleEvalTimerMachState.S2},
+        cfg: SingleEvalCfg(waiting: {SingleEvalTimerMachState.S1, SingleEvalTimerMachState.S2}),
+      )
+      discard newSingleEvalTimerMach(scMulti)
+      check:
+        scMulti.delayCalls == 1
+        scMulti.evCalls == 1
+
+      # Here both `c.waiting` and `c.cfg.waiting` are `{S2}` (NOT S1), so entering S1
+      # must NOT fire either timer until S2!
+      let sc = SingleEvalCtx(
+        waiting: {SingleEvalTimerMachState.S2},
+        cfg: SingleEvalCfg(waiting: {SingleEvalTimerMachState.S2}),
+      )
+      let sd: SingleEvalTimerMachDriver = newSingleEvalTimerMach(sc)
+      check:
+        sc.delayCalls == 1
+        sc.evCalls == 1
+      sd.start(SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Go, seqNo: 0))
+      waitFor sleepAsync(ZeroDuration)
+      waitFor sleepAsync(ZeroDuration)
+      # If `c.waiting` had been misrouted to `region waiting = {S1, S2}`, S1 would have timed out!
+      check sd.state == SingleEvalTimerMachState.S1
+      sd.post(SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Hop, seqNo: 0))
+      waitFor sd.waitFinal().wait(2.seconds)
+      check sd.state == SingleEvalTimerMachState.Done

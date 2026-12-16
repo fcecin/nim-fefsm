@@ -12,6 +12,8 @@
 ## * `TooManySteps` — a part evaluates guards in more steps of a cascade than
 ##   `occurrences` allows.
 ## * `GuardedStart` — the initial start cascade reaches a guarded transition.
+## * `TooManyStates` — reachable product states exceeded `circuit.maxStates`
+##   (default `FsmMaxProductStates`).
 ##
 ## `traps` and `deadEnds` detect product-level deadlocks.
 
@@ -22,6 +24,10 @@ import ./[fsm_core, fsm_erasure]
 import ./private/texts
 
 export fsm_erasure
+
+const FsmMaxProductStates* = 65_536
+  ## Default upper bound on reachable product states explored by `compose` when
+  ## `FsmCircuit.maxStates` is `0`.
 
 type
   FsmWire* = object
@@ -37,6 +43,9 @@ type
     open*: bool
       ## When true, wired triggers remain externally triggerable as inputs of
       ## the product (e.g., pub/sub broker events).
+    maxStates*: int
+      ## Upper bound on reachable product states explored by `compose`
+      ## (`0` defaults to `FsmMaxProductStates`).
 
   FsmCompositionKind* {.pure.} = enum
     ## Class of cross-machine defect detected by `compose`.
@@ -44,6 +53,7 @@ type
     Livelock
     TooManySteps
     GuardedStart
+    TooManyStates
 
   FsmGuardFail* = object
     ## Guards of an earlier transition skipped in a move (at least one term
@@ -423,6 +433,8 @@ proc find(
     of FsmCompositionKind.TooManySteps:
       "too many steps: in " & where & ", " & partName & " evaluated guards in more than " &
         $x.layout.occurrences & " steps of a single cascade."
+    of FsmCompositionKind.TooManyStates:
+      "too many states: product state space exceeded " & $boundLimit & " reachable states."
   x.findings.add(
     FsmCompositionFinding(
       kind: kind,
@@ -439,144 +451,239 @@ proc find(
     )
   )
 
-proc expand(x: var Expander, net: FsmCircuit, b: Branch, first: bool) =
-  if b.head >= x.queue.len:
-    var stepped: FsmBits
-    for step in x.trail:
-      let base = x.partBase[step.part]
-      let part = net.parts[step.part]
-      if step.rank >= 0 and not part.transitions[step.state][step.rank].partsStepped.isEmpty:
-        for innerP in part.transitions[step.state][step.rank].partsStepped:
-          stepped.incl(base + innerP)
-      elif step.trigger in 0 ..< part.triggerPart.len:
-        stepped.incl(base + part.triggerPart[step.trigger])
-      else:
-        stepped.incl(base)
-    x.outcomes.add(
-      Outcome(
-        guards: b.guards,
-        negated: b.negated,
-        partStates: b.partStates,
-        effects: b.effects,
-        origin: b.origin,
-        partsStepped: stepped,
-      )
-    )
-    return
-  let (p, t) = x.queue[b.head]
-  template part(): untyped =
-    net.parts[p]
+type
+  ExpandPhase = enum
+    epInit
+    epRows
+    epAfterRow
+    epAfterIncompatible
 
-  let s = b.partStates[p]
-  let point = x.pointOf(b)
-  if x.repeats(point):
-    x.find(net, FsmCompositionKind.Livelock, b, p, s, t)
-    return
+  ExpandFrame = object
+    b: Branch
+    first: bool
+    phase: ExpandPhase
+    p, s, t, k: int
+    point: Point
+    counted: bool
+    covered: bool
+    evaluatedAnyGuard: bool
+    rowIdx: int
+    passed: seq[FsmGuardFail]
+    passedLocal: seq[tuple[guards, negated: FsmBits]]
+    curHasGuards: bool
+    curPosIds: seq[int]
+    curNegIds: seq[int]
+    curPosBits: FsmBits
+    curNegBits: FsmBits
 
-  var counted = false
-  if s notin part.final and (t in part.stateTriggers[s] or t in part.ambient[s]):
-    for tr in part.transitions[s]:
-      if t in tr.triggers:
-        let posBits = toBits(tr.guards)
-        let negBits = toBits(tr.negated)
-        if (posBits * negBits).isEmpty:
-          counted = true
-          break
-  if counted and b.totalSteps >= FsmMaxCascadeSteps:
-    x.find(
-      net, FsmCompositionKind.Livelock, b, p, s, t,
-      boundLimit = FsmMaxCascadeSteps, boundUnit = "steps",
-    )
-    return
-  let deliveryLimit = min(max(FsmMaxCascadeSteps * 3, 64), 1536)
-  let wiredDeliveries = if x.current >= 0: x.trail.len - 1 else: x.trail.len
-  if wiredDeliveries >= deliveryLimit:
-    x.find(
-      net, FsmCompositionKind.Livelock, b, p, s, t,
-      boundLimit = deliveryLimit, boundUnit = "wired trigger deliveries",
-    )
-    return
+proc expand(x: var Expander, net: FsmCircuit, initialBranch: Branch, first: bool) =
+  # Explicit heap stack avoids native stack overflows (e.g. 1 MB Windows stacks)
+  # and Nim VM call-depth limits when exploring long cascades up to deliveryLimit.
+  var stack = @[ExpandFrame(b: initialBranch, first: first, phase: epInit)]
+  while stack.len > 0:
+    let top = stack.high
+    case stack[top].phase
+    of epInit:
+      if stack[top].b.head >= x.queue.len:
+        var stepped: FsmBits
+        for step in x.trail:
+          let base = x.partBase[step.part]
+          template stepPart(): untyped =
+            net.parts[step.part]
 
-  let k = b.guardSteps[p] + 1
-  var covered = false
-  var evaluatedAnyGuard = false
-  var passed: seq[FsmGuardFail]
-  var passedLocal: seq[tuple[guards, negated: FsmBits]]
-  if counted:
-    for i, tr in part.transitions[s]:
-      if t notin tr.triggers:
+          if step.rank >= 0 and
+              not stepPart.transitions[step.state][step.rank].partsStepped.isEmpty:
+            for innerP in stepPart.transitions[step.state][step.rank].partsStepped:
+              stepped.incl(base + innerP)
+          elif step.trigger in 0 ..< stepPart.triggerPart.len:
+            stepped.incl(base + stepPart.triggerPart[step.trigger])
+          else:
+            stepped.incl(base)
+        x.outcomes.add(
+          Outcome(
+            guards: move(stack[top].b.guards),
+            negated: move(stack[top].b.negated),
+            partStates: move(stack[top].b.partStates),
+            effects: move(stack[top].b.effects),
+            origin: move(stack[top].b.origin),
+            partsStepped: stepped,
+          )
+        )
+        discard stack.pop()
         continue
-      let posBits = toBits(tr.guards)
-      let negBits = toBits(tr.negated)
-      if not (posBits * negBits).isEmpty:
+
+      let (p, t) = x.queue[stack[top].b.head]
+      template part(): untyped =
+        net.parts[p]
+
+      let s = stack[top].b.partStates[p]
+      let point = x.pointOf(stack[top].b)
+      if x.repeats(point):
+        x.find(net, FsmCompositionKind.Livelock, stack[top].b, p, s, t)
+        discard stack.pop()
         continue
-      if passedLocal.len > 0 and part.allValidFactsCovered(passedLocal):
-        covered = true
-        break
-      let hasGuards = tr.guards.len > 0 or tr.negated.len > 0
-      if hasGuards:
-        if x.current < 0:
-          x.find(net, FsmCompositionKind.GuardedStart, b, p, s, t)
-          return
-        if k > x.layout.occurrences:
-          x.find(net, FsmCompositionKind.TooManySteps, b, p, s, t)
-          return
-        evaluatedAnyGuard = true
-      if not part.isTransitionSatisfiable(tr, passedLocal):
+
+      var counted = false
+      if s notin part.final and (t in part.stateTriggers[s] or t in part.ambient[s]):
+        for tr in part.transitions[s]:
+          if t in tr.triggers:
+            let posBits = toBits(tr.guards)
+            let negBits = toBits(tr.negated)
+            if (posBits * negBits).isEmpty:
+              counted = true
+              break
+      if counted and stack[top].b.totalSteps >= FsmMaxCascadeSteps:
+        x.find(
+          net, FsmCompositionKind.Livelock, stack[top].b, p, s, t,
+          boundLimit = FsmMaxCascadeSteps, boundUnit = "steps",
+        )
+        discard stack.pop()
         continue
-      let didEvalGuards = hasGuards or evaluatedAnyGuard
-      var next = b
-      next.head.inc
-      next.totalSteps.inc
-      if didEvalGuards:
-        next.guardSteps[p] = k
-      next.fails.add(passed)
-      var posIds, negIds: seq[int]
-      for g in tr.guards:
-        let id = x.layout.guardId(p, g, k)
-        posIds.add(id)
-        next.guards.addSorted(id)
-      for g in tr.negated:
-        let id = x.layout.guardId(p, g, k)
-        negIds.add(id)
-        next.negated.addSorted(id)
-      next.partStates[p] = tr.target
-      if first:
-        next.origin = tr.origin
-      for effect in part.stepEffects(s, tr):
-        next.effects.incl(x.layout.effectId(p, effect))
-        for wire in x.wiresFrom[p][effect]:
-          x.push((wire.toPart, wire.trigger))
-      x.enter(point)
-      x.trail.add(TrailStep(part: p, state: s, trigger: t, rank: i))
-      x.expand(net, next, false)
+      let deliveryLimit = min(max(FsmMaxCascadeSteps * 3, 64), 1536)
+      let wiredDeliveries = if x.current >= 0: x.trail.len - 1 else: x.trail.len
+      if wiredDeliveries >= deliveryLimit:
+        x.find(
+          net, FsmCompositionKind.Livelock, stack[top].b, p, s, t,
+          boundLimit = deliveryLimit, boundUnit = "wired trigger deliveries",
+        )
+        discard stack.pop()
+        continue
+
+      stack[top].p = p
+      stack[top].s = s
+      stack[top].t = t
+      stack[top].k = stack[top].b.guardSteps[p] + 1
+      stack[top].point = point
+      stack[top].counted = counted
+      stack[top].rowIdx = 0
+      stack[top].phase = epRows
+
+    of epAfterRow:
       x.trail.setLen(x.trail.len - 1)
       x.leave()
-      x.cut(point.tail)
-      if not hasGuards:
-        covered = true
-        break
-      passed.add(FsmGuardFail(guards: posIds, negated: negIds))
-      passedLocal.add((posBits, negBits))
+      x.cut(stack[top].point.tail)
+      if not stack[top].curHasGuards:
+        discard stack.pop()
+        continue
+      stack[top].passed.add(
+        FsmGuardFail(
+          guards: move(stack[top].curPosIds),
+          negated: move(stack[top].curNegIds),
+        )
+      )
+      stack[top].passedLocal.add(
+        (move(stack[top].curPosBits), move(stack[top].curNegBits))
+      )
+      inc stack[top].rowIdx
+      stack[top].phase = epRows
 
-  if not covered and passedLocal.len > 0 and part.allValidFactsCovered(passedLocal):
-    covered = true
-  if covered or first:
-    return
+    of epRows:
+      let p = stack[top].p
+      let s = stack[top].s
+      let t = stack[top].t
+      let k = stack[top].k
+      template part(): untyped =
+        net.parts[p]
 
-  var next = b
-  next.fails.add(passed)
-  x.find(net, FsmCompositionKind.Incompatible, next, p, s, t)
-  next.head.inc
-  if counted:
-    next.totalSteps.inc
-    if evaluatedAnyGuard:
-      next.guardSteps[p] = k
-  x.enter(point)
-  x.trail.add(TrailStep(part: p, state: s, trigger: t, rank: -1))
-  x.expand(net, next, false)
-  x.trail.setLen(x.trail.len - 1)
-  x.leave()
+      var pushedChild = false
+      var earlyReturn = false
+      if stack[top].counted:
+        while stack[top].rowIdx < part.transitions[s].len:
+          let i = stack[top].rowIdx
+          template tr(): untyped =
+            part.transitions[s][i]
+
+          if t notin tr.triggers:
+            inc stack[top].rowIdx
+            continue
+          let posBits = toBits(tr.guards)
+          let negBits = toBits(tr.negated)
+          if not (posBits * negBits).isEmpty:
+            inc stack[top].rowIdx
+            continue
+          if stack[top].passedLocal.len > 0 and
+              part.allValidFactsCovered(stack[top].passedLocal):
+            stack[top].covered = true
+            break
+          let hasGuards = tr.guards.len > 0 or tr.negated.len > 0
+          if hasGuards:
+            if x.current < 0:
+              x.find(net, FsmCompositionKind.GuardedStart, stack[top].b, p, s, t)
+              earlyReturn = true
+              break
+            if k > x.layout.occurrences:
+              x.find(net, FsmCompositionKind.TooManySteps, stack[top].b, p, s, t)
+              earlyReturn = true
+              break
+            stack[top].evaluatedAnyGuard = true
+          if not part.isTransitionSatisfiable(tr, stack[top].passedLocal):
+            inc stack[top].rowIdx
+            continue
+          let didEvalGuards = hasGuards or stack[top].evaluatedAnyGuard
+          var next = stack[top].b
+          next.head.inc
+          next.totalSteps.inc
+          if didEvalGuards:
+            next.guardSteps[p] = k
+          next.fails.add(stack[top].passed)
+          var posIds, negIds: seq[int]
+          for g in tr.guards:
+            let id = x.layout.guardId(p, g, k)
+            posIds.add(id)
+            next.guards.addSorted(id)
+          for g in tr.negated:
+            let id = x.layout.guardId(p, g, k)
+            negIds.add(id)
+            next.negated.addSorted(id)
+          next.partStates[p] = tr.target
+          if stack[top].first:
+            next.origin = tr.origin
+          for effect in part.stepEffects(s, tr):
+            next.effects.incl(x.layout.effectId(p, effect))
+            for wire in x.wiresFrom[p][effect]:
+              x.push((wire.toPart, wire.trigger))
+          x.enter(stack[top].point)
+          x.trail.add(TrailStep(part: p, state: s, trigger: t, rank: i))
+          stack[top].curHasGuards = hasGuards
+          stack[top].curPosIds = move(posIds)
+          stack[top].curNegIds = move(negIds)
+          stack[top].curPosBits = posBits
+          stack[top].curNegBits = negBits
+          stack[top].phase = epAfterRow
+          stack.add(ExpandFrame(b: move(next), first: false, phase: epInit))
+          pushedChild = true
+          break
+
+      if pushedChild:
+        continue
+      if earlyReturn:
+        discard stack.pop()
+        continue
+
+      if not stack[top].covered and stack[top].passedLocal.len > 0 and
+          part.allValidFactsCovered(stack[top].passedLocal):
+        stack[top].covered = true
+      if stack[top].covered or stack[top].first:
+        discard stack.pop()
+        continue
+
+      var next = stack[top].b
+      next.fails.add(stack[top].passed)
+      x.find(net, FsmCompositionKind.Incompatible, next, p, s, t)
+      next.head.inc
+      if stack[top].counted:
+        next.totalSteps.inc
+        if stack[top].evaluatedAnyGuard:
+          next.guardSteps[p] = k
+      x.enter(stack[top].point)
+      x.trail.add(TrailStep(part: p, state: s, trigger: t, rank: -1))
+      stack[top].phase = epAfterIncompatible
+      stack.add(ExpandFrame(b: move(next), first: false, phase: epInit))
+
+    of epAfterIncompatible:
+      x.trail.setLen(x.trail.len - 1)
+      x.leave()
+      discard stack.pop()
 
 func merged(rows: seq[FsmProductTransition]): seq[FsmProductTransition] =
   var count: Table[int, int]
@@ -605,8 +712,10 @@ proc compose*(net: FsmCircuit): FsmProduct =
     raiseAssert "circuit has no parts"
   if net.names.len != net.parts.len:
     raiseAssert "circuit has " & $net.names.len & " names but " & $net.parts.len & " parts"
-  for part in net.parts:
+  for p, part in net.parts:
     validateModel(part)
+    if part.hasConstraints and not part.isSatisfiable(FsmBits(), FsmBits()):
+      raiseAssert "circuit part `" & net.names[p] & "` has contradictory guard constraints"
   var seenNames: HashSet[string]
   for name in net.names:
     if name.len == 0:
@@ -620,6 +729,9 @@ proc compose*(net: FsmCircuit): FsmProduct =
   if net.occurrences > FsmMaxCascadeSteps:
     raiseAssert "circuit occurrences (" & $net.occurrences &
       ") exceeds FsmMaxCascadeSteps (" & $FsmMaxCascadeSteps & ")"
+  if net.maxStates < 0:
+    raiseAssert "circuit maxStates must be >= 0"
+  let stateLimit = if net.maxStates == 0: FsmMaxProductStates else: net.maxStates
   let occ = if net.occurrences == 0: 1 else: net.occurrences
   var seenWires: HashSet[(int, int, int, int)]
   for wire in net.wires:
@@ -742,6 +854,7 @@ proc compose*(net: FsmCircuit): FsmProduct =
   x.labels.add("")
 
   var id = 0
+  var stateLimitHit = false
   while id < result.partStates.len:
     let partStates = result.partStates[id]
     result.reached.add(id)
@@ -773,6 +886,23 @@ proc compose*(net: FsmCircuit): FsmProduct =
       for outcome in x.outcomes:
         var target = numbers.getOrDefault(outcome.partStates, -1)
         if target < 0:
+          if result.partStates.len >= stateLimit:
+            if not stateLimitHit:
+              stateLimitHit = true
+              x.findings.add(
+                FsmCompositionFinding(
+                  kind: FsmCompositionKind.TooManyStates,
+                  partStates: outcome.partStates,
+                  part: p,
+                  state: partStates[p],
+                  trigger: t,
+                  text:
+                    "too many states: product state space exceeded " & $stateLimit &
+                    " reachable states at " & partStatesText(net, outcome.partStates) &
+                    ". Path: " & x.pathText(id),
+                )
+              )
+            continue
           target = result.partStates.len
           numbers[outcome.partStates] = target
           result.partStates.add(outcome.partStates)
@@ -814,8 +944,8 @@ func toModel*(product: FsmProduct): FsmModel =
   ## `equivalent`, `toMermaid`, or `toDot`.
   ##
   ## Check `product.findings.len == 0` first: cascades halted by `Livelock`,
-  ## `TooManySteps`, or `GuardedStart` omit those failed branches from the
-  ## product transitions. Sets `expectFinal` when `product.finalParts.len > 0`
+  ## `TooManySteps`, `GuardedStart`, or `TooManyStates` omit those failed or
+  ## truncated branches from the product transitions. Sets `expectFinal` when `product.finalParts.len > 0`
   ## so `verify(toModel(product))` detects `Trap` even when zero final product
   ## states are reachable. Cascade effects are stored as a deduplicated id set
   ## (not execution order); keep flat circuits when wire ordering matters.

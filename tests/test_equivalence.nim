@@ -457,3 +457,41 @@ suite "Equivalence":
     let prodConst = compose(FsmCircuit(names: @["a", "b"], parts: @[toModel(pA), toModel(pConst)]))
     let prodPlain = compose(FsmCircuit(names: @["a", "b"], parts: @[toModel(pA), toModel(pPlain)]))
     check equivalent(toModel(prodConst), toModel(prodPlain)).isSome()
+
+    # Regression: under withoutParts(), bindMissingConstrained and resolveGuardTwoStep
+    # previously fell back to any matching stripped guard name across the whole product
+    # when the active part had no matching guard (such as a FsmNoGuard part). That leaked
+    # inactive part `a`'s `exhaustive {Other1}` constraint onto part `b`, which:
+    # 1. Falsely reported equivalence (`none()`) when comparing FsmNoGuard part `b` against
+    #    a constrained `exhaustive {Other1}; PStep[Other1]` part `b` (`prodConstB`).
+    # 2. Misreported `prodNoGuardB` vs unconstrained `prodUnconstB` as a constraint mismatch
+    #    instead of an actual firing difference (`fires in only one machine`).
+    let partAConst = PM.build(initial = P0, final = {P1}):
+      exhaustive {Other1}
+      P0 -- PGo[Other1] --> P1
+      triggers P0, PGo
+    let partBGuarded = PM.build(initial = P0, final = {P1}):
+      P0 -- PStep[Other1] --> P1
+      triggers P0, PStep
+    let partBConst = PM.build(initial = P0, final = {P1}):
+      exhaustive {Other1}
+      P0 -- PStep[Other1] --> P1
+      triggers P0, PStep
+    let prodNoGuardB = compose(
+      FsmCircuit(names: @["a", "b"], parts: @[toModel(partAConst), toModel(pPlain)])
+    )
+    let prodUnconstB = compose(
+      FsmCircuit(names: @["a", "b"], parts: @[toModel(partAConst), toModel(partBGuarded)])
+    )
+    let prodConstB = compose(
+      FsmCircuit(names: @["a", "b"], parts: @[toModel(partAConst), toModel(partBConst)])
+    )
+    let diffUnconst1 = equivalent(toModel(prodNoGuardB), toModel(prodUnconstB), withoutParts())
+    let diffUnconst2 = equivalent(toModel(prodUnconstB), toModel(prodNoGuardB), withoutParts())
+    check:
+      equivalent(toModel(prodNoGuardB), toModel(prodConstB), withoutParts()).isSome()
+      equivalent(toModel(prodConstB), toModel(prodNoGuardB), withoutParts()).isSome()
+      diffUnconst1.isSome()
+      "fires in only one machine" in diffUnconst1.get()
+      diffUnconst2.isSome()
+      "fires in only one machine" in diffUnconst2.get()

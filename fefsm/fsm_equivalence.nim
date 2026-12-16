@@ -208,14 +208,20 @@ func constrainedGuardsInScope(m: FsmModel, scope: PartScope): FsmBits =
       result.incl(b)
 
 func resolveGuardTwoStep(
-    m: FsmModel, scope: PartScope, name: string, rename: FsmNameProc, clash: var string
+    m: FsmModel,
+    scope: PartScope,
+    name: string,
+    rename: FsmNameProc,
+    allowOutOfScope: bool,
+    clash: var string,
 ): int =
   ## Two-step guard lookup for projected `name`:
   ## 1. Check all guards of `m` in `scope` (constrained or unconstrained). If any
-  ##    in-scope guard matches `name`, return its id (or raise clash if two
+  ##    in-scope guard matches `name`, return its id (or report clash if two
   ##    constrained in-scope guards map to `name`); never fall back to another part.
-  ## 2. Only when no in-scope guard has `name`, check constrained guards outside
-  ##    `scope` (reporting clash if two out-of-scope constrained guards map to `name`).
+  ## 2. Only when `allowOutOfScope` is true (comparing an unscoped monolith
+  ##    against a scoped product) and no in-scope guard has `name`, check
+  ##    constrained guards outside `scope`.
   result = -1
   let constrained = constrainedGuards(m)
   if scope.scoped:
@@ -238,16 +244,17 @@ func resolveGuardTwoStep(
       return foundConstrained
     if foundAny >= 0:
       return foundAny
-    for g in constrained:
-      if guardInScope(m, scope, g):
-        continue
-      if rename(m.guards[g]) == name:
-        if result >= 0 and result != g:
-          clash =
-            "guards " & m.guards[result] & " and " & m.guards[g] &
-            " both map to `" & name & "`"
-          return -1
-        result = g
+    if allowOutOfScope:
+      for g in constrained:
+        if guardInScope(m, scope, g):
+          continue
+        if rename(m.guards[g]) == name:
+          if result >= 0 and result != g:
+            clash =
+              "guards " & m.guards[result] & " and " & m.guards[g] &
+              " both map to `" & name & "`"
+            return -1
+          result = g
   else:
     for g in constrained:
       if rename(m.guards[g]) == name:
@@ -274,7 +281,7 @@ func projectScopedConstrained(
 
 func lookupDstGuard(
     dst: FsmModel,
-    dstScope: PartScope,
+    srcScope, dstScope: PartScope,
     dstMap: var Table[string, int],
     name: string,
     rename: FsmNameProc,
@@ -284,7 +291,8 @@ func lookupDstGuard(
     return dstMap.getOrDefault(name, -1)
   if not dstScope.scoped:
     return -1
-  let resolved = resolveGuardTwoStep(dst, dstScope, name, rename, clash)
+  let resolved =
+    resolveGuardTwoStep(dst, dstScope, name, rename, allowOutOfScope = not srcScope.scoped, clash)
   if clash.len > 0:
     return -1
   dstMap[name] = resolved
@@ -310,12 +318,12 @@ func checkEntails(
       continue
     for i in 0 ..< members.len:
       let n1 = rename(src.guards[members[i]])
-      let g1 = lookupDstGuard(dst, dstScope, dstMap, n1, rename, clash)
+      let g1 = lookupDstGuard(dst, srcScope, dstScope, dstMap, n1, rename, clash)
       if clash.len > 0:
         return none(string)
       for j in i + 1 ..< members.len:
         let n2 = rename(src.guards[members[j]])
-        let g2 = lookupDstGuard(dst, dstScope, dstMap, n2, rename, clash)
+        let g2 = lookupDstGuard(dst, srcScope, dstScope, dstMap, n2, rename, clash)
         if clash.len > 0:
           return none(string)
         var trueDst: FsmBits
@@ -336,7 +344,7 @@ func checkEntails(
     for g in group:
       let n = rename(src.guards[g])
       names.add(n)
-      let dg = lookupDstGuard(dst, dstScope, dstMap, n, rename, clash)
+      let dg = lookupDstGuard(dst, srcScope, dstScope, dstMap, n, rename, clash)
       if clash.len > 0:
         return none(string)
       if dg >= 0:
@@ -351,10 +359,10 @@ func checkEntails(
       continue
     let na = rename(src.guards[ga])
     let nb = rename(src.guards[gb])
-    let dga = lookupDstGuard(dst, dstScope, dstMap, na, rename, clash)
+    let dga = lookupDstGuard(dst, srcScope, dstScope, dstMap, na, rename, clash)
     if clash.len > 0:
       return none(string)
-    let dgb = lookupDstGuard(dst, dstScope, dstMap, nb, rename, clash)
+    let dgb = lookupDstGuard(dst, srcScope, dstScope, dstMap, nb, rename, clash)
     if clash.len > 0:
       return none(string)
     var trueDst, falseDst: FsmBits
@@ -405,35 +413,21 @@ func bindMissingConstrained(
     mapping: var Table[string, int],
     clash: var string,
 ) =
-  ## For any projected guard name in `allGuards`, binds any matching guard of
-  ## `m` (preferring in-scope guards first, falling back to out-of-scope
-  ## constrained guards only if no in-scope guard has that name), and detects
-  ## collisions against both already-bound direct guards and other constrained guards.
+  ## For any projected guard name in `allGuards`, binds any matching constrained
+  ## guard of `m` (strictly in-scope when `scope.scoped`, so inactive parts
+  ## never leak constraints across `withoutParts()`), and detects collisions
+  ## against both already-bound direct guards and other constrained guards.
   if not m.hasConstraints or allGuards.len == 0:
     return
   let constrained = constrainedGuards(m)
   for name in allGuards:
     var found = mapping.getOrDefault(name, -1)
     if scope.scoped:
-      var inScopeAny = -1
       for guard in 0 ..< m.guards.len:
         if not guardInScope(m, scope, guard):
           continue
         if rename(m.guards[guard]) == name:
           if guard in constrained:
-            if found >= 0 and found != guard:
-              clash =
-                "guards " & m.guards[found] & " and " & m.guards[guard] & " in " &
-                m.states[state] & " both map to `" & name & "`"
-              return
-            found = guard
-          elif inScopeAny < 0:
-            inScopeAny = guard
-      if found < 0 and inScopeAny < 0:
-        for guard in constrained:
-          if guardInScope(m, scope, guard):
-            continue
-          if rename(m.guards[guard]) == name:
             if found >= 0 and found != guard:
               clash =
                 "guards " & m.guards[found] & " and " & m.guards[guard] & " in " &

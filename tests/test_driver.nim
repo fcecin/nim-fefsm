@@ -5,7 +5,6 @@
 
 import std/[random, unittest]
 import fefsm, fefsm/fsm_driver
-import ./eventually
 
 machine flow:
   initial Idle / {Boot}
@@ -35,7 +34,13 @@ type FlowCtx = ref object
   log: seq[string]
   activeActivities: int
   maxConcurrent: int
-  cleanupDelayMs: int
+  cleanupTicks: int
+  cleanupGate: Future[void].Raising([CancelledError])
+  cancelStarted: Future[void].Raising([CancelledError])
+  actAStarted: Future[void].Raising([CancelledError])
+  onActAStart: proc(step: int) {.gcsafe, raises: [].}
+  actBStarted: Future[void].Raising([CancelledError])
+  phaseBGate: Future[void].Raising([CancelledError])
   phaseAStepCount: int
   returnInvalid: bool
   externalGate: Future[void].Raising([CancelledError])
@@ -49,6 +54,10 @@ proc runPhaseA(c: FlowCtx): Future[FlowTrigger] {.async: (raises: [CancelledErro
   if c.activeActivities > c.maxConcurrent:
     c.maxConcurrent = c.activeActivities
   c.log.add("actA:start")
+  if not c.actAStarted.isNil and not c.actAStarted.finished():
+    c.actAStarted.complete()
+  if not c.onActAStart.isNil:
+    c.onActAStart(c.phaseAStepCount)
   if c.returnInvalid:
     dec c.activeActivities
     return Reset # ambient trigger — NOT in triggers(PhaseA)!
@@ -60,8 +69,12 @@ proc runPhaseA(c: FlowCtx): Future[FlowTrigger] {.async: (raises: [CancelledErro
     return Next
   except CancelledError as e:
     c.log.add("actA:cancel-begin")
-    if c.cleanupDelayMs > 0:
-      await noCancel(sleepAsync(c.cleanupDelayMs.milliseconds))
+    if not c.cancelStarted.isNil and not c.cancelStarted.finished():
+      c.cancelStarted.complete()
+    if not c.cleanupGate.isNil:
+      await noCancel c.cleanupGate
+    for _ in 0 ..< c.cleanupTicks:
+      await noCancel sleepAsync(ZeroDuration)
     c.log.add("actA:cancel-end")
     raise e
   finally:
@@ -72,8 +85,13 @@ proc runPhaseB(c: FlowCtx): Future[FlowTrigger] {.async: (raises: [CancelledErro
   if c.activeActivities > c.maxConcurrent:
     c.maxConcurrent = c.activeActivities
   c.log.add("actB:start")
+  if not c.actBStarted.isNil and not c.actBStarted.finished():
+    c.actBStarted.complete()
   try:
-    await sleepAsync(10.milliseconds)
+    if not c.phaseBGate.isNil:
+      await c.phaseBGate
+    elif c.cleanupTicks > 0:
+      await sleepAsync(ZeroDuration)
     return Finish
   finally:
     dec c.activeActivities
@@ -161,13 +179,26 @@ proc runEffect(c: InstCtx, e: InstantEffect) {.gcsafe, raises: [].} =
 
 suite "Chronos FsmDriver":
   test "Sequential handoff waits for cancelled activity teardown before starting next activity":
-    let c = FlowCtx(cleanupDelayMs: 30)
+    let actAStarted = Future[void].Raising([CancelledError]).init("seq.actA")
+    let cancelStarted = Future[void].Raising([CancelledError]).init("seq.cancel")
+    let cleanupGate = Future[void].Raising([CancelledError]).init("seq.cleanup")
+    let c = FlowCtx(
+      actAStarted: actAStarted,
+      cancelStarted: cancelStarted,
+      cleanupGate: cleanupGate,
+    )
     let d = newFlow(c, handoff = FsmHandoffMode.Sequential)
     d.start(Go)
-    check eventually(c.log.len > 0 and c.log[^1] == "actA:start")
-    # Force transition PhaseA --> PhaseB while PhaseA is running slow cancel cleanup.
+    waitFor actAStarted.wait(2.seconds)
+    # Force transition PhaseA --> PhaseB while PhaseA is held in cancel cleanup.
     d.post(Next)
     check d.state == PhaseB # State transition itself is synchronous!
+    waitFor cancelStarted.wait(2.seconds)
+    waitFor sleepAsync(ZeroDuration)
+    check:
+      c.activeActivities == 1
+      "actB:start" notin c.log
+    cleanupGate.complete()
     waitFor d.waitFinal().wait(2.seconds)
     check:
       d.state == Done
@@ -175,26 +206,53 @@ suite "Chronos FsmDriver":
       c.log.find("actA:cancel-end") < c.log.find("actB:start")
 
   test "Concurrent handoff starts next activity immediately while previous cleans up":
-    let c = FlowCtx(cleanupDelayMs: 40)
+    let actAStarted = Future[void].Raising([CancelledError]).init("conc.actA")
+    let cancelStarted = Future[void].Raising([CancelledError]).init("conc.cancel")
+    let cleanupGate = Future[void].Raising([CancelledError]).init("conc.cleanup")
+    let actBStarted = Future[void].Raising([CancelledError]).init("conc.actB")
+    let phaseBGate = Future[void].Raising([CancelledError]).init("conc.phaseB")
+    let c = FlowCtx(
+      actAStarted: actAStarted,
+      cancelStarted: cancelStarted,
+      cleanupGate: cleanupGate,
+      actBStarted: actBStarted,
+      phaseBGate: phaseBGate,
+    )
     let d = newFlow(c, handoff = FsmHandoffMode.Concurrent)
     d.start(Go)
-    check eventually("actA:start" in c.log)
+    waitFor actAStarted.wait(2.seconds)
     d.post(Next)
+    waitFor cancelStarted.wait(2.seconds)
+    waitFor actBStarted.wait(2.seconds)
+    check:
+      c.activeActivities == 2 # Overlapped while PhaseA is held in cleanup!
+      c.maxConcurrent == 2
+    phaseBGate.complete()
     waitFor d.waitFinal().wait(2.seconds)
-    waitFor d.stop() # stop() STILL waits for all cancelled activities to finish!
+    let stopFut = d.stop() # stop() STILL waits for all cancelled activities to finish!
+    waitFor sleepAsync(ZeroDuration)
+    check not stopFut.finished()
+    cleanupGate.complete()
+    check waitFor stopFut.withTimeout(2.seconds)
     check:
       d.state == Done
-      c.maxConcurrent == 2 # Overlapped while PhaseA cleaned up!
+      c.maxConcurrent == 2
+      c.activeActivities == 0
       "actA:cancel-end" in c.log
 
   test "invalid activity event triggers onInvalidEvent and halts activity instead of spinning":
     proc run() =
+      let invalidHit = Future[void].Raising([CancelledError]).init("invalid")
       let c = FlowCtx(returnInvalid: true)
       let d = newFlow(c)
       d.onInvalidEvent = proc(s: FlowState, ev: FlowTrigger) {.gcsafe, raises: [].} =
         c.invalidSeen.add((s, ev))
+        if not invalidHit.finished():
+          invalidHit.complete()
       d.start(Go)
-      waitFor sleepAsync(25.milliseconds)
+      waitFor invalidHit.wait(2.seconds)
+      for _ in 0 ..< 5:
+        waitFor sleepAsync(ZeroDuration)
       check:
         d.state == PhaseA
         c.phaseAStepCount == 1 # Ran ONCE and halted — zero CPU spin!
@@ -209,19 +267,34 @@ suite "Chronos FsmDriver":
     let c = FlowCtx()
     let d = newFlow(c)
     d.activity = nil # drive transitions manually
-    d.afterRegion("work", 50.milliseconds, Timeout)
+    var regionOpens = 0
+    d.atRegion(
+      "work",
+      proc(): Moment {.gcsafe, raises: [].} =
+        inc regionOpens
+        Moment.high,
+      Timeout,
+    )
+    d.afterRegion("work", ZeroDuration, Timeout)
     d.start(Go)
-    check d.state == PhaseA
-    # Bounce PhaseA -> PhaseB -> PhaseA at 20ms and 35ms; region timer must NOT reset!
-    waitFor sleepAsync(20.milliseconds)
+    check:
+      d.state == PhaseA
+      regionOpens == 1
+    # Bounce PhaseA -> PhaseB -> PhaseA; region visit & timer must NOT reset!
     d.post(Next)
-    check d.state == PhaseB
-    waitFor sleepAsync(15.milliseconds)
+    check:
+      d.state == PhaseB
+      regionOpens == 1
     d.post(Back)
-    check d.state == PhaseA
-    # By 65ms total, the original 50ms region timer must have fired!
-    check eventually(d.state == Done, 40.milliseconds)
-    check c.log == @["boot", "regIn", "s1In", "s1Out", "note", "s1In", "s1Out", "regOut"]
+    check:
+      d.state == PhaseA
+      regionOpens == 1
+    # Original region timer fires Timeout -> Done!
+    waitFor d.waitFinal().wait(2.seconds)
+    check:
+      d.state == Done
+      regionOpens == 1
+      c.log == @["boot", "regIn", "s1In", "s1Out", "note", "s1In", "s1Out", "regOut"]
 
   test "start, stop, resume, restore, and stopAt obey exact entry/exit semantics":
     let c = FlowCtx()
@@ -255,15 +328,20 @@ suite "Chronos FsmDriver":
   test "external cancellation of an activity increments aborted and calls onAbort":
     proc run() =
       let gate = Future[void].Raising([CancelledError]).init("gate")
-      let c = FlowCtx(externalGate: gate)
+      let actAStarted = Future[void].Raising([CancelledError]).init("abort.actA")
+      let abortedFut = Future[void].Raising([CancelledError]).init("abort.hit")
+      let c = FlowCtx(externalGate: gate, actAStarted: actAStarted)
       let d = newFlow(c)
       d.onAbort = proc(s: FlowState) {.gcsafe, raises: [].} =
         c.abortedStates.add(s)
+        if not abortedFut.finished():
+          abortedFut.complete()
       d.start(Go)
-      check eventually("actA:start" in c.log)
+      waitFor actAStarted.wait(2.seconds)
       gate.cancelSoon()
-      check eventually(d.aborted == 1)
+      waitFor abortedFut.wait(2.seconds)
       check:
+        d.aborted == 1
         c.abortedStates == @[PhaseA]
         c.phaseAStepCount == 1 # Halted for the visit, did not restart!
       waitFor d.stop()
@@ -322,7 +400,14 @@ suite "Chronos FsmDriver":
 
   test "final states stop driver cleanly without spurious onStop or onResume":
     proc run() =
-      let c = FlowCtx(cleanupDelayMs: 25)
+      let actAStarted = Future[void].Raising([CancelledError]).init("fin.actA")
+      let cancelStarted = Future[void].Raising([CancelledError]).init("fin.cancel")
+      let cleanupGate = Future[void].Raising([CancelledError]).init("fin.cleanup")
+      let c = FlowCtx(
+        actAStarted: actAStarted,
+        cancelStarted: cancelStarted,
+        cleanupGate: cleanupGate,
+      )
       let d = newFlow(c, handoff = FsmHandoffMode.Concurrent)
       var sawRunningAtFinal = false
       var sawFinalAtFinal = false
@@ -333,7 +418,7 @@ suite "Chronos FsmDriver":
           # Even a re-entrant stop() inside onStep on a final transition must not fire onStop!
           discard d.stop()
       d.start(Go)
-      check eventually("actA:start" in c.log)
+      waitFor actAStarted.wait(2.seconds)
       d.post(Timeout) # cancels PhaseA and transitions straight to Done
       check:
         d.isFinal
@@ -343,7 +428,12 @@ suite "Chronos FsmDriver":
         "stop" notin c.log
 
       # Typical `finally: await d.stop()` still awaits cancelled activities without firing onStop!
-      waitFor d.stop()
+      let stopFut = d.stop()
+      waitFor cancelStarted.wait(2.seconds)
+      waitFor sleepAsync(ZeroDuration)
+      check not stopFut.finished()
+      cleanupGate.complete()
+      check waitFor stopFut.withTimeout(2.seconds)
       check:
         "actA:cancel-end" in c.log
         "stop" notin c.log
@@ -376,7 +466,8 @@ suite "Chronos FsmDriver":
   test "onStep re-entrancy (stop+start and post under stopAt) preserves visit and stop invariants":
     proc run() =
       # Case 1: onStep stops and immediately restarts when entering PhaseB.
-      let c1 = FlowCtx()
+      let actAStarted = Future[void].Raising([CancelledError]).init("reent.actA")
+      let c1 = FlowCtx(actAStarted: actAStarted)
       let d1 = newFlow(c1)
       var toggled = false
       d1.onStep = proc(ev: FlowTrigger, f: FsmFiredTransition[FlowState, FlowTrigger, FsmNoGuard, FlowEffect]) {.gcsafe, raises: [].} =
@@ -385,7 +476,7 @@ suite "Chronos FsmDriver":
           discard d1.stop()
           d1.start()
       d1.start(Go)
-      check eventually("actA:start" in c1.log)
+      waitFor actAStarted.wait(2.seconds)
       d1.post(Next)
       waitFor d1.waitFinal().wait(2.seconds)
       check:
@@ -414,19 +505,45 @@ suite "Chronos FsmDriver":
 
   test "mid-handoff timer race preserves Sequential non-overlap":
     proc run() =
-      let c = FlowCtx(cleanupDelayMs: 40)
+      let firstActAStarted = Future[void].Raising([CancelledError]).init("mid.actA1")
+      let secondActAStarted = Future[void].Raising([CancelledError]).init("mid.actA2")
+      let cancelStarted = Future[void].Raising([CancelledError]).init("mid.cancel")
+      let cleanupGate = Future[void].Raising([CancelledError]).init("mid.cleanup")
+      let phaseAReentered = Future[void].Raising([CancelledError]).init("mid.reenter")
+      let c = FlowCtx(
+        cancelStarted: cancelStarted,
+        cleanupGate: cleanupGate,
+        onActAStart: proc(step: int) {.gcsafe, raises: [].} =
+          if step == 1 and not firstActAStarted.finished():
+            firstActAStarted.complete()
+          elif step == 2 and not secondActAStarted.finished():
+            secondActAStarted.complete(),
+      )
       let d = newFlow(c, handoff = FsmHandoffMode.Sequential)
-      # Timer on PhaseB fires after 10ms — WHILE PhaseA is still taking 40ms to cancel!
-      d.after(PhaseB, 10.milliseconds, Back)
+      # Timer on PhaseB fires immediately on the next tick — WHILE PhaseA's teardown is held on cleanupGate!
+      d.after(PhaseB, ZeroDuration, Back)
+      d.onStep = proc(ev: FlowTrigger, f: FlowFired) {.gcsafe, raises: [].} =
+        if ev == Back and f.handled and f.target == PhaseA and not phaseAReentered.finished():
+          phaseAReentered.complete()
       d.start(Go)
-      check eventually("actA:start" in c.log)
+      waitFor firstActAStarted.wait(2.seconds)
       d.post(Next)
       check d.state == PhaseB
-      # Timer fires at 10ms moving back to PhaseA while PhaseA's first activity is STILL tearing down.
-      check eventually(d.state == PhaseA, 30.milliseconds)
-      # Wait for first activity teardown to complete and second PhaseA activity to launch.
-      check eventually(c.phaseAStepCount == 2, 120.milliseconds)
-      check c.maxConcurrent == 1
+      waitFor cancelStarted.wait(2.seconds)
+      # Timer fires Back -> PhaseA while PhaseA's first activity is STILL held in teardown.
+      waitFor phaseAReentered.wait(2.seconds)
+      waitFor sleepAsync(ZeroDuration)
+      check:
+        d.state == PhaseA
+        c.phaseAStepCount == 1 # Second PhaseA activity MUST wait for first teardown!
+        c.activeActivities == 1
+        c.maxConcurrent == 1
+      # Release first activity teardown -> second PhaseA activity launches cleanly.
+      cleanupGate.complete()
+      waitFor secondActAStarted.wait(2.seconds)
+      check:
+        c.phaseAStepCount == 2
+        c.maxConcurrent == 1
       waitFor d.stop()
       check c.activeActivities == 0
     run()
@@ -464,10 +581,10 @@ suite "Chronos FsmDriver":
     proc run() =
       var rng = initRand(20261209)
       for iter in 0 ..< 80:
-        let c = FlowCtx(cleanupDelayMs: rng.rand(1 .. 3))
+        let c = FlowCtx(cleanupTicks: rng.rand(1 .. 3))
         let d = newFlow(c, handoff = FsmHandoffMode.Sequential)
-        d.after(PhaseA, 2.milliseconds, Next)
-        d.afterRegion("work", 6.milliseconds, Timeout)
+        d.after(PhaseA, ZeroDuration, Next)
+        d.afterRegion("work", ZeroDuration, Timeout)
         d.start(Go)
         var stopFut: Future[void].Raising([CancelledError])
         for _ in 0 ..< 6:
@@ -484,7 +601,8 @@ suite "Chronos FsmDriver":
               stopFut.cancelSoon()
               stopFut = nil
           else:
-            waitFor sleepAsync(rng.rand(1 .. 2).milliseconds)
+            for _ in 0 ..< rng.rand(1 .. 2):
+              waitFor sleepAsync(ZeroDuration)
           check c.maxConcurrent <= 1
         waitFor d.stop()
         check:
@@ -787,13 +905,15 @@ suite "Chronos FsmDriver (var value context)":
       let c2 = FlowCtx()
       let d2 = newFlow(c2)
       d2.activity = nil
+      var stopFut: Future[void].Raising([])
       d2.onStep = proc(ev: FlowTrigger, f: FsmFiredTransition[FlowState, FlowTrigger, FsmNoGuard, FlowEffect]) {.gcsafe, raises: [].} =
         if f.target == Done:
-          asyncSpawn d2.stop()
+          stopFut = d2.stop()
       d2.start(Go)
       d2.post(Next)
       d2.post(Finish)
-      waitFor sleepAsync(10.milliseconds)
+      check not stopFut.isNil
+      check waitFor stopFut.withTimeout(2.seconds)
       check:
         d2.state == Done
         d2.isFinal
@@ -865,17 +985,53 @@ suite "Chronos FsmDriver (var value context)":
       let cReg = FlowCtx()
       let dReg = newFlow(cReg)
       dReg.activity = nil
-      dReg.afterRegion("work", 25.milliseconds, Timeout)
+      var regSteps: seq[FlowTrigger]
+      dReg.onStep = proc(ev: FlowTrigger, f: FlowFired) {.gcsafe, raises: [].} =
+        regSteps.add(ev)
+      var regVisits = 0
+      # Visit 1 arms an immediate region timer; visit 2 disables it so only an uncancelled visit-1 timer could fire Timeout.
+      dReg.atRegion(
+        "work",
+        proc(): Moment {.gcsafe, raises: [].} =
+          inc regVisits
+          if regVisits == 1: Moment.now() else: Moment.high,
+        Timeout,
+      )
       dReg.start(Go)
       check dReg.state == PhaseA
-      waitFor sleepAsync(5.milliseconds)
-      dReg.post(Reset) # Leaves region `work` to non-final `Idle`!
+      dReg.post(Reset) # Leaves region `work` to non-final `Idle`, cancelling visit-1 timer!
       check dReg.state == FlowState.Idle
-      waitFor sleepAsync(45.milliseconds)
+      # Re-enter `work` (visit 2, no timer) and pump the event loop so any leaked visit-1 timer would fire.
+      dReg.post(Go)
+      check dReg.state == PhaseA
+      waitFor sleepAsync(ZeroDuration)
+      waitFor sleepAsync(ZeroDuration)
       check:
-        dReg.state == FlowState.Idle
+        regVisits == 2
+        dReg.state == PhaseA
         not dReg.isFinal
+        FlowTrigger.Timeout notin regSteps
       waitFor dReg.stop()
+
+      # Also verify afterRegion cancels cleanly on exit to non-final Idle.
+      let cReg2 = FlowCtx()
+      let dReg2 = newFlow(cReg2)
+      dReg2.activity = nil
+      var regSteps2: seq[FlowTrigger]
+      dReg2.onStep = proc(ev: FlowTrigger, f: FlowFired) {.gcsafe, raises: [].} =
+        regSteps2.add(ev)
+      dReg2.afterRegion("work", ZeroDuration, Timeout)
+      dReg2.start(Go)
+      check dReg2.state == PhaseA
+      dReg2.post(Reset)
+      check dReg2.state == FlowState.Idle
+      waitFor sleepAsync(ZeroDuration)
+      waitFor sleepAsync(ZeroDuration)
+      check:
+        dReg2.state == FlowState.Idle
+        not dReg2.isFinal
+        FlowTrigger.Timeout notin regSteps2
+      waitFor dReg2.stop()
 
       # 6. Lost-start recovery works even when retried inside `cascade:`, `onResume` start+post stays FIFO,
       #    and `stopAt` cancels when reaching final state!
@@ -935,45 +1091,81 @@ suite "Chronos FsmDriver (var value context)":
   test "bounded stop(grace) and stop(graceMs) do not hang on uncooperative noCancel activity":
     proc run() =
       let blocker = Future[void].Raising([CancelledError]).init("hung-nocancel")
+      let entered = Future[void].Raising([CancelledError]).init("hung-entered")
+      let finished = Future[void].Raising([CancelledError]).init("hung-finished")
       let c = FlowCtx()
       let d = newFlow(c)
       d.activity = proc(
           s: FlowState
       ): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
         if s == PhaseA:
+          if not entered.finished():
+            entered.complete()
           await noCancel blocker
+          if not finished.finished():
+            finished.complete()
           return Next
         return Go
       d.start(Go)
+      waitFor entered.wait(2.seconds)
       check d.state == PhaseA
       let t0 = Moment.now()
-      waitFor d.stop(graceMs = 30)
+      check waitFor d.stop(graceMs = 20).withTimeout(2.seconds)
       let elapsed = Moment.now() - t0
       check:
         not d.isRunning
-        elapsed >= 20.milliseconds
-        elapsed < 500.milliseconds
+        elapsed >= 15.milliseconds
         not blocker.finished()
       # Completing the abandoned activity later drops its trigger harmlessly.
       blocker.complete()
-      waitFor sleepAsync(10.milliseconds)
+      waitFor finished.wait(2.seconds)
+      waitFor sleepAsync(ZeroDuration)
       check d.state == PhaseA
-      # 0ms grace returns immediately without hanging even when stuck.
+
+      # 0ms grace returns without waiting for the stuck activity.
       let blocker2 = Future[void].Raising([CancelledError]).init("hung-zero")
+      let entered2 = Future[void].Raising([CancelledError]).init("hung-zero-entered")
       let c2 = FlowCtx()
       let d2 = newFlow(c2)
       d2.activity = proc(
           s: FlowState
       ): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
         if s == PhaseA:
+          if not entered2.finished():
+            entered2.complete()
           await noCancel blocker2
           return Next
         return Go
       d2.start(Go)
-      let t1 = Moment.now()
-      waitFor d2.stop(grace = ZeroDuration)
-      check (Moment.now() - t1) < 200.milliseconds
+      waitFor entered2.wait(2.seconds)
+      check waitFor d2.stop(grace = ZeroDuration).withTimeout(2.seconds)
+      check:
+        not d2.isRunning
+        not blocker2.finished()
       blocker2.complete()
+
+      # Cooperative cleanup within a large grace window completes immediately on signal.
+      let blocker3 = Future[void].Raising([CancelledError]).init("coop-grace")
+      let entered3 = Future[void].Raising([CancelledError]).init("coop-entered")
+      let c3 = FlowCtx()
+      let d3 = newFlow(c3)
+      d3.activity = proc(
+          s: FlowState
+      ): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
+        if s == PhaseA:
+          if not entered3.finished():
+            entered3.complete()
+          await noCancel blocker3
+          return Next
+        return Go
+      d3.start(Go)
+      waitFor entered3.wait(2.seconds)
+      let sf3 = d3.stop(graceMs = 60_000)
+      waitFor sleepAsync(ZeroDuration)
+      check not sf3.finished()
+      blocker3.complete()
+      check waitFor sf3.withTimeout(2.seconds)
+      check not d3.isRunning
     run()
 
   test "overflow-safe timers/grace, post-entry stopAt cancel, settle livelock guard, and scheduler int.low":
@@ -991,26 +1183,29 @@ suite "Chronos FsmDriver (var value context)":
 
       # 2. stopAt future remains cancellable after target state entry even when teardown blocks.
       let blocker = Future[void].Raising([CancelledError]).init("stopAt-cancel")
+      let entered = Future[void].Raising([CancelledError]).init("stopAt-entered")
       let c2 = FlowCtx()
       let d2 = newFlow(c2)
       d2.activity = proc(
           s: FlowState
       ): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
         if s == PhaseA:
+          if not entered.finished():
+            entered.complete()
           await noCancel blocker
           return Next
         return Go
       d2.start(Go)
+      waitFor entered.wait(2.seconds)
       let sf = d2.stopAt(PhaseB)
       d2.post(Next)
-      var timedOut = false
-      try:
-        waitFor sf.wait(20.milliseconds)
-      except AsyncTimeoutError:
-        timedOut = true
-      check timedOut
+      check d2.state == PhaseB
+      waitFor sleepAsync(ZeroDuration)
+      check not sf.finished()
+      check waitFor sf.cancelAndWait().withTimeout(2.seconds)
+      check sf.cancelled()
       blocker.complete()
-      waitFor d2.stop()
+      check waitFor d2.stop().withTimeout(2.seconds)
 
       # 3. Re-entrant settle livelock (activity calling d.start() and returning nil) hits jobLimit.
       let sched = FsmScheduler.new(limit = 8)
@@ -1056,3 +1251,102 @@ suite "Chronos FsmDriver (var value context)":
       check stopLog == @["onStop", "onResume"]
       waitFor d5.stop()
     run()
+
+  test "after/at set-and-single parity, nil deadline check, onStopState/onResumeState, type aliases, and stale startEventJob":
+    # 1. Type aliases emitted by `drive flow(...)`
+    check:
+      FlowDriver is FsmDriver[FlowState, FlowTrigger, FsmNoGuard, FlowEffect, FlowCtx, FlowTrigger]
+      FlowFired is FsmFiredTransition[FlowState, FlowTrigger, FsmNoGuard, FlowEffect]
+
+    # 2. Regression: `at` and `atRegion` previously stored a nil deadline callback
+    #    without validation and crashed later inside `settle`/`openRegionVisit` with
+    #    a NilAccessDefect when the state or region was eventually entered.
+    let cNil = FlowCtx()
+    let dNil = newFsmDriver(flow, cNil, FlowTrigger)
+    expect AssertionDefect:
+      dNil.at(PhaseA, nil, Timeout)
+    expect AssertionDefect:
+      dNil.at({PhaseA, PhaseB}, nil, Timeout)
+    expect AssertionDefect:
+      dNil.atRegion("work", nil, Timeout)
+
+    # 3. `after` set overload & `at` single-state overload + cycle-free `onStopState`/`onResumeState`
+    #    (avoids capturing `driver` inside onStop/onResume closures under `--mm:arc`).
+    proc runParity() =
+      let c = FlowCtx()
+      let d = newFsmDriver(flow, c, FlowTrigger)
+      var stoppedStates, resumedStates: seq[FlowState]
+      d.onStopState = proc(st: FlowState) {.gcsafe, raises: [].} =
+        stoppedStates.add(st)
+      d.onResumeState = proc(st: FlowState) {.gcsafe, raises: [].} =
+        resumedStates.add(st)
+      d.after({PhaseA, PhaseB}, ZeroDuration, Timeout)
+      d.at(Idle, proc(): Moment {.gcsafe, raises: [].} = Moment.high, Go)
+      d.start(Go)
+      check d.state == PhaseA
+      waitFor d.stop()
+      check stoppedStates == @[PhaseA]
+      d.start()
+      check resumedStates == @[PhaseA]
+      waitFor d.waitFinal().wait(2.seconds)
+      check d.state == Done
+    runParity()
+
+    # 4. Regression: `startEventJob` previously decremented `d.pendingStartEvents`
+    #    BEFORE checking `d.startGen != gen`, so a stale gen-1 startEventJob could
+    #    steal the pendingStartEvents count belonging to a restarted gen-2 driver
+    #    and break FIFO ordering of subsequent `post` calls during start cascades.
+    proc runStaleStartEvent() =
+      let sched = FsmScheduler.new()
+      let cA = FlowCtx()
+      let cB = FlowCtx()
+      let dA = newFsmDriver(flow, cA, FlowTrigger, scheduler = sched)
+      let dB = newFsmDriver(flow, cB, FlowTrigger, scheduler = sched)
+      var bDrops: seq[FlowTrigger]
+      var bSteps: seq[(FlowTrigger, FlowState)]
+      dB.onDrop = proc(ev: FlowTrigger) {.gcsafe, raises: [].} =
+        bDrops.add(ev)
+      dB.onStep = proc(ev: FlowTrigger, fired: FlowFired) {.gcsafe, raises: [].} =
+        bSteps.add((ev, fired.target))
+      var restarted = false
+      dA.onStep = proc(ev: FlowTrigger, fired: FlowFired) {.gcsafe, raises: [].} =
+        if not restarted:
+          restarted = true
+          discard dB.beginStop()
+          dB.start(Go)
+          dB.post(Next)
+      # Start dB with stale Timeout (gen 1) and dA with Go inside a single cascade:
+      # dB's gen-1 startEventJob is invalidated when dA's step restarts dB (gen 2),
+      # and dB must process gen-2 Go followed by Next in order.
+      sched.cascade:
+        dA.start(Go)
+        dB.start(Timeout)
+      check:
+        bDrops == @[FlowTrigger.Timeout]
+        bSteps == @[(Go, PhaseA), (Next, PhaseB)]
+        dB.state == PhaseB
+      waitFor dA.stop()
+      waitFor dB.stop()
+    runStaleStartEvent()
+
+    # 5. Regression: fireOnStop must snapshot stopped state and suppress onStopState
+    #    if onStop restarts the driver (matching resume's d.running guard for onResumeState).
+    proc runOnStopRestarts() =
+      let c = FlowCtx()
+      let d = newFsmDriver(flow, c, FlowTrigger)
+      var stopStates: seq[FlowState]
+      var restarted = false
+      d.onStop = proc() {.gcsafe, raises: [].} =
+        if not restarted:
+          restarted = true
+          d.start()
+      d.onStopState = proc(st: FlowState) {.gcsafe, raises: [].} =
+        stopStates.add(st)
+      d.start(Go)
+      waitFor d.stop()
+      check:
+        d.isRunning
+        stopStates.len == 0
+      waitFor d.stop()
+      check stopStates == @[PhaseA]
+    runOnStopRestarts()

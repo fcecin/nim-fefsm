@@ -54,7 +54,7 @@ drive fetch(job: Job):
   after Asking, 60.milliseconds, Timeout
   after Backoff, 30.milliseconds, Tick
   onStep fired = job.note($fired)
-  onStop = job.note("driver stops in " & $driver.state)
+  onStop st = job.note("driver stops in " & $st)
 
 proc run(answers: seq[Answer], retryLimit = 2): Future[Job] {.async.} =
   let job = Job(answers: answers, retryLimit: retryLimit, start: Moment.now())

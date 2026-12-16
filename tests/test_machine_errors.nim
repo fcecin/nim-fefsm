@@ -1,9 +1,16 @@
 ## Compile-time error message and diagnostic location tests for `machine`,
 ## `build`, `implement`, `drive`, and `newFsmDriver`.
 
+import std/strutils
 import ./compile_check
 
-const prelude = """import fefsm, fefsm/fsm_driver
+const prelude =
+  when defined(fefsmNoChronos):
+    """import fefsm
+
+"""
+  else:
+    """import fefsm, fefsm/fsm_driver
 
 """
 
@@ -1174,6 +1181,10 @@ implement m(c: C, ev: Ev):
     "i_wrong_event_second_binding_line",
     27,
     "refuseWrongEvent points to the matching second implement block, not the first",
+    # Regression: template formal params represent `typedesc[T]` as
+    # `nnkCall(OpenSymChoice "[]", typedesc, T)` rather than `nnkBracketExpr`, so
+    # `unwrapTypeDesc` previously missed it and fell back to the first sym in
+    # `nnkClosedSymChoice` (whose order depended on which modules were imported).
     """machine m1:
   initial A
   final B
@@ -1316,6 +1327,147 @@ m.addText("A -- Go[] --> B")
 """,
     "empty guard list `[]` is not allowed",
   ),
+  (
+    "c_missing_lifecycle_effect_unrelated_in_scope",
+    -1,
+    "start fails at compile time when only unrelated runEffect overloads exist",
+    # Regression: execLifecycleEffect previously fell back to a runtime `raiseAssert`
+    # whenever ANY `runEffect` symbol was declared in scope (even for an unrelated
+    # context/effect pair), deferring a forgotten hook binding from compile time to runtime.
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Boot
+  OtherCtx = ref object
+  OtherEff = enum Ping
+notation(S, T, FsmNoGuard, E)
+type M = FsmMachine[S, T, FsmNoGuard, E]
+let m = M.build(initial = A / {Boot}, final = {B}):
+  A -- Go --> B
+
+proc runEffect(c: OtherCtx, e: OtherEff) = discard
+
+type C = ref object
+let c = C()
+var st = A
+m.start(c, st)
+""",
+    "missing `runEffect(ctx, effect)` hook for start/state/region effects",
+  ),
+  (
+    "c_lifecycle_effect_raises_surfaces_real_error",
+    -1,
+    "start with raising 2-arg runEffect reports raises error instead of missing hook",
+    # Regression: when a matching 2-arg `runEffect(ctx, effect)` exists but fails
+    # `compiles(...)` (e.g. raises an unlisted exception), refuseMissingLifecycleEffect
+    # must emit the real call so Nim surfaces the actual raises error rather than a
+    # misleading "missing runEffect" diagnostic.
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Boot
+notation(S, T, FsmNoGuard, E)
+type M = FsmMachine[S, T, FsmNoGuard, E]
+let m = M.build(initial = A / {Boot}, final = {B}):
+  A -- Go --> B
+
+type C = ref object
+proc runEffect(c: C, e: E) =
+  raise newException(ValueError, "boom")
+
+let c = C()
+var st = A
+m.start(c, st)
+""",
+    "can raise an unlisted exception",
+  ),
+  (
+    "i_lifecycle_elif_expr_reads_event",
+    16,
+    "implement catches event read inside nnkElifExpr in lifecycle effect",
+    # Regression: usesIdent in fefsm/private/parts.nim previously handled nnkElifBranch
+    # (statement `if`) but not nnkElifExpr (expression `if`), missing event references
+    # inside expression-position `elif` conditions in lifecycle effects.
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    id: int
+  C = ref object
+    n: int
+
+implement m(c: C, ev: Ev):
+  effect Boot:
+    c.n = (if false: 1 elif ev.id > 0: 2 else: 3)
+""",
+    "effect `Boot` reads the event",
+  ),
+  (
+    "i_lifecycle_block_expr_shadows_event",
+    0,
+    "implement allows nnkBlockExpr shadowing event name in lifecycle effect",
+    # Regression: usesIdent previously handled nnkBlockStmt label shadowing but not
+    # nnkBlockExpr (`x = block ev: ...`), falsely flagging the block label as a read
+    # of the outer event parameter in lifecycle effects.
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    id: int
+  C = ref object
+    n: int
+
+implement m(c: C, ev: Ev):
+  effect Boot:
+    c.n = block ev:
+      break ev
+      1
+    c.n = (block ev: 42)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.n == 42
+""",
+    "",
+  ),
+  (
+    "m_param_ambient_local_ref",
+    4,
+    "parameterized machine rejects parameter reference in machine-wide ambient list",
+    # Regression: when a machine parameter shared a name with the first trigger in a
+    # top-level machine-wide `ambient Cancel, Reset` list, isAmbientStateTarget treated
+    # the parameter as a per-state target instead of hitting checkNoLocalRef.
+    """machine bad(Cancel: bool):
+  initial A
+  final B
+  ambient Cancel, Reset
+  A -- Go --> B
+  triggers A, Go
+""",
+    "`Cancel` is a local variable or parameter and cannot be used in `ambient`",
+  ),
 ]
 
-checkMessages("machine_errors", "Compile-time diagnostics", prelude, cases)
+when defined(fefsmNoChronos):
+  var coreCases: seq[Case]
+  for c in cases:
+    if not c.file.startsWith("d_") and "fsm_driver" notin c.code and
+        "newFsmDriver" notin c.code and "\ndrive " notin c.code and
+        not c.code.startsWith("drive "):
+      coreCases.add(c)
+  checkMessages("machine_errors", "Compile-time diagnostics", prelude, coreCases)
+else:
+  checkMessages("machine_errors", "Compile-time diagnostics", prelude, cases)

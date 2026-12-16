@@ -325,3 +325,27 @@ suite "UML notation and build":
       mShadow.entryEffects(Run) == {Setup}
       mShadow.entryEffects(Idle) == {Close}
       mShadow.exitEffects(Done) == {Close}
+
+  test "direct UML bracket operator [] supports positive, negated, mixed, and set-trigger guards outside build":
+    # Regression: moving internal `fefsmGuardTerm` into fefsm/private previously broke
+    # direct `[]` calls outside `machine`/`build`/`addText` because `varargs[T, conv]`
+    # resolves `conv` in the caller's scope. The hygienic macro `[]` must handle `!G`,
+    # `not G`, mixed `[G1, !G2]`, pure positive `[G1, G2]`, and `{T}[...]` directly.
+    var m = M.init(initial = Idle, final = {Done})
+    m.add(Idle -- Go[!Ready] --> Wait)
+    m.add(Idle -- Go[Ready, !Fast] --> Run)
+    m.add(Idle -- Go[Ready, Fast] / {Open} --> Done)
+    m.add({Wait, Run} -- {Ok, Cancel}[not Ready] --> Done)
+    m.add({Wait, Run} -- {Ok, Cancel}[Ready] --> Done)
+    check:
+      m.transitions(Idle).len == 3
+      m.transitions(Idle)[0].guards == {}
+      m.transitions(Idle)[0].negated == {Ready}
+      m.transitions(Idle)[1].guards == {Ready}
+      m.transitions(Idle)[1].negated == {Fast}
+      m.transitions(Idle)[2].guards == {Ready, Fast}
+      m.transitions(Idle)[2].negated == {}
+      m.transitions(Idle)[2].effects == {Open}
+      m.transitions(Wait)[0].triggers == {Ok, Cancel}
+      m.transitions(Wait)[0].negated == {Ready}
+      m.verify().len == 0

@@ -28,15 +28,16 @@
 
 {.push raises: [].}
 
-import std/[deques, macros, sequtils, strutils]
-import chronos
-import ./[fsm_core, fsm_implementation]
-import ./private/[hookgen, hooks, parts]
+import std/[macros, sequtils, strutils]
+import chronos/[asyncloop, timer]
+import ./[fsm_core, fsm_implementation, fsm_scheduler]
+import ./private/[hookgen, hooks, livebox, parts]
+import ./private/scheduler except FsmScheduler
 
-export chronos, fsm_implementation
+export asyncloop, timer, fsm_scheduler, fsm_implementation.implement
 
 type
-  Job = proc() {.gcsafe, raises: [].}
+  Job = FsmSchedulerJob
 
   FsmHandoffMode* {.pure.} = enum
     ## Policy controlling whether leaving a state waits for a cancelled
@@ -50,35 +51,10 @@ type
       ## previous activity's cancel cleanup to finish. `stop` still waits for
       ## all cancelled activities.
 
-  FsmScheduler* = ref object
-    ## Runs driver steps in serialized FIFO cascades.
-    ## Startup transitions (`starts`) and their cascading effects (`internal`)
-    ## drain before `start(event)` / batched cascade posts (`startEvents`),
-    ## which in turn settle before visits open (`settle`) and subsequent
-    ## external events (`external`).
-    starts: Deque[tuple[job: Job, fresh: bool]]
-    internal: Deque[Job]
-    startEvents: Deque[tuple[job: Job, fresh: bool]]
-    settle: Deque[tuple[job: Job, reentrant: bool]]
-    external: Deque[Job]
-    busy: bool
-    inStart: bool
-    inSettle: bool
-    held: int
-    steps: int
-    abortGen: uint64
-    limit*: int
-
   StopRequest[S] = object
     state: S
     grace: Duration
     done: Future[void].Raising([CancelledError])
-
-  FsmLiveBox*[C] = ref object
-    ## Shared heap cell holding a driver's live context so value-context hooks
-    ## observe live state updates without owning a cycle back to `FsmDriver` or
-    ## using raw pointers.
-    value*: C
 
   FsmDriver*[S, T, G, E, C, Ev] = ref object
     ## Asynchronous Chronos runtime for a `FsmMachine[S, T, G, E]` and context `C`.
@@ -107,7 +83,13 @@ type
       ## Called for every event discarded without stepping (driver stopped,
       ## before start, stale visit/timer, or final state).
     onStop*: proc() {.gcsafe, raises: [].}
+    onStopState*: proc(state: S) {.gcsafe, raises: [].}
+      ## Called on stop with the stopped state so callbacks avoid capturing
+      ## `driver` (cycle-free under `--mm:arc`).
     onResume*: proc() {.gcsafe, raises: [].}
+    onResumeState*: proc(state: S) {.gcsafe, raises: [].}
+      ## Called on resume with the resumed state so callbacks avoid capturing
+      ## `driver` (cycle-free under `--mm:arc`).
     onAbort*: proc(state: S) {.gcsafe, raises: [].}
       ## Called when an activity is cancelled externally (not by the driver).
     onInvalidEvent*: proc(state: S, event: Ev) {.gcsafe, raises: [].}
@@ -143,142 +125,6 @@ type
     regionDeadlines: seq[seq[(proc(): Moment {.gcsafe, raises: [].}, Ev)]]
     requests: seq[StopRequest[S]]
     waiters: seq[Future[void].Raising([CancelledError])]
-
-proc new*(T: type FsmScheduler, limit = FsmMaxCascadeSteps): FsmScheduler =
-  ## Creates a scheduler. Cascades exceeding `limit` counted steps raise
-  ## `AssertionDefect` as a livelock. `limit` must be positive.
-  if limit <= 0:
-    raiseAssert "FsmScheduler limit must be positive, got " & $limit
-  FsmScheduler(limit: limit)
-
-proc drain(s: FsmScheduler) =
-  if s.busy or s.held > 0:
-    return
-  let jobLimit =
-    if s.limit <= 0:
-      64
-    elif s.limit > int.high div 4:
-      int.high
-    else:
-      max(s.limit * 4, 64)
-  s.busy = true
-  var totalJobs = 0
-  try:
-    while true:
-      if s.starts.len > 0:
-        let entry = s.starts.popFirst()
-        if entry.fresh:
-          totalJobs = 0
-        else:
-          inc totalJobs
-          if totalJobs > jobLimit:
-            raiseAssert "cascade exceeded " & $jobLimit & " queued jobs (livelock)"
-        s.inStart = true
-        try:
-          entry.job()
-        finally:
-          s.inStart = false
-      elif s.internal.len > 0:
-        inc totalJobs
-        if totalJobs > jobLimit:
-          raiseAssert "cascade exceeded " & $jobLimit & " queued jobs (livelock)"
-        let job = s.internal.popFirst()
-        job()
-      elif s.startEvents.len > 0:
-        let entry = s.startEvents.popFirst()
-        if entry.fresh:
-          s.steps = 0
-          totalJobs = 0
-        else:
-          inc totalJobs
-          if totalJobs > jobLimit:
-            raiseAssert "cascade exceeded " & $jobLimit & " queued jobs (livelock)"
-        entry.job()
-      elif s.settle.len > 0:
-        let entry = s.settle.popFirst()
-        if entry.reentrant:
-          inc totalJobs
-          if totalJobs > jobLimit:
-            raiseAssert "cascade exceeded " & $jobLimit & " queued jobs (livelock)"
-        s.inSettle = true
-        try:
-          entry.job()
-        finally:
-          s.inSettle = false
-      elif s.external.len > 0:
-        s.steps = 0
-        totalJobs = 0
-        let job = s.external.popFirst()
-        job()
-      else:
-        break
-  finally:
-    if s.starts.len > 0 or s.internal.len > 0 or s.startEvents.len > 0 or
-        s.external.len > 0 or s.settle.len > 0:
-      inc s.abortGen
-    s.starts.clear()
-    s.internal.clear()
-    s.startEvents.clear()
-    s.external.clear()
-    s.settle.clear()
-    s.steps = 0
-    s.inSettle = false
-    s.busy = false
-
-proc postSettle(s: FsmScheduler, job: Job) {.inline.} =
-  s.settle.addLast((job, s.inSettle))
-
-proc countStep(s: FsmScheduler) =
-  if s.limit <= 0:
-    raiseAssert "FsmScheduler limit must be positive, got " & $s.limit
-  inc s.steps
-  if s.steps > s.limit:
-    raiseAssert "cascade exceeded " & $s.limit & " steps (livelock)"
-
-proc postStart(s: FsmScheduler, job: Job) =
-  s.starts.addLast((job, not s.busy))
-  s.drain()
-
-proc postStartEvent(s: FsmScheduler, job: Job) =
-  s.startEvents.addLast((job, not s.busy))
-  s.drain()
-
-proc postExternal(s: FsmScheduler, job: Job) =
-  s.external.addLast(job)
-  s.drain()
-
-proc postInternal(s: FsmScheduler, job: Job) =
-  s.internal.addLast(job)
-  s.drain()
-
-proc schedule(s: FsmScheduler, job: Job) =
-  if s.held > 0:
-    s.postStartEvent(job)
-  elif s.busy:
-    s.postInternal(job)
-  else:
-    s.postExternal(job)
-
-proc hold(s: FsmScheduler) =
-  inc s.held
-
-proc release(s: FsmScheduler) =
-  dec s.held
-  s.drain()
-
-template cascade*(s: FsmScheduler, body: untyped) =
-  ## Batches starts and posts inside `body` into a single cascade.
-  ## All new drivers started in `body` execute their start transitions before
-  ## any events posted by start effects are processed, matching circuit start
-  ## in `fefsm/fsm_composition`.
-  ## `body` must be synchronous and must not `await` (holding the scheduler
-  ## pauses all driver cascades on `s` until `body` exits).
-  let held = s
-  held.hold()
-  try:
-    body
-  finally:
-    held.release()
 
 proc newFsmDriver*[S, T, G, E, C](
     shared: FsmSharedMachine[S, T, G, E],
@@ -344,7 +190,7 @@ proc ctx*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): C {.inline.} =
   ## Context handle bound to `d`.
   d.ctxBox.value
 
-proc fefsmLiveCtxBox*[S, T, G, E, C, Ev](
+proc fefsmLiveCtxBox[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
 ): FsmLiveBox[C] {.inline.} =
   ## Internal helper used by `drive` to share the live context cell with hooks
@@ -424,6 +270,26 @@ proc after*[S, T, G, E, C, Ev](
   ## driver construction; use `at` for dynamic per-visit deadlines.
   d.delays[state].add((delay, event))
 
+proc after*[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev], states: set[S], delay: Duration, event: Ev
+) =
+  ## Fires `event` when a visit of any state in `states` lasts `delay`
+  ## (`InfiniteDuration` disables the timer).
+  for state in states:
+    d.delays[state].add((delay, event))
+
+proc at*[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev],
+    state: S,
+    deadline: proc(): Moment {.gcsafe, raises: [].},
+    event: Ev,
+) =
+  ## Fires `event` at `deadline()` (evaluated when each visit opens; returning
+  ## `Moment.high` skips scheduling a timer for that visit) in `state`.
+  if deadline.isNil:
+    raiseAssert "`at` deadline callback must not be nil"
+  d.deadlines[state].add((deadline, event))
+
 proc at*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
     states: set[S],
@@ -432,6 +298,8 @@ proc at*[S, T, G, E, C, Ev](
 ) =
   ## Fires `event` at `deadline()` (evaluated when each visit opens; returning
   ## `Moment.high` skips scheduling a timer for that visit) in `states`.
+  if deadline.isNil:
+    raiseAssert "`at` deadline callback must not be nil"
   for state in states:
     d.deadlines[state].add((deadline, event))
 
@@ -455,6 +323,8 @@ proc atRegion*[S, T, G, E, C, Ev](
   ## Fires `event` at `deadline()` (evaluated once when entering `regionName`
   ## or resuming inside it; returning `Moment.high` skips scheduling). Survives
   ## intra-region transitions.
+  if deadline.isNil:
+    raiseAssert "`atRegion` deadline callback must not be nil"
   let idx = d.machineOf.regionIndex(regionName)
   if idx < 0:
     raiseAssert "unknown region `" & regionName & "`"
@@ -752,11 +622,18 @@ func counts[S, T, G, E](
       return true
   false
 
+proc fireOnStop[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+  let stoppedState = d.state
+  if not d.onStop.isNil:
+    d.onStop()
+  if not d.running and not d.onStopState.isNil:
+    d.onStopState(stoppedState)
+
 proc flushDeferredStop[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   if d.stopRequestedInStep:
     d.stopRequestedInStep = false
-    if not (d.begun and d.machineOf.isFinal(d.state)) and not d.onStop.isNil:
-      d.onStop()
+    if not (d.begun and d.machineOf.isFinal(d.state)):
+      d.fireOnStop()
 
 proc handle[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], event: Ev, own: bool
@@ -817,17 +694,17 @@ proc startEventJob[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], event: Ev, gen: uint64
 ): Job =
   result = proc() {.gcsafe, raises: [].} =
-    if d.pendingStartEvents > 0:
-      dec d.pendingStartEvents
     if d.startGen != gen:
       d.drop(event)
       return
+    if d.pendingStartEvents > 0:
+      dec d.pendingStartEvents
     d.handle(event, own = false)
 
 proc post*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
   ## Delivers `event` to the driver (within the active cascade if one is running).
   if d.pendingStartEvents > 0 and not d.active and
-      d.scheduler.startEvents.len > 0 and
+      d.scheduler.hasStartEvents and
       (d.startedInStart or not d.scheduler.inStart):
     inc d.pendingStartEvents
     d.scheduler.postStartEvent(d.startEventJob(event, d.startGen))
@@ -862,6 +739,8 @@ proc resume[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): bool =
   d.startedInStart = false
   if not d.onResume.isNil:
     d.onResume()
+  if d.running and not d.onResumeState.isNil:
+    d.onResumeState(d.state)
   d.running
 
 proc resumeJob[S, T, G, E, C, Ev](
@@ -959,11 +838,11 @@ proc beginStop*[S, T, G, E, C, Ev](
   inc d.startGen
   d.endStateVisit()
   d.closeAllRegions()
-  if wasActive and not d.onStop.isNil:
+  if wasActive and (not d.onStop.isNil or not d.onStopState.isNil):
     if d.inStep:
       d.stopRequestedInStep = true
     elif not (d.begun and d.machineOf.isFinal(d.state)):
-      d.onStop()
+      d.fireOnStop()
   d.endingActivities.keepItIf(not it.finished())
   d.endingTimers.keepItIf(not it.finished())
   result = d.endingActivities & d.endingTimers
@@ -1160,7 +1039,7 @@ macro driveFor(
   var activities: seq[(string, NimNode, bool, NimNode)]
   var timerDecls: seq[(string, NimNode, NimNode, NimNode, NimNode)] # kind, target, delayOrDeadline, trig, loc
   var onStepBody, onStopBody, onResumeBody, onDropBody, onAbortBody, onInvalidBody, unhandledBody: NimNode
-  var onStepEvName, onStepFiredName, onDropName, onAbortName, onInvalidStName, onInvalidEvName: NimNode
+  var onStepEvName, onStepFiredName, onStopStName, onResumeStName, onDropName, onAbortName, onInvalidStName, onInvalidEvName: NimNode
   var handoffNode: NimNode
   var externalHooks = false
   var externalHooksLoc: NimNode
@@ -1268,13 +1147,23 @@ macro driveFor(
       onInvalidEvName = line[2]
       onInvalidBody = bodyOf(line)
     of "onStop":
-      blockOnly(line)
       once(onStopBody, line)
-      onStopBody = bodyOf(line)
+      if line.kind == nnkCall and line.len == 2 and line[1].kind == nnkStmtList:
+        onStopBody = bodyOf(line)
+      elif line.len == 3 and line[1].kind == nnkIdent and line[2].kind == nnkStmtList:
+        onStopStName = line[1]
+        onStopBody = bodyOf(line)
+      else:
+        error("expected `onStop:`, `onStop = code`, `onStop state:`, or `onStop state = code`", line)
     of "onResume":
-      blockOnly(line)
       once(onResumeBody, line)
-      onResumeBody = bodyOf(line)
+      if line.kind == nnkCall and line.len == 2 and line[1].kind == nnkStmtList:
+        onResumeBody = bodyOf(line)
+      elif line.len == 3 and line[1].kind == nnkIdent and line[2].kind == nnkStmtList:
+        onResumeStName = line[1]
+        onResumeBody = bodyOf(line)
+      else:
+        error("expected `onResume:`, `onResume = code`, `onResume state:`, or `onResume state = code`", line)
     of "unhandled":
       blockOnly(line)
       once(unhandledBody, line)
@@ -1311,16 +1200,37 @@ macro driveFor(
       bindSym"fefsmCheckBinding", bindSym"eventEffectProblem", bindSym"fefsmNoValue",
     )
 
+  # Hygienically bind Chronos and driver runtime symbols so `drive` works under
+  # selective imports (e.g. `from fefsm/fsm_driver import drive`).
+  let futureSym = bindSym"Future"
+  let raisingSym = bindSym"Raising"
+  let cancelledSym = bindSym"CancelledError"
+  let asyncSym = bindSym"async"
+  let momentSym = bindSym"Moment"
+  let schedulerSym = bindSym"FsmScheduler"
+  let handoffSym = bindSym"FsmHandoffMode"
+  let newDriverSym = bindSym"newFsmDriver"
+  let newSharedSym = bindSym"newFsmSharedMachine"
+  let afterSym = bindSym"after"
+  let atSym = bindSym"at"
+  let afterRegionSym = bindSym"afterRegion"
+  let atRegionSym = bindSym"atRegion"
+
   # Emit activity helper procs inside the defining module (encapsulation preserved,
   # identical ctx-only scope for both one-line and block forms).
   let actCase = nnkCaseStmt.newTree(stateParam)
   for (name, code, oneLine, loc) in activities:
     let actProc = genSym(nskProc, "activity" & name)
+    let retFuture = newCall(
+      raisingSym,
+      nnkBracketExpr.newTree(futureSym, eventType),
+      nnkBracket.newTree(cancelledSym),
+    )
     if oneLine:
       let checked = code.copyNimTree
       let chk = gcsafeCheck(
         quote do:
-          proc(): Future[`eventType`].Raising([CancelledError]) {.gcsafe, raises: [].} =
+          proc(): `retFuture` {.gcsafe, raises: [].} =
             `checked`,
         "activity `" & name & "`",
         machineName,
@@ -1329,15 +1239,32 @@ macro driveFor(
       result.add quote do:
         proc `actProc`(
             `ctxName`: `ctxType`
-        ): Future[`eventType`].Raising([CancelledError]) {.gcsafe, raises: [].} =
+        ): `retFuture` {.gcsafe, raises: [].} =
           `chk`
           return `code`
     else:
-      result.add quote do:
-        proc `actProc`(
-            `ctxName`: `ctxType`
-        ): Future[`eventType`] {.async: (raises: [CancelledError]).} =
-          `code`
+      let asyncPragma = nnkPragma.newTree(
+        nnkExprColonExpr.newTree(
+          asyncSym,
+          nnkTupleConstr.newTree(
+            nnkExprColonExpr.newTree(ident"raises", nnkBracket.newTree(cancelledSym))
+          ),
+        )
+      )
+      let actDef = nnkProcDef.newTree(
+        actProc,
+        newEmptyNode(),
+        newEmptyNode(),
+        nnkFormalParams.newTree(
+          nnkBracketExpr.newTree(futureSym, eventType),
+          nnkIdentDefs.newTree(ctxName, ctxType, newEmptyNode()),
+        ),
+        asyncPragma,
+        newEmptyNode(),
+        code,
+      )
+      actDef.copyLineInfo(loc)
+      result.add actDef
     actCase.add(
       nnkOfBranch.newTree(
         newDotExpr(stateType, ident(name)),
@@ -1354,7 +1281,7 @@ macro driveFor(
   )
   let handoffVal =
     if handoffNode.isNil:
-      newDotExpr(bindSym"FsmHandoffMode", ident"Sequential")
+      newDotExpr(handoffSym, ident"Sequential")
     else:
       handoffNode
 
@@ -1424,30 +1351,44 @@ macro driveFor(
   if activities.len > 0:
     let actDispatch = genSym(nskProc, "dispatchActivity")
     let actBody = wrapLiveCtx(actCase)
+    let retFuture = newCall(
+      raisingSym,
+      nnkBracketExpr.newTree(futureSym, eventType),
+      nnkBracket.newTree(cancelledSym),
+    )
     bodyStmts.add quote do:
       proc `actDispatch`(
           `stateParam`: `stateType`
-      ): Future[`eventType`].Raising([CancelledError]) {.gcsafe, raises: [].} =
+      ): `retFuture` {.gcsafe, raises: [].} =
         `actBody`
       `d`.activity = `actDispatch`
 
   # Wire timers: if `target` is an ident matching a region of the machine, bind
   # a region timer; otherwise bind per-state timer(s).
-  for (kind, targetNode, delayNode, trigNode, loc) in timerDecls:
+  # Every timer validates inside `initProc` (at compile time via `fefsmRefuse`
+  # whenever the machine, target, and trigger are static; otherwise once at
+  # driver construction) so `ctx`/`driver` targets work, side-effecting timer
+  # expressions never run at import time, and `delay`/`event` evaluate once.
+  for decl in timerDecls:
+    let (kind, targetNode, delayNode, trigNode, loc) = decl
     let trigRaw = qualified(trigNode, triggers, triggerType)
     let timerEv = eventOf(trigRaw)
     let trigQual =
       if withData: newCall(bindSym"asTimerTrigger", timerEv.copyNimTree, triggerType)
       else: trigRaw
-    let trigUsesCtx = usesIdent(trigRaw, $ctxName)
     let rawStates = qualified(targetNode, states, stateType)
     let statesSet = newCall(bindSym"asTimerStates", rawStates)
+    let evSym = genSym(nskLet, "timerEv")
+    let evTrig =
+      if withData: newCall(bindSym"asTimerTrigger", evSym, triggerType)
+      else: evSym
+    let stSym = genSym(nskLet, "timerStates")
 
     if kind == "at":
       let checked = delayNode.copyNimTree
       bodyStmts.add gcsafeCheck(
         quote do:
-          proc(): Moment {.gcsafe, raises: [].} =
+          proc(): `momentSym` {.gcsafe, raises: [].} =
             `checked`,
         "deadline of `at`",
         machineName,
@@ -1455,153 +1396,135 @@ macro driveFor(
       )
 
     let liveDelayBody = wrapLiveCtx(delayNode.copyNimTree)
+
+    proc makeBindRegion(rNameLit: NimNode): NimNode =
+      if kind == "after":
+        quote do:
+          `afterRegionSym`(`d`, `rNameLit`, `delayNode`, `evSym`)
+      else:
+        quote do:
+          `atRegionSym`(
+            `d`,
+            `rNameLit`,
+            proc(): `momentSym` {.gcsafe, raises: [].} =
+              `liveDelayBody`,
+            `evSym`,
+          )
+
+    proc makeBindStates(targetSetSym: NimNode): NimNode =
+      if kind == "after":
+        quote do:
+          `afterSym`(`d`, `targetSetSym`, `delayNode`, `evSym`)
+      else:
+        quote do:
+          `atSym`(
+            `d`,
+            `targetSetSym`,
+            proc(): `momentSym` {.gcsafe, raises: [].} =
+              `liveDelayBody`,
+            `evSym`,
+          )
+
+    proc makeRegionCheck(rNameLit: NimNode): NimNode =
+      let rtCheck = newCall(
+        bindSym"checkBindingRuntime",
+        newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, evTrig.copyNimTree),
+      )
+      if isConstMachine:
+        let stProb = newCall(
+          bindSym"regionTimerProblem", mCheckExpr.copyNimTree, rNameLit, trigQual.copyNimTree
+        )
+        let stRefuse = newCall(bindSym"fefsmRefuse", stProb.copyNimTree, loc)
+        quote do:
+          when compiles(static(`stProb`)):
+            `stRefuse`
+          else:
+            `rtCheck`
+      else:
+        rtCheck
+
+    proc makeStateCheck(targetSetSym: NimNode, allowStatic: bool): NimNode =
+      let rtCheck = newCall(
+        bindSym"checkBindingRuntime",
+        newCall(bindSym"timerProblem", mExpr.copyNimTree, targetSetSym, evTrig.copyNimTree),
+      )
+      if isConstMachine and allowStatic:
+        let stProb = newCall(
+          bindSym"timerProblem", mCheckExpr.copyNimTree, statesSet.copyNimTree, trigQual.copyNimTree
+        )
+        let stRefuse = newCall(bindSym"fefsmRefuse", stProb.copyNimTree, loc)
+        quote do:
+          when compiles(static(`stProb`)):
+            `stRefuse`
+          else:
+            `rtCheck`
+      else:
+        rtCheck
+
     if targetNode.kind == nnkStrLit:
       let rNameLit = newLit(targetNode.strVal)
-      let bindRegion =
-        if kind == "after":
-          quote do:
-            `d`.afterRegion(`rNameLit`, `delayNode`, `timerEv`)
-        else:
-          quote do:
-            `d`.atRegion(
-              `rNameLit`,
-              proc(): Moment {.gcsafe, raises: [].} =
-                `liveDelayBody`,
-              `timerEv`,
-            )
+      let bindRegion = makeBindRegion(rNameLit)
       if isType:
         let mCopy = mExpr.copyNimTree
-        let regionCheck = newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-        )
-        let badRegionMsg = newLit(
-          "unknown region `" & targetNode.strVal & "` on `" & machineName & "`"
-        )
-        let refuseBadRegion = newCall(bindSym"fefsmRefuse", badRegionMsg, targetNode)
-        if hasRegionMeta:
-          if not declaredRegions.hasDeclaredRegion(targetNode.strVal):
-            error("unknown region `" & targetNode.strVal & "` on `" & machineName & "`", targetNode)
-        else:
-          result.add quote do:
-            when compiles(fefsmHasDeclaredRegion(`stateType`, `rNameLit`)):
-              when not static(fefsmHasDeclaredRegion(`stateType`, `rNameLit`)):
-                `refuseBadRegion`
+        let regionCheck = makeRegionCheck(rNameLit)
+        if hasRegionMeta and not declaredRegions.hasDeclaredRegion(targetNode.strVal):
+          error("unknown region `" & targetNode.strVal & "` on `" & machineName & "`", targetNode)
         bodyStmts.add quote do:
           if `regionIndexSym`(`mCopy`, `rNameLit`) >= 0:
+            let `evSym` = `timerEv`
             `regionCheck`
             `bindRegion`
-      elif isVarMachine or trigUsesCtx:
-        bodyStmts.add newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-        )
-        bodyStmts.add bindRegion
       else:
-        let regionCheck = newCall(
-          bindSym"fefsmCheckBinding",
-          newCall(bindSym"regionTimerProblem", mCheckExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-          loc,
-        )
-        result.add regionCheck
-        bodyStmts.add bindRegion
+        let regionCheck = makeRegionCheck(rNameLit)
+        bodyStmts.add quote do:
+          let `evSym` = `timerEv`
+          `regionCheck`
+          `bindRegion`
     elif (targetNode.kind == nnkIdent and not states.hasName($targetNode)) or
         (targetNode.kind == nnkDotExpr and targetNode.len == 2 and
+          targetNode[0].kind == nnkIdent and
+          not targetNode[0].eqIdent($ctxName) and not targetNode[0].eqIdent("driver") and
           targetNode[1].kind == nnkIdent and not states.hasName($targetNode[1])):
       let regionIdentName =
         if targetNode.kind == nnkDotExpr: $targetNode[1] else: $targetNode
       let rNameLit = newLit(regionIdentName)
-      # Dispatch at compile time (when const) or runtime (when machine type)
-      # between region timer and state-set alias timer!
-      let bindRegion =
-        if kind == "after":
-          quote do:
-            `d`.afterRegion(`rNameLit`, `delayNode`, `timerEv`)
-        else:
-          quote do:
-            `d`.atRegion(
-              `rNameLit`,
-              proc(): Moment {.gcsafe, raises: [].} =
-                `liveDelayBody`,
-              `timerEv`,
-            )
-      let stIter = genSym(nskForVar, "timedState")
-      let bindStates =
-        if kind == "after":
-          quote do:
-            for `stIter` in `statesSet`:
-              `d`.after(`stIter`, `delayNode`, `timerEv`)
-        else:
-          quote do:
-            `d`.at(
-              `statesSet`,
-              proc(): Moment {.gcsafe, raises: [].} =
-                `liveDelayBody`,
-              `timerEv`,
-            )
+      let bindRegion = makeBindRegion(rNameLit)
       if not isType:
         let mCopy = mExpr.copyNimTree
+        let regionCheck = makeRegionCheck(rNameLit)
+        let stateCheck = makeStateCheck(stSym, allowStatic = true)
+        let bindStates = makeBindStates(stSym)
         if isConstMachine:
-          let regionCheck = newCall(
-            bindSym"fefsmCheckBinding",
-            newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-            loc,
-          )
-          let stateCheck = newCall(
-            bindSym"fefsmCheckBinding",
-            newCall(bindSym"timerProblem", mExpr.copyNimTree, statesSet.copyNimTree, trigQual.copyNimTree),
-            loc,
-          )
           bodyStmts.add quote do:
             when static(`regionIndexSym`(`mCopy`, `rNameLit`)) >= 0:
+              let `evSym` = `timerEv`
               `regionCheck`
               `bindRegion`
             else:
+              let `stSym` = `statesSet`
+              let `evSym` = `timerEv`
               `stateCheck`
               `bindStates`
         else:
-          let regionCheck = newCall(
-            bindSym"checkBindingRuntime",
-            newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-          )
-          let stateCheck = newCall(
-            bindSym"checkBindingRuntime",
-            newCall(bindSym"timerProblem", mExpr.copyNimTree, statesSet.copyNimTree, trigQual.copyNimTree),
-          )
           bodyStmts.add quote do:
             if `regionIndexSym`(`mCopy`, `rNameLit`) >= 0:
+              let `evSym` = `timerEv`
               `regionCheck`
               `bindRegion`
             else:
               when compiles(`statesSet` * `statesSym`(`mCopy`)):
+                let `stSym` = `statesSet`
+                let `evSym` = `timerEv`
                 `stateCheck`
                 `bindStates`
               else:
                 raiseAssert "unknown region `" & `rNameLit` & "`"
       else:
         let mCopy = mExpr.copyNimTree
-        let regionCheck = newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"regionTimerProblem", mExpr.copyNimTree, rNameLit, trigQual.copyNimTree),
-        )
+        let regionCheck = makeRegionCheck(rNameLit)
         let activeSym = genSym(nskLet, "activeStates")
-        let activeStateCheck = newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"timerProblem", mCopy.copyNimTree, activeSym, trigQual.copyNimTree),
-        )
-        let bindActive =
-          if kind == "after":
-            quote do:
-              for `stIter` in `activeSym`:
-                `d`.after(`stIter`, `delayNode`, `timerEv`)
-          else:
-            quote do:
-              `d`.at(
-                `activeSym`,
-                proc(): Moment {.gcsafe, raises: [].} =
-                  `liveDelayBody`,
-                `timerEv`,
-              )
+        let activeStateCheck = makeStateCheck(activeSym, allowStatic = false)
+        let bindActive = makeBindStates(activeSym)
         let badTargetMsg = newLit(
           "`" & $targetNode & "` is not a state, visible state set, or declared region of `" &
             machineName & "`"
@@ -1616,17 +1539,20 @@ macro driveFor(
           if declaredRegions.hasDeclaredRegion(regionIdentName):
             bodyStmts.add quote do:
               if `regionIndexSym`(`mCopy`, `rNameLit`) >= 0:
+                let `evSym` = `timerEv`
                 `regionCheck`
                 `bindRegion`
           else:
             bodyStmts.add quote do:
               if `regionIndexSym`(`mCopy`, `rNameLit`) >= 0:
+                let `evSym` = `timerEv`
                 `regionCheck`
                 `bindRegion`
               else:
                 when compiles(`statesSet` * `statesSym`(`mCopy`)):
                   let `activeSym` = `statesSet` * `statesSym`(`mCopy`)
                   if `activeSym` != {}:
+                    let `evSym` = `timerEv`
                     `activeStateCheck`
                     `bindActive`
                 else:
@@ -1634,82 +1560,38 @@ macro driveFor(
         else:
           bodyStmts.add quote do:
             if `regionIndexSym`(`mCopy`, `rNameLit`) >= 0:
+              let `evSym` = `timerEv`
               `regionCheck`
               `bindRegion`
             else:
               when compiles(`statesSet` * `statesSym`(`mCopy`)):
                 let `activeSym` = `statesSet` * `statesSym`(`mCopy`)
                 if `activeSym` != {}:
+                  let `evSym` = `timerEv`
                   `activeStateCheck`
                   `bindActive`
-              elif compiles(fefsmHasDeclaredRegion(`stateType`, `rNameLit`)):
-                when not static(fefsmHasDeclaredRegion(`stateType`, `rNameLit`)):
-                  `refuseBadTarget`
               else:
                 `refuseBadManual`
     else:
-      let stIter = genSym(nskForVar, "timedState")
       if isType:
         let activeSym = genSym(nskLet, "activeStates")
         let mCopy = mExpr.copyNimTree
-        let stateCheck = newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"timerProblem", mCopy.copyNimTree, activeSym, trigQual.copyNimTree),
-        )
-        let bindTimers =
-          if kind == "after":
-            quote do:
-              for `stIter` in `activeSym`:
-                `d`.after(`stIter`, `delayNode`, `timerEv`)
-          else:
-            quote do:
-              `d`.at(
-                `activeSym`,
-                proc(): Moment {.gcsafe, raises: [].} =
-                  `liveDelayBody`,
-                `timerEv`,
-              )
+        let stateCheck = makeStateCheck(activeSym, allowStatic = false)
+        let bindTimers = makeBindStates(activeSym)
         bodyStmts.add quote do:
           let `activeSym` = `statesSet` * `statesSym`(`mCopy`)
           if `activeSym` != {}:
+            let `evSym` = `timerEv`
             `stateCheck`
             `bindTimers`
-      elif isVarMachine or trigUsesCtx:
-        bodyStmts.add newCall(
-          bindSym"checkBindingRuntime",
-          newCall(bindSym"timerProblem", mExpr.copyNimTree, statesSet.copyNimTree, trigQual.copyNimTree),
-        )
-        if kind == "after":
-          bodyStmts.add quote do:
-            for `stIter` in `statesSet`:
-              `d`.after(`stIter`, `delayNode`, `timerEv`)
-        else:
-          bodyStmts.add quote do:
-            `d`.at(
-              `statesSet`,
-              proc(): Moment {.gcsafe, raises: [].} =
-                `liveDelayBody`,
-              `timerEv`,
-            )
       else:
-        let stateCheck = newCall(
-          bindSym"fefsmCheckBinding",
-          newCall(bindSym"timerProblem", mCheckExpr.copyNimTree, statesSet.copyNimTree, trigQual.copyNimTree),
-          loc,
-        )
-        result.add stateCheck
-        if kind == "after":
-          bodyStmts.add quote do:
-            for `stIter` in `statesSet`:
-              `d`.after(`stIter`, `delayNode`, `timerEv`)
-        else:
-          bodyStmts.add quote do:
-            `d`.at(
-              `statesSet`,
-              proc(): Moment {.gcsafe, raises: [].} =
-                `liveDelayBody`,
-              `timerEv`,
-            )
+        let stateCheck = makeStateCheck(stSym, allowStatic = true)
+        let bindTimers = makeBindStates(stSym)
+        bodyStmts.add quote do:
+          let `stSym` = `statesSet`
+          let `evSym` = `timerEv`
+          `stateCheck`
+          `bindTimers`
 
   if not onStepBody.isNil:
     let checked = onStepBody.copyNimTree
@@ -1746,32 +1628,58 @@ macro driveFor(
   if not onStopBody.isNil:
     let checked = onStopBody.copyNimTree
     let wrapped = wrapLiveCtx(onStopBody)
-    bodyStmts.add gcsafeCheck(
-      quote do:
-        proc() {.gcsafe, raises: [].} =
-          `checked`,
-      "`onStop`",
-      machineName,
-      onStopBody,
-    )
-    bodyStmts.add quote do:
-      `d`.onStop = proc() {.gcsafe, raises: [].} =
-        `wrapped`
+    if onStopStName.isNil:
+      bodyStmts.add gcsafeCheck(
+        quote do:
+          proc() {.gcsafe, raises: [].} =
+            `checked`,
+        "`onStop`",
+        machineName,
+        onStopBody,
+      )
+      bodyStmts.add quote do:
+        `d`.onStop = proc() {.gcsafe, raises: [].} =
+          `wrapped`
+    else:
+      bodyStmts.add gcsafeCheck(
+        quote do:
+          proc(`onStopStName`: `stateType`) {.gcsafe, raises: [].} =
+            `checked`,
+        "`onStop`",
+        machineName,
+        onStopBody,
+      )
+      bodyStmts.add quote do:
+        `d`.onStopState = proc(`onStopStName`: `stateType`) {.gcsafe, raises: [].} =
+          `wrapped`
 
   if not onResumeBody.isNil:
     let checked = onResumeBody.copyNimTree
     let wrapped = wrapLiveCtx(onResumeBody)
-    bodyStmts.add gcsafeCheck(
-      quote do:
-        proc() {.gcsafe, raises: [].} =
-          `checked`,
-      "`onResume`",
-      machineName,
-      onResumeBody,
-    )
-    bodyStmts.add quote do:
-      `d`.onResume = proc() {.gcsafe, raises: [].} =
-        `wrapped`
+    if onResumeStName.isNil:
+      bodyStmts.add gcsafeCheck(
+        quote do:
+          proc() {.gcsafe, raises: [].} =
+            `checked`,
+        "`onResume`",
+        machineName,
+        onResumeBody,
+      )
+      bodyStmts.add quote do:
+        `d`.onResume = proc() {.gcsafe, raises: [].} =
+          `wrapped`
+    else:
+      bodyStmts.add gcsafeCheck(
+        quote do:
+          proc(`onResumeStName`: `stateType`) {.gcsafe, raises: [].} =
+            `checked`,
+        "`onResume`",
+        machineName,
+        onResumeBody,
+      )
+      bodyStmts.add quote do:
+        `d`.onResumeState = proc(`onResumeStName`: `stateType`) {.gcsafe, raises: [].} =
+          `wrapped`
 
   if not onAbortBody.isNil:
     let checked = onAbortBody.copyNimTree
@@ -1805,6 +1713,17 @@ macro driveFor(
       ) {.gcsafe, raises: [].} =
         `wrapped`
 
+  let baseCap = constructor[3 ..^ 1]
+  let driverAlias = ident(baseCap & "Driver")
+  let driverAliasPub = postfix(ident(baseCap & "Driver"), "*")
+  let firedAlias = ident(baseCap & "Fired")
+  let firedAliasPub = postfix(ident(baseCap & "Fired"), "*")
+  result.add quote do:
+    when not declaredInScope(`driverAlias`):
+      type `driverAliasPub` = `driverRetType`
+    when not declaredInScope(`firedAlias`):
+      type `firedAliasPub` = `firedType`
+
   let ctorIdent = ident(constructor)
   let sharedType = nnkBracketExpr.newTree(
     bindSym"FsmSharedMachine", stateType, triggerType, guardType, effectType
@@ -1829,20 +1748,20 @@ macro driveFor(
       proc `ctor1`(
           `mParam`: `sharedType`,
           `ctxName`: `ctxType`,
-          `schedParam`: FsmScheduler = nil,
-          `handoffParam`: FsmHandoffMode = `handoffVal`,
+          `schedParam`: `schedulerSym` = nil,
+          `handoffParam`: `handoffSym` = `handoffVal`,
       ): `driverRetType` =
-        let `d` = newFsmDriver(`mParam`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
+        let `d` = `newDriverSym`(`mParam`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
         `initProc`(`d`, `mParam`, `ctxName`)
         return `d`
 
       proc `ctor2`(
           `mValParam`: `machType`,
           `ctxName`: `ctxType`,
-          `schedParam`: FsmScheduler = nil,
-          `handoffParam`: FsmHandoffMode = `handoffVal`,
+          `schedParam`: `schedulerSym` = nil,
+          `handoffParam`: `handoffSym` = `handoffVal`,
       ): `driverRetType` =
-        return `ctorIdent`(newFsmSharedMachine(`mValParam`), `ctxName`, `schedParam`, `handoffParam`)
+        return `ctorIdent`(`newSharedSym`(`mValParam`), `ctxName`, `schedParam`, `handoffParam`)
   elif isVarMachine:
     let ctor = postfix(ident(constructor), "*")
     let varShared = genSym(nskLet, "varShared")
@@ -1856,11 +1775,11 @@ macro driveFor(
 
       proc `ctor`(
           `ctxName`: `ctxType`,
-          `schedParam`: FsmScheduler = nil,
-          `handoffParam`: FsmHandoffMode = `handoffVal`,
+          `schedParam`: `schedulerSym` = nil,
+          `handoffParam`: `handoffSym` = `handoffVal`,
       ): `driverRetType` =
-        let `varShared` = newFsmSharedMachine(`machine`)
-        let `d` = newFsmDriver(`varShared`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
+        let `varShared` = `newSharedSym`(`machine`)
+        let `d` = `newDriverSym`(`varShared`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
         `initProc`(`d`, `varShared`, `ctxName`)
         return `d`
   else:
@@ -1868,17 +1787,17 @@ macro driveFor(
     # Single module-level atomically refcounted FsmSharedMachine: GC-safe,
     # thread-safe, zero per-thread leak, and zero table copy per driver.
     result.add quote do:
-      let `sharedSym`: `sharedType` = newFsmSharedMachine(`machine`)
+      let `sharedSym`: `sharedType` = `newSharedSym`(`machine`)
 
       proc `initProc`(`d`: `driverRetType`, `ctxName`: `ctxType`) =
         `bodyStmts`
 
       proc `ctor`(
           `ctxName`: `ctxType`,
-          `schedParam`: FsmScheduler = nil,
-          `handoffParam`: FsmHandoffMode = `handoffVal`,
+          `schedParam`: `schedulerSym` = nil,
+          `handoffParam`: `handoffSym` = `handoffVal`,
       ): `driverRetType` =
-        let `d` = newFsmDriver(`sharedSym`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
+        let `d` = `newDriverSym`(`sharedSym`, `ctxName`, `eventType`, `schedParam`, `handoffParam`)
         `initProc`(`d`, `ctxName`)
         return `d`
 
@@ -1895,17 +1814,20 @@ proc isQualIdentNode(n: NimNode): bool =
 
 macro drive*(head, body: untyped): untyped =
   ## Binds a machine (or machine type) to a context for asynchronous `chronos`
-  ## execution, generating `gcsafe` hooks and an exported `proc newName*(...)`
-  ## driver constructor:
+  ## execution, generating `gcsafe` hooks, an exported `proc newName*(...)`
+  ## driver constructor, and (when not already declared in scope) exported
+  ## `NameDriver*` and `NameFired*` type aliases:
   ##
   ## * `drive send(t: Task):` → `proc newSend*(t: Task, scheduler = nil, handoff = ...)`
   ## * `drive poll(s: Search, r: Reply):` → payload event type `Reply`
   ## * `drive FetchMachine(job: Job):` → `proc newFetchMachine*(m, job, ...)`
   ##
-  ## For `const` and module-level `let` machines, the generated constructor is
-  ## `{.gcsafe.}` and shares one atomically refcounted `FsmSharedMachine` across
-  ## all drivers and threads. Driving a mutable `var` machine reads the current
-  ## `var` on each construction (inherently non-gcsafe).
+  ## Supports 1-argument `onStop st:` / `onResume st:` (using `onStopState` /
+  ## `onResumeState`, cycle-free under `--mm:arc`) alongside 0-argument
+  ## `onStop:` / `onResume:`. For `const` and module-level `let` machines, the
+  ## generated constructor is `{.gcsafe.}` and shares one atomically refcounted
+  ## `FsmSharedMachine` across all drivers and threads. Driving a mutable `var`
+  ## machine reads the current `var` on each construction (inherently non-gcsafe).
   if head.kind notin {nnkCall, nnkObjConstr} or head.len notin {2, 3} or
       head[1].kind != nnkExprColonExpr or head[1][0].kind != nnkIdent or
       (head.len == 3 and (head[2].kind != nnkExprColonExpr or head[2][0].kind != nnkIdent)):

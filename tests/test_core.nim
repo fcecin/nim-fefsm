@@ -86,6 +86,89 @@ proc unhandled(c: Ctx, state: S, ev: Ev) =
 proc unhandled(c: Ctx, state: S, trig: T) =
   c.unhandledLog.add((state, trig, ""))
 
+# Types and 3-arg-only hooks for regression testing `refuseMissingLifecycleEffect`
+# with subtype contexts, generic containers, `auto`/`untyped` templates, and
+# unrelated constrained generic 2-arg overloads.
+type
+  SimpleEff = enum Hit
+  SimpleEv = object
+    trigger: T
+    tag: string
+  AltSimpleEv = object
+    trigger: T
+    tag: string
+  SimpleM = FsmMachine[S, T, FsmNoGuard, SimpleEff]
+
+  BaseHookCtx = ref object of RootObj
+    hits: seq[string]
+  SubHookCtx = ref object of BaseHookCtx
+
+  GenericHookBox[V] = ref object
+    val: V
+    hits: seq[string]
+
+  IntHookBox = GenericHookBox[int]
+
+  PlainHookObj = object
+    hits: seq[string]
+
+  UnionHookA = ref object
+    hits: seq[string]
+  UnionHookB = ref object
+    hits: seq[string]
+
+  TcEvHookCtx = ref object
+    hits: seq[string]
+
+  UnionGenA = ref object
+    hits: seq[string]
+  UnionGenB = ref object
+    hits: seq[string]
+
+  UnionTmplA = ref object
+    hits: seq[string]
+  UnionTmplB = ref object
+    hits: seq[string]
+
+  AutoHookCtx = ref object
+    hits: seq[string]
+
+  TmplHookCtx = ref object
+    hits: seq[string]
+
+  OnlyTagged = concept x
+    x.specialTag is int
+
+proc runEffect[C: OnlyTagged](c: C, e: SimpleEff) {.used, raises: [].} =
+  discard c.specialTag
+
+proc runEffect(c: BaseHookCtx, e: SimpleEff, ev: SimpleEv) {.raises: [].} =
+  c.hits.add($e & ":" & ev.tag)
+
+proc runEffect[V](c: GenericHookBox[V], e: SimpleEff, ev: SimpleEv) {.raises: [].} =
+  c.hits.add($e & ":" & $c.val & ":" & ev.tag)
+
+proc runEffect(c: ref PlainHookObj, e: SimpleEff, ev: SimpleEv) {.raises: [].} =
+  c.hits.add("ref:" & $e & ":" & ev.tag)
+
+proc runEffect(c: UnionHookA | UnionHookB, e: SimpleEff, ev: SimpleEv) {.raises: [].} =
+  c.hits.add("union:" & $e & ":" & ev.tag)
+
+proc runEffect(c: TcEvHookCtx, e: SimpleEff, ev: SimpleEv | AltSimpleEv) {.raises: [].} =
+  c.hits.add("tcev:" & $e & ":" & ev.tag)
+
+proc runEffect[Ev](c: UnionGenA | UnionGenB, e: SimpleEff, ev: Ev) {.raises: [].} =
+  c.hits.add("ugen:" & $e & ":" & ev.tag)
+
+template runEffect(c: UnionTmplA | UnionTmplB, e: SimpleEff, ev: untyped) =
+  c.hits.add("utmpl:" & $e & ":" & ev.tag)
+
+proc runEffect(c: AutoHookCtx, e: auto, ev: SimpleEv) {.raises: [].} =
+  c.hits.add($e & ":" & ev.tag)
+
+template runEffect(c: TmplHookCtx, e, ev: untyped) =
+  c.hits.add($e & ":" & ev.tag)
+
 suite "Core":
   test "step executes exit, region exit, state update, transition, region entry, state entry":
     let m = M.build(initial = Idle / {Setup}, final = {Done}):
@@ -485,3 +568,116 @@ suite "Core":
       not mAmb.isAmbientDeclared(WorkA)
       WorkB in mAmb.states
       WorkA notin mAmb.states
+
+  test "FsmNoEffect machines reject non-empty {noEffect} sets everywhere":
+    # Regression: FsmMachine[..., FsmNoEffect] skips executing effects at runtime,
+    # so previously passing `{noEffect}` to init, addRegion, addAt, add(FsmStateEffects),
+    # or add(FsmStartArrow) was silently accepted and created ghost effects in metadata
+    # that never ran. All constructors and mutators must reject non-empty `{noEffect}`.
+    type NoEffM = FsmMachine[S, T, FsmNoGuard, FsmNoEffect]
+    expect AssertionDefect:
+      discard NoEffM.init(initial = Idle, final = {Done}, startEffects = {noEffect})
+    expect AssertionDefect:
+      var m = NoEffM.init(initial = Idle, final = {Done})
+      m.addRegion("r", {WorkA}, entries = {noEffect})
+    expect AssertionDefect:
+      var m = NoEffM.init(initial = Idle, final = {Done})
+      m.addRegion("r", {WorkA}, exits = {noEffect})
+    expect AssertionDefect:
+      var m = NoEffM.init(initial = Idle, final = {Done})
+      m.addAt(
+        [
+          FsmTransition[S, T, FsmNoGuard, FsmNoEffect](
+            source: Idle, triggers: {Go}, target: Done, effects: {noEffect}
+          )
+        ],
+        FsmCodeOrigin(file: "x", line: 1),
+      )
+    expect AssertionDefect:
+      var m = NoEffM.init(initial = Idle, final = {Done})
+      m.add(Idle.entry / {noEffect})
+    expect AssertionDefect:
+      var m = NoEffM.init(initial = Idle, final = {Done})
+      m.add(FsmStartArrow[S, FsmNoEffect](target: Idle, effects: {noEffect}))
+
+  test "3-arg-only runEffect supports subtypes, generic boxes, auto/untyped, and unrelated constrained 2-arg overloads":
+    # Regression: refuseMissingLifecycleEffect previously used strict `sameType` on
+    # getImpl ASTs and checked generic 2-arg heads loosely, rejecting valid 3-arg-only
+    # hooks (on machines with zero lifecycle effects) when using subtype contexts,
+    # generic containers, auto/untyped templates, or alongside unrelated constrained
+    # generic 2-arg runEffect overloads.
+    var sm = SimpleM.init(initial = Idle, final = {Done})
+    sm.addAt(
+      [
+        FsmTransition[S, T, FsmNoGuard, SimpleEff](
+          source: Idle, triggers: {Go}, target: Done, effects: {Hit}
+        )
+      ],
+      FsmCodeOrigin(file: "test_core", line: 1),
+    )
+
+    let sub = SubHookCtx()
+    var s1 = Done
+    sm.start(sub, s1)
+    discard sm.step(sub, s1, SimpleEv(trigger: Go, tag: "sub"))
+    check s1 == Done and sub.hits == @["Hit:sub"]
+
+    let box = GenericHookBox[int](val: 7)
+    var s2 = Done
+    sm.start(box, s2)
+    discard sm.step(box, s2, SimpleEv(trigger: Go, tag: "box"))
+    check s2 == Done and box.hits == @["Hit:7:box"]
+
+    # Concrete type alias to generic container (`IntHookBox = GenericHookBox[int]`)
+    let aliasBox = IntHookBox(val: 9)
+    var s2b = Done
+    sm.start(aliasBox, s2b)
+    discard sm.step(aliasBox, s2b, SimpleEv(trigger: Go, tag: "alias"))
+    check s2b == Done and aliasBox.hits == @["Hit:9:alias"]
+
+    # Anonymous `ref PlainHookObj` parameter type
+    let refObj = new(PlainHookObj)
+    var s2c = Done
+    sm.start(refObj, s2c)
+    discard sm.step(refObj, s2c, SimpleEv(trigger: Go, tag: "refobj"))
+    check s2c == Done and refObj.hits == @["ref:Hit:refobj"]
+
+    # Typeclass union `UnionHookA | UnionHookB` parameter type
+    let ub = UnionHookB()
+    var s2d = Done
+    sm.start(ub, s2d)
+    discard sm.step(ub, s2d, SimpleEv(trigger: Go, tag: "union"))
+    check s2d == Done and ub.hits == @["union:Hit:union"]
+
+    # Regression: typeclass 3rd parameter (`ev: SimpleEv | AltSimpleEv`) and
+    # union context combined with generic/template 3rd parameter previously failed
+    # because anonymous `proc` probes cannot accept typeclass parameters in Nim 2.2.
+    let tcEv = TcEvHookCtx()
+    var s2e = Done
+    sm.start(tcEv, s2e)
+    discard sm.step(tcEv, s2e, AltSimpleEv(trigger: Go, tag: "alt"))
+    check s2e == Done and tcEv.hits == @["tcev:Hit:alt"]
+
+    let uGen = UnionGenB()
+    var s2f = Done
+    sm.start(uGen, s2f)
+    discard sm.step(uGen, s2f, SimpleEv(trigger: Go, tag: "ugen"))
+    check s2f == Done and uGen.hits == @["ugen:Hit:ugen"]
+
+    let uTmpl = UnionTmplA()
+    var s2g = Done
+    sm.start(uTmpl, s2g)
+    discard sm.step(uTmpl, s2g, SimpleEv(trigger: Go, tag: "utmpl"))
+    check s2g == Done and uTmpl.hits == @["utmpl:Hit:utmpl"]
+
+    let ac = AutoHookCtx()
+    var s3 = Done
+    sm.start(ac, s3)
+    discard sm.step(ac, s3, SimpleEv(trigger: Go, tag: "auto"))
+    check s3 == Done and ac.hits == @["Hit:auto"]
+
+    let tc = TmplHookCtx()
+    var s4 = Done
+    sm.start(tc, s4)
+    discard sm.step(tc, s4, SimpleEv(trigger: Go, tag: "tmpl"))
+    check s4 == Done and tc.hits == @["Hit:tmpl"]
