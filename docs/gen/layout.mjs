@@ -111,7 +111,7 @@ function points(text) {
   return text.split(" ").map((p) => p.split(",").map(Number));
 }
 
-function regionLines(m, r) {
+function groupLines(m, r) {
   const out = [r.name];
   if (r.entries && r.entries.length) {
     out.push("entry / {" + r.entries.map((e) => m.effects[e]).join(", ") + "}");
@@ -122,14 +122,14 @@ function regionLines(m, r) {
   return out;
 }
 
-function regionForest(m) {
-  const regs = m.regions || [];
-  const sets = regs.map((r) => new Set(r.states));
+function groupForest(m) {
+  const list = m.groups || [];
+  const sets = list.map((r) => new Set(r.states));
   if (sets.some((s) => s.size === 0)) return { ok: false, parents: [] };
   const isSub = (a, b) => [...a].every((x) => b.has(x));
   const overlaps = (a, b) => [...a].some((x) => b.has(x));
-  for (let i = 0; i < regs.length; i++) {
-    for (let j = i + 1; j < regs.length; j++) {
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
       if (overlaps(sets[i], sets[j])) {
         if (sets[i].size === sets[j].size || (!isSub(sets[i], sets[j]) && !isSub(sets[j], sets[i]))) {
           return { ok: false, parents: [] };
@@ -137,10 +137,10 @@ function regionForest(m) {
       }
     }
   }
-  const parents = regs.map((_, i) => {
+  const parents = list.map((_, i) => {
     let best = -1;
     let bestSize = Infinity;
-    for (let j = 0; j < regs.length; j++) {
+    for (let j = 0; j < list.length; j++) {
       if (i !== j && isSub(sets[i], sets[j]) && sets[j].size < bestSize) {
         best = j;
         bestSize = sets[j].size;
@@ -153,17 +153,17 @@ function regionForest(m) {
 
 function layout(m, options = {}) {
   const showAmbient = Boolean(options.showAmbient);
-  const groups = new Map();
+  const bundles = new Map();
   m.rows.forEach((rows, state) => {
     rows.forEach((row, rank) => {
       if ((!showAmbient && isAmbientOnly(m, state, row)) || row.internal) return;
       const key = state + ">" + row.target;
-      if (!groups.has(key)) groups.set(key, { from: state, to: row.target, rows: [] });
-      groups.get(key).rows.push({ rank, label: labelOf(m, state, row, showAmbient) });
+      if (!bundles.has(key)) bundles.set(key, { from: state, to: row.target, rows: [] });
+      bundles.get(key).rows.push({ rank, label: labelOf(m, state, row, showAmbient) });
     });
   });
   let used = new Set([m.initial, ...m.final]);
-  for (const g of groups.values()) {
+  for (const g of bundles.values()) {
     used.add(g.from);
     used.add(g.to);
   }
@@ -199,44 +199,44 @@ function layout(m, options = {}) {
     const height = 0.44 + (effects.length * STATE_FONT * LINE) / 72;
     return `s${s} [label=${quote(name)}, width=${(width + extra).toFixed(3)}, height=${(height + extra).toFixed(3)}];`;
   };
-  const drawnRegions = [];
-  const inRegion = new Set();
-  const forest = regionForest(m);
-  if ((m.regions || []).length > 0 && forest.ok) {
-    const emitRegion = (idx, indent) => {
-      const r = m.regions[idx];
+  const drawnGroups = [];
+  const inGroup = new Set();
+  const forest = groupForest(m);
+  if ((m.groups || []).length > 0 && forest.ok) {
+    const emitGroup = (idx, indent) => {
+      const r = m.groups[idx];
       const members = r.states.filter((s) => used.has(s));
       if (members.length === 0) return;
-      const drawIdx = drawnRegions.length;
-      const lines = regionLines(m, r);
-      drawnRegions.push({ id: "cluster_r" + drawIdx, name: r.name, lines });
-      dot.push(`${indent}subgraph cluster_r${drawIdx} {`);
+      const drawIdx = drawnGroups.length;
+      const lines = groupLines(m, r);
+      drawnGroups.push({ id: "cluster_g" + drawIdx, name: r.name, lines });
+      dot.push(`${indent}subgraph cluster_g${drawIdx} {`);
       dot.push(`${indent}  label=${quote(lines.join("\n"))}; labeljust=l; fontname=Courier; fontsize=${STATE_FONT}; margin=14;`);
       const childCovered = new Set();
       forest.parents.forEach((p, child) => {
-        if (p === idx) m.regions[child].states.forEach((s) => childCovered.add(s));
+        if (p === idx) m.groups[child].states.forEach((s) => childCovered.add(s));
       });
       for (const s of members) {
-        inRegion.add(s);
+        inGroup.add(s);
         if (!childCovered.has(s)) dot.push(`${indent}  ` + nodeLine(s));
       }
       forest.parents.forEach((p, child) => {
-        if (p === idx) emitRegion(child, indent + "  ");
+        if (p === idx) emitGroup(child, indent + "  ");
       });
       dot.push(`${indent}}`);
     };
     forest.parents.forEach((p, idx) => {
-      if (p === -1) emitRegion(idx, "");
+      if (p === -1) emitGroup(idx, "");
     });
   }
   for (const s of used) {
-    if (!inRegion.has(s)) dot.push(nodeLine(s));
+    if (!inGroup.has(s)) dot.push(nodeLine(s));
   }
   const startEffects = m.startEffects.map((e) => m.effects[e]);
   const startText = startEffects.length ? "/ {" + startEffects.join(", ") + "}" : "";
   const startLabel = startText ? `, label=${quote(startText)}` : "";
   dot.push(`start -> s${m.initial} [id="start", arrowsize=0.6${startLabel}];`);
-  const edges = [...groups.values()];
+  const edges = [...bundles.values()];
   edges.forEach((g, i) => {
     for (const r of g.rows) r.lines = wrap(r.label);
     const label = g.rows.flatMap((r) => r.lines).join("\\l") + "\\l";
@@ -247,16 +247,16 @@ function layout(m, options = {}) {
   const [, , width, height] = out.bb.split(",").map(Number);
   const flip = (p) => [p[0], height - p[1]];
   const nodes = {};
-  const regions = [];
+  const groups = [];
   let start = null;
   for (const o of out.objects) {
-    if (o.name && o.name.startsWith("cluster_r") && o.bb) {
-      const meta = drawnRegions.find((r) => r.id === o.name);
+    if (o.name && o.name.startsWith("cluster_g") && o.bb) {
+      const meta = drawnGroups.find((r) => r.id === o.name);
       if (meta) {
         const [x0, y0, x1, y1] = o.bb.split(",").map(Number);
         const [lx, ty] = flip([x0, y1]);
         const [rx, by] = flip([x1, y0]);
-        regions.push({ name: meta.name, lines: meta.lines, x: lx, y: ty, w: rx - lx, h: by - ty });
+        groups.push({ name: meta.name, lines: meta.lines, x: lx, y: ty, w: rx - lx, h: by - ty });
       }
       continue;
     }
@@ -309,7 +309,7 @@ function layout(m, options = {}) {
     width,
     height,
     nodes,
-    regions,
+    groups,
     start: start && { ...start, ...paths.start, text: startText },
     edges: edges.map((g, i) => ({
       from: g.from,

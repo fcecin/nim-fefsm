@@ -1,7 +1,6 @@
 ## Site data for the equivalence lab: 7 variants of the turnstile compared via
-## `equivalent`.
+## `equivalent` and `compare`.
 
-import std/options
 import ./[extract, dump]
 
 declarationsOf("../../examples/e01_turnstile.nim")
@@ -78,20 +77,20 @@ machine eager:
 
 proc add(d: Docs) =
   var answers = newJObject()
-  template compare(name: string, m: untyped, same: bool) =
+  template variant(name: string, m: untyped, same: bool) =
     d.addMachine(name, m)
-    let answer = equivalent(turnstile, m)
-    doAssert answer.isNone == same,
-      "equivalent(turnstile, " & name & ") gave " & $answer
-    answers[name] = (if answer.isSome: %answer.get() else: newJNull())
+    let answer = compare(turnstile, m)
+    doAssert answer.equal == same and equivalent(turnstile, m) == same,
+      "compare(turnstile, " & name & ") gave " & answer.message
+    answers[name] = (if answer.equal: newJNull() else: %answer.message)
 
-  compare("gate", gate, same = true)
-  compare("merged", merged, same = true)
-  compare("paid", paid, same = true)
-  compare("silent", silent, same = false)
-  compare("leaky", leaky, same = false)
-  compare("picky", picky, same = false)
-  compare("eager", eager, same = false)
+  variant("gate", gate, same = true)
+  variant("merged", merged, same = true)
+  variant("paid", paid, same = true)
+  variant("silent", silent, same = false)
+  variant("leaky", leaky, same = false)
+  variant("picky", picky, same = false)
+  variant("eager", eager, same = false)
   d.extra["equivalence"] = answers
 
 when isMainModule:

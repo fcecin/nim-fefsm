@@ -1,7 +1,7 @@
 ## Site data for the verification lab: the door of `examples/e02_door.nim` with
 ## one injected defect per FsmFindingKind (including Impossible and FinalTriggers).
 
-import std/[sequtils, strutils]
+import std/sequtils
 import ./[extract, dump]
 
 declarationsOf("../../examples/e02_door.nim")
@@ -71,12 +71,6 @@ func mistaken(mistake: Mistake): DoorMachine =
     Locked.entry / {LightOn}
     Locked.exit / {LightOff}
 
-func contractLines(m: DoorMachine): seq[string] =
-  result = m.lines
-  for state in Door:
-    if m.isDeclared(state):
-      result.add("triggers " & $state & ", {" & toSeq(m.triggers(state)).join(", ") & "}")
-
 proc add(d: Docs) =
   let base = doorMachine()
   var list = newJArray()
@@ -87,7 +81,7 @@ proc add(d: Docs) =
       "mistake " & $mistake & " gave " & $kinds & ", expected " & $kindsOf[mistake]
     let name = "door-" & $mistake
     d.machines[name] = machineJson(m)
-    d.machines[name]["diff"] = %diff(base.contractLines, m.contractLines)
+    d.machines[name]["diff"] = %diff(base, m)
     list.add(%*{"key": $mistake, "machine": name})
   let contraSim = DoorMachine.build(initial = Closed, final = {Broken}):
     Closed -- Open --> Opened

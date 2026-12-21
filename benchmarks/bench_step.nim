@@ -32,7 +32,7 @@ notation(Door, Act, Fact, Effect)
 
 type DoorMachine = FsmMachine[Door, Act, Fact, Effect]
 
-const door = DoorMachine.verified(initial = Closed, final = {Broken}):
+const door = DoorMachine.buildVerified(initial = Closed, final = {Broken}):
   Closed -- Open --> Opened
   Opened -- Close --> Closed
   Closed -- Lock[HasKey] / {Beep} --> Locked

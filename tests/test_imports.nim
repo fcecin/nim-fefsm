@@ -1,4 +1,4 @@
-## Tests that `build`, `verified`, and `addText` work with minimal imports.
+## Tests that `build`, `buildVerified`, and `addText` work with minimal imports.
 
 import std/unittest
 import fefsm/fsm_uml
@@ -24,7 +24,7 @@ suite "Minimal imports":
   test "uml macros bind internal symbols without requiring full fefsm import":
     let built = M.build(initial = X, final = {Y}):
       X -- Go --> Y
-    const checked = M.verified(initial = X, final = {Y}):
+    const checked = M.buildVerified(initial = X, final = {Y}):
       X -- Go --> Y
     var added = M.build(initial = X):
       discard
@@ -34,9 +34,9 @@ suite "Minimal imports":
       fsm_core.transitions(checked, X).len == 1
       fsm_core.transitions(added, X).len == 1
 
-  test "regions, constraints, and start arrows work with minimal imports":
+  test "groups, constraints, and start arrows work with minimal imports":
     let rich = N.build(initial = P0 / {Ping}, final = {P1}, ambient = {Stay}):
-      region r = {P0}
+      group r = {P0}
       r.entry / {Ping}
       P0 -- Hop / {Ping} --> P1
       P0 -- Stay / {Ping}
@@ -46,7 +46,7 @@ suite "Minimal imports":
       fsm_core.transitions(rich, P0).len == 2
       fsm_core.transitions(rich, P0)[1].internal
       rich.startEffects == {Ping}
-      fsm_core.regions(rich).len == 1
-      fsm_core.regions(rich)[0].entries == {Ping}
+      fsm_core.groups(rich).len == 1
+      fsm_core.groups(rich)[0].entries == {Ping}
       fsm_core.triggers(rich, P0) == {Hop}
       fsm_core.ambientOf(rich, P1) == {}

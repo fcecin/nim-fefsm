@@ -10,7 +10,7 @@ machine poller:
   final Done
   effects EnterReg, ExitReg, EnterAsk, ExitAsk, Ping
 
-  region active = {Asking}
+  group active = {Asking}
   active.entry / {EnterReg}
   active.exit / {ExitReg}
   Asking.entry / {EnterAsk}
@@ -51,7 +51,7 @@ else:
       return Finish
 
 suite "Internal transitions":
-  test "internal transition runs only transition effects and skips state and region effects":
+  test "internal transition runs only transition effects and skips state and group effects":
     let c = Ctx(state: poller.initial)
     discard poller.step(c, c.state, Go)
     check c.log == @["enterReg", "enterAsk"]

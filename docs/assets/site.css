@@ -39,9 +39,9 @@
   --guard-soft: #ede6fc;
   --effect: #c2410c;
   --effect-soft: #fde8dd;
-  --region: #2563eb;
-  --region-soft: rgba(37, 99, 235, 0.055);
-  --region-active: rgba(37, 99, 235, 0.12);
+  --group: #2563eb;
+  --group-soft: rgba(37, 99, 235, 0.055);
+  --group-active: rgba(37, 99, 235, 0.12);
   --finding: #dc2626;
   --finding-soft: #fee2e2;
   --ok: #15803d;
@@ -88,9 +88,9 @@
   --guard-soft: rgba(167, 139, 250, 0.15);
   --effect: #fb923c;
   --effect-soft: rgba(251, 146, 60, 0.15);
-  --region: #60a5fa;
-  --region-soft: rgba(96, 165, 250, 0.08);
-  --region-active: rgba(96, 165, 250, 0.18);
+  --group: #60a5fa;
+  --group-soft: rgba(96, 165, 250, 0.08);
+  --group-active: rgba(96, 165, 250, 0.18);
   --finding: #f87171;
   --finding-soft: rgba(248, 113, 113, 0.15);
   --ok: #4ade80;
@@ -536,10 +536,10 @@ h3 code,
   color: var(--effect);
 }
 
-.pill-region {
-  background: var(--region-soft);
-  color: var(--region);
-  border: 1px dashed var(--region);
+.pill-group {
+  background: var(--group-soft);
+  color: var(--group);
+  border: 1px dashed var(--group);
 }
 
 .pill-finding {
@@ -1200,27 +1200,27 @@ details.fold[open] summary {
 
 /* SVG State Diagram Styling */
 
-svg.dg .reg-box {
-  fill: var(--region-soft);
-  stroke: var(--region);
+svg.dg .group-box {
+  fill: var(--group-soft);
+  stroke: var(--group);
   stroke-width: 1.4;
   stroke-dasharray: 6 4;
 }
 
-svg.dg .reg-box.in-reg {
+svg.dg .group-box.in-group {
   stroke-width: 2.2;
-  fill: var(--region-active);
+  fill: var(--group-active);
 }
 
-svg.dg .reg-title {
+svg.dg .group-title {
   font-family: var(--mono);
   font-variation-settings: var(--mono-var);
   font-size: 10.5px;
   font-weight: 700;
-  fill: var(--region);
+  fill: var(--group);
 }
 
-svg.dg .reg-fx {
+svg.dg .group-fx {
   font-family: var(--mono);
   font-variation-settings: var(--mono-var);
   font-size: 9.5px;

@@ -30,7 +30,7 @@ macro declarationsOf*(path: static string): untyped =
     of nnkCommand, nnkCall:
       if node.isKept:
         result.add(node)
-    of nnkCommentStmt, nnkForStmt, nnkWhileStmt, nnkAsgn, nnkDiscardStmt:
+    of nnkCommentStmt, nnkForStmt, nnkWhileStmt, nnkAsgn, nnkDiscardStmt, nnkStaticStmt:
       discard
     of nnkWhenStmt:
       if node.len != 1 or not node[0][0].eqIdent("isMainModule"):

@@ -9,18 +9,20 @@ declarationsOf(example)
 
 proc add(d: Docs) =
   let product = compose(circuit)
-  doAssert product.findings.len == 0
-  doAssert verify(toModel(product)).len == 0
+  let report = verify(product)
+  doAssert report.ok, $report
   d.addMachine("compose-client", client)
   d.addMachine("compose-worker", worker)
   d.addModel("compose-product", toModel(product), $product)
+  var wires = newJArray()
+  for edge in circuit.wires:
+    let source = circuit.names[edge.fromPart] & "." & circuit.parts[edge.fromPart].effects[edge.effect]
+    let target = circuit.names[edge.toPart] & "." & circuit.parts[edge.toPart].triggers[edge.trigger]
+    wires.add(%*{"from": source, "to": target})
   d.extra["composeDemo"] = %*{
-    "wires": [
-      {"from": "client.SendReq", "to": "worker.Req"},
-      {"from": "worker.SendReply", "to": "client.Reply"},
-    ],
-    "liveCached": runLive(cached = true),
-    "liveUncached": runLive(cached = false),
+    "wires": wires,
+    "liveCached": waitFor runLive(cached = true),
+    "liveUncached": waitFor runLive(cached = false),
   }
 
 when isMainModule:

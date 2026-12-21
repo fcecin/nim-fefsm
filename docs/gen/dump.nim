@@ -2,7 +2,7 @@
 ## the interactive site and its simulator parity check (`docs/gen/check.mjs`).
 
 import std/[json, os, strutils]
-import fefsm
+import fefsm, fefsm/fsm_erasure
 import fefsm/private/subsets
 
 export json
@@ -100,9 +100,9 @@ proc modelJson*(m: FsmModel, printText = ""): JsonNode =
     localTriggers.add(%members(bits))
   for bits in m.ambient:
     ambient.add(%members(bits))
-  var regions = newJArray()
-  for r in m.regions:
-    regions.add(
+  var groups = newJArray()
+  for r in m.groups:
+    groups.add(
       %*{
         "name": r.name,
         "states": members(r.states),
@@ -140,7 +140,7 @@ proc modelJson*(m: FsmModel, printText = ""): JsonNode =
     "triggers": m.triggers,
     "guards": m.guards,
     "effects": m.effects,
-    "regions": regions,
+    "groups": groups,
     "exclusives": c.exclusives,
     "exhaustives": c.exhaustives,
     "implications": c.implications,
@@ -184,9 +184,9 @@ proc machineJson*[S, T, G, E](m: FsmMachine[S, T, G, E], full = true): JsonNode 
     localTriggers.add(%members(bits))
   for bits in model.ambient:
     ambient.add(%members(bits))
-  var regions = newJArray()
-  for r in model.regions:
-    regions.add(
+  var groups = newJArray()
+  for r in model.groups:
+    groups.add(
       %*{
         "name": r.name,
         "states": members(r.states),
@@ -203,7 +203,7 @@ proc machineJson*[S, T, G, E](m: FsmMachine[S, T, G, E], full = true): JsonNode 
     "triggers": model.triggers,
     "guards": model.guards,
     "effects": model.effects,
-    "regions": regions,
+    "groups": groups,
     "exclusives": c.exclusives,
     "exhaustives": c.exhaustives,
     "implications": c.implications,
@@ -231,11 +231,11 @@ proc stepsJson*[S, T, G, E](m: FsmMachine[S, T, G, E]): JsonNode =
   var begun = S.high
   m.start(starter, begun)
   let startDuring = namesOf(m.startEffects)
-  var startRegionEntries: seq[string]
-  for r in m.regions:
+  var startGroupEntries: seq[string]
+  for r in m.groups:
     if m.initial in r.states:
-      startRegionEntries.add(namesOf(r.entries))
-  let startEntries = startRegionEntries & namesOf(m.entryEffects(m.initial))
+      startGroupEntries.add(namesOf(r.entries))
+  let startEntries = startGroupEntries & namesOf(m.entryEffects(m.initial))
   doAssert startDuring & startEntries == starter.effects,
     "start effect phases mismatch"
   result.add(
@@ -268,12 +268,12 @@ proc stepsJson*[S, T, G, E](m: FsmMachine[S, T, G, E]): JsonNode =
           during = namesOf(fired.transition.effects)
           if not fired.transition.internal:
             exits = namesOf(m.exitEffects(state))
-            for i in countdown(m.regions.high, 0):
-              if state in m.regions[i].states and now notin m.regions[i].states:
-                exits.add(namesOf(m.regions[i].exits))
-            for i in 0 .. m.regions.high:
-              if state notin m.regions[i].states and now in m.regions[i].states:
-                entries.add(namesOf(m.regions[i].entries))
+            for i in countdown(m.groups.high, 0):
+              if state in m.groups[i].states and now notin m.groups[i].states:
+                exits.add(namesOf(m.groups[i].exits))
+            for i in 0 .. m.groups.high:
+              if state notin m.groups[i].states and now in m.groups[i].states:
+                entries.add(namesOf(m.groups[i].entries))
             entries.add(namesOf(m.entryEffects(now)))
         doAssert exits & during & entries == probe.effects,
           "step effect phases mismatch"
@@ -377,7 +377,7 @@ proc modelStepsJson*(m: FsmModel): JsonNode =
   var startDuring, startEntries: seq[string]
   for e in m.startEffects:
     startDuring.add(m.effects[e])
-  for r in m.regions:
+  for r in m.groups:
     if m.initial in r.states:
       for e in r.entries:
         startEntries.add(m.effects[e])
@@ -448,13 +448,13 @@ proc modelStepsJson*(m: FsmModel): JsonNode =
           if not tr.internal:
             for e in m.exits[state]:
               exits.add(m.effects[e])
-            for i in countdown(m.regions.high, 0):
-              if state in m.regions[i].states and target notin m.regions[i].states:
-                for e in m.regions[i].exits:
+            for i in countdown(m.groups.high, 0):
+              if state in m.groups[i].states and target notin m.groups[i].states:
+                for e in m.groups[i].exits:
                   exits.add(m.effects[e])
-            for i in 0 .. m.regions.high:
-              if state notin m.regions[i].states and target in m.regions[i].states:
-                for e in m.regions[i].entries:
+            for i in 0 .. m.groups.high:
+              if state notin m.groups[i].states and target in m.groups[i].states:
+                for e in m.groups[i].entries:
                   entries.add(m.effects[e])
             for e in m.entries[target]:
               entries.add(m.effects[e])

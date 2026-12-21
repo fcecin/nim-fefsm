@@ -48,35 +48,26 @@ proc readToEof(s: Stream): string =
     result.setLen(prev + n)
     copyMem(addr result[prev], addr buf[0], n)
 
-proc commandOf(directory: string, c: Case): seq[string] =
+proc commandOf(directory: string, c: Case, flags: openArray[string]): seq[string] =
   ## `nim check` for a case with a message. A case with no message compiles
   ## and runs. Each case has a cache of its own, because cases run in parallel.
-  if c.message.len > 0:
-    @[
-      "check",
-      "--hints:off",
-      "--colors:off",
-      "--nimcache:" & directory / "cache" / c.file,
-      directory.pathOf(c),
-    ]
-  else:
-    @[
-      "c",
-      "-r",
-      "--hints:off",
-      "--colors:off",
-      "--nimcache:" & directory / "cache" / c.file,
-      "--out:" & (directory / "bin" / c.file).addFileExt(ExeExt),
-      directory.pathOf(c),
-    ]
+  result = if c.message.len > 0: @["check"] else: @["c", "-r"]
+  result.add(["--hints:off", "--colors:off"])
+  result.add(flags)
+  result.add("--nimcache:" & directory / "cache" / c.file)
+  if c.message.len == 0:
+    result.add("--out:" & (directory / "bin" / c.file).addFileExt(ExeExt))
+  result.add(directory.pathOf(c))
 
 proc outcomes*(
     directory, prelude: string,
     cases: openArray[Case],
     modules: openArray[(string, string)] = [],
+    flags: openArray[string] = [],
 ): seq[Outcome] =
   ## Writes `modules`, the modules that the cases import, and the cases into
-  ## `directory`. Then runs the compiler for each case. Two cases with one
+  ## `directory`. Then runs the compiler for each case, with `flags` on its
+  ## command line. Two cases with one
   ## file name, or a case with the file name of a module, stop the test,
   ## because the second file would take the place of the first.
   var names: seq[string]
@@ -98,7 +89,7 @@ proc outcomes*(
     while next < cases.len and running.len < width:
       let process = startProcess(
         "nim",
-        args = directory.commandOf(cases[next]),
+        args = directory.commandOf(cases[next], flags),
         options = {poUsePath, poStdErrToStdOut},
       )
       running.addLast((next, process))
@@ -117,11 +108,12 @@ template checkMessages*(
     prelude: string,
     cases: openArray[Case],
     modules: openArray[(string, string)] = [],
+    flags: openArray[string] = [],
 ) =
   ## A suite with one test for each case. The modules and the cases go to
   ## `build/folder`.
   let directory = currentSourcePath().parentDir.parentDir / "build" / folder
-  let results = outcomes(directory, prelude, cases, modules)
+  let results = outcomes(directory, prelude, cases, modules, flags)
   let preludeLines = linesOf(prelude)
   suite suiteName:
     for i, c in cases:

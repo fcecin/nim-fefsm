@@ -77,11 +77,11 @@
 
   const KEYWORDS = new Set(
     (
-      "machine implement drive initial final ambient triggers region exclusive exhaustive oneOf implies " +
+      "machine private unchecked implement drive initial final ambient triggers group exclusive exhaustive oneOf implies " +
       "effects guards const let var type proc func template macro import from export include return if elif else " +
       "case of for while in notin is isnot and or not when block discard enum object ref tuple async await " +
-      "nil true false echo guard effect activity after at handoff hooks onStep onStop onResume onDrop " +
-      "onAbort onInvalidEvent unhandled result raise try except finally doAssert test check"
+      "nil true false echo guard effect activity after at afterGroup atGroup handoff hooks onStep onPause onResume onClose onDrop " +
+      "onAbort onInvalidEvent onHandoffStall unhandled result raise try except finally doAssert test check"
     ).split(" "),
   );
 
@@ -218,7 +218,7 @@
       this.nodeEls = new Map();
       this.edgeEls = [];
       this.rowEdge = new Map();
-      this.regionEls = [];
+      this.groupEls = [];
       this.svg = this.build();
     }
 
@@ -236,18 +236,18 @@
         "aria-label": `State diagram of ${this.name}`,
       });
 
-      // 1. Nested laminar regions (outer first, inner after)
-      const regGroup = svgEl("g", { class: "regions" });
-      for (const r of L.regions || []) {
-        const g = svgEl("g", { class: "region", "data-region": r.name });
-        g.append(svgEl("rect", { class: "reg-box", x: r.x, y: r.y, width: r.w, height: r.h, rx: 8 }));
+      // 1. Nested laminar groups (outer first, inner after)
+      const groupLayer = svgEl("g", { class: "groups" });
+      for (const r of L.groups || []) {
+        const g = svgEl("g", { class: "group", "data-group-name": r.name });
+        g.append(svgEl("rect", { class: "group-box", x: r.x, y: r.y, width: r.w, height: r.h, rx: 8 }));
         const lines = r.lines || [r.name];
         lines.forEach((line, i) => {
           g.append(
             svgEl(
               "text",
               {
-                class: i === 0 ? "reg-title" : "reg-fx",
+                class: i === 0 ? "group-title" : "group-fx",
                 x: r.x + 10,
                 y: r.y + 15 + i * 13,
               },
@@ -255,11 +255,11 @@
             ),
           );
         });
-        const mReg = (this.m.regions || []).find((x) => x.name === r.name);
-        this.regionEls.push({ el: g, states: new Set(mReg ? mReg.states : []) });
-        regGroup.append(g);
+        const mGroup = (this.m.groups || []).find((x) => x.name === r.name);
+        this.groupEls.push({ el: g, states: new Set(mGroup ? mGroup.states : []) });
+        groupLayer.append(g);
       }
-      svg.append(regGroup);
+      svg.append(groupLayer);
 
       // 2. Start arrow
       if (L.start) {
@@ -386,13 +386,13 @@
       this.nodeEls.forEach((el) => el.classList.remove("now", "bad"));
       this.edgeEls.forEach(({ el }) => el.classList.remove("hot", "bad"));
       (this.internalEls || []).forEach((el) => el.classList.remove("hot", "bad"));
-      this.regionEls.forEach(({ el }) => el.querySelector(".reg-box")?.classList.remove("in-reg"));
+      this.groupEls.forEach(({ el }) => el.querySelector(".group-box")?.classList.remove("in-group"));
     }
 
     setState(sIdx) {
       this.nodeEls.forEach((el, k) => el.classList.toggle("now", k === sIdx));
-      this.regionEls.forEach(({ el, states }) => {
-        el.querySelector(".reg-box")?.classList.toggle("in-reg", states.has(sIdx));
+      this.groupEls.forEach(({ el, states }) => {
+        el.querySelector(".group-box")?.classList.toggle("in-group", states.has(sIdx));
       });
       const board = this.svg.parentElement;
       const n = this.L.nodes?.[sIdx];
@@ -941,7 +941,7 @@
     const runs = D.driverRuns || [];
     const pickNames = isBudget
       ? ["one retry, no answer", "retries exhausted"]
-      : ["slow answer, then fast", "fast answer", "stop and restart"];
+      : ["slow answer, then fast", "fast answer", "pause and resume"];
     const available = pickNames.map((n) => runs.find((r) => r.name === n)).filter(Boolean);
     let current = available[0] || runs[0];
     let stepIdx = 0;
@@ -1075,8 +1075,6 @@
       diffArea.textContent = "";
       if (m.diff && m.diff.length) {
         diffArea.append(h("div", { class: "trace-box" }, h("h4", {}, "Mutation Diff"), makeDiffBlock(m.diff, item.machine)));
-      } else if (info && info.nodiff) {
-        diffArea.append(h("div", { class: "trace-box" }, h("h4", {}, "Mutation"), h("div", { class: "mono", style: "font-size:0.8rem" }, info.nodiff)));
       }
 
       findingsArea.textContent = "";
@@ -1633,7 +1631,7 @@
             doc.innerHTML = e.doc;
             card.append(doc);
           }
-          card.append(h("p", { class: "api-where" }, `fefsm/${mod}.nim · line ${e.line}`));
+          card.append(h("p", { class: "api-where" }, `${e.file} · line ${e.line}`));
           sec.append(card);
         }
         body.append(sec);

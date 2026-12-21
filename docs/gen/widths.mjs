@@ -396,7 +396,7 @@ async function audit(chrome, pageUrl, [width, height], shotDir = "") {
       mkdirSync(shotDir, { recursive: true });
       const shots = [
         ["overview", "", "light", "overview_light.png"],
-        ["modeling", "regions-constraints", "light", "modeling_checkout_light.png"],
+        ["modeling", "groups-constraints", "light", "modeling_checkout_light.png"],
         ["drivers", "", "light", "drivers_light.png"],
         ["drivers", "visit-lifecycle", "dark", "drivers_lifecycle_dark.png"],
         ["composition", "", "light", "composition_light.png"],
@@ -451,6 +451,13 @@ async function audit(chrome, pageUrl, [width, height], shotDir = "") {
 
 const chrome = browser();
 if (!chrome) {
+  // A run in CI must do the audit. Without this, a runner with no browser
+  // would pass the docs check with the audit left out.
+  const inCi = process.env.CI && !["0", "false"].includes(process.env.CI.toLowerCase());
+  if (inCi) {
+    console.log("no Chrome or Chromium, and CI is set: the browser audit must run (set CHROME to a browser)");
+    process.exit(1);
+  }
   console.log("no Chrome or Chromium, skipping browser audit");
   process.exit(0);
 }

@@ -1,9 +1,9 @@
-## Generates site data for `examples/e08_regions_constraints.nim`
-## (nested laminar regions + guard constraints + stack-allocated `var` context).
+## Generates site data for `examples/e08_groups_constraints.nim`
+## (nested laminar groups + guard constraints + stack-allocated `var` context).
 
 import ./[extract, dump]
 
-const example = "../../examples/e08_regions_constraints.nim"
+const example = "../../examples/e08_groups_constraints.nim"
 
 declarationsOf(example)
 

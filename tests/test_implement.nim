@@ -106,7 +106,7 @@ implement counter(c: CounterCtx, ev: RefEvent):
   effect Note = c.log.add("note:" & ev.note)
   unhandled = c.log.add("unhandled:" & $state & ":" & ev.note)
 
-# Parameterized machine bound by FsmMachine TYPE (with optional region)!
+# Parameterized machine bound by FsmMachine TYPE (with optional group)!
 machine jobFlow(withRetry: bool):
   initial Idle
   final {Done, Failed}
@@ -114,7 +114,7 @@ machine jobFlow(withRetry: bool):
   effects Bump
 
   if withRetry:
-    region active = {Working, Retry}
+    group active = {Working, Retry}
 
   Idle -- Go --> Working
   Working -- Ok --> Done
@@ -152,9 +152,8 @@ when not defined(fefsmNoChronos):
       j.answers.delete(0)
       return ans
 
-    # State-set alias timer AND unquoted region timer on a parameterized FsmMachine type!
+    # State-set alias timer on a parameterized FsmMachine type!
     after retryStates, ZeroDuration, Tick
-    after active, 2.seconds, Timeout
     onStep ev, fired = j.stepLog.add($ev & "->" & $fired.target)
     onInvalidEvent st, ev:
       j.invalidLog.add($st & ":" & $ev)
@@ -286,8 +285,40 @@ implement peerRelay(c: PeerCtx, ev: PeerEv):
   effect Record = c.log.add("rec:" & ev.tag)
   unhandled = c.log.add("unh:" & $state & ":" & ev.tag)
 
+# One effect body for two overloads: `Setup` is a transition effect of `Go` and
+# the entry effect of `Busy`. With a payload event, `implement` emits a 3-argument
+# `runEffect` for the first use and a 2-argument one for the second.
+machine sharedBody:
+  initial Idle
+  final Done
+  effects Setup, Tag
+  Idle -- Go / {Setup, Tag} --> Busy
+  Busy -- Finish --> Done
+  Busy.entry / {Setup}
+  triggers Idle, Go
+  triggers Busy, Finish
+
+type
+  SharedEv = object
+    trigger: SharedBodyTrigger
+    tag: string
+  SharedCtx = ref object
+    state: SharedBodyState
+    runs, setups, calls: int
+    tags: seq[string]
+
+implement sharedBody(c: SharedCtx, ev: SharedEv):
+  effect Setup:
+    inc c.runs
+    once:
+      inc c.setups
+    var total {.global.} = 0
+    inc total
+    c.calls = total
+  effect Tag = c.tags.add(ev.tag)
+
 when not defined(fefsmNoChronos):
-  # Var machine with string region timer + holder.mach field access + context-reading timer event!
+  # Var machine with string group timer + holder.mach field access + context-reading timer event!
   type MachHolder = object
     heldFlow: JobFlowMachine
 
@@ -299,7 +330,7 @@ when not defined(fefsmNoChronos):
   drive holder.heldFlow(c: HeldCtx):
     guard CanRetry = false
     effect Bump = inc c.hits
-    after "active", 100.milliseconds, Timeout
+    afterGroup "active", 100.milliseconds, Timeout
 
   machine ctxTimerMach:
     initial Asking
@@ -362,12 +393,12 @@ when not defined(fefsmNoChronos):
   #    compile when the static check was emitted at module top level outside initProc.
   # 2. Side-effecting delay/event expressions previously ran at import time and/or
   #    once per state in a multi-state `after` loop instead of once at construction.
-  # 3. A ctx field sharing a region name (`c.waiting` vs `region waiting`) must bind
-  #    a state-set timer on `c.waiting`, NOT hijack into a region timer for `"waiting"`.
+  # 3. A ctx field sharing a group name (`c.waiting` vs `group waiting`) must bind
+  #    a state-set timer on `c.waiting`, NOT hijack into a group timer for `"waiting"`.
   machine singleEvalTimerMach:
     initial Idle
     final Done
-    region waiting = {S1, S2}
+    group waiting = {S1, S2}
     Idle -- Go --> S1
     S1 -- Hop --> S2
     {S1, S2} -- Timeout --> Done
@@ -398,8 +429,8 @@ when not defined(fefsmNoChronos):
   drive singleEvalTimerMach(c: SingleEvalCtx, ev: SingleEvalEv):
     after c.waiting, c.mkSingleDelay(), c.mkSingleEv()
     # Regression: nested field `c.cfg.waiting` (where `targetNode[0]` is nnkDotExpr,
-    # not nnkIdent) previously inverted the region-dot guard and hijacked into
-    # `region waiting` instead of reading `c.cfg.waiting`.
+    # not nnkIdent) previously inverted the group-dot guard and hijacked into
+    # `group waiting` instead of reading `c.cfg.waiting`.
     after c.cfg.waiting, ZeroDuration, SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Timeout, seqNo: 99)
 
   drive JobFlowMachine(machine: NamedMachCtx):
@@ -409,7 +440,7 @@ when not defined(fefsmNoChronos):
       inc machine.steps
 
   # Hand-written named alias with FsmNoGuard, typeof alias,
-  # plus `onAbort`/`onDrop` clauses and qualified region timer.
+  # plus `onAbort`/`onDrop` clauses and qualified group timer.
   type
     ManS = enum ManIdle, ManWork, ManDone
     ManT = enum ManGo, ManEnd
@@ -443,7 +474,7 @@ when not defined(fefsmNoChronos):
   machine qualRegMach:
     initial Idle
     final Done
-    region waitZone = {WaitA, WaitB}
+    group waitZone = {WaitA, WaitB}
     Idle -- Go --> WaitA
     WaitA -- Hop --> WaitB
     WaitB -- Hop --> WaitA
@@ -454,7 +485,7 @@ when not defined(fefsmNoChronos):
 
   type QualRegCtx = ref object
   drive qualRegMach(c: QualRegCtx):
-    after test_implement.waitZone, ZeroDuration, Timeout
+    afterGroup waitZone, ZeroDuration, Timeout
 
 implement reqMach(c: ReqCtx, ev: ReqEvent):
   guard Ok = ev.id > 0
@@ -543,13 +574,13 @@ when not defined(fefsmNoChronos):
   type VarFlowCtx = ref object
     steps: int
 
-  # Same-named foreign symbol (`active`) must NOT clash with bare region timer `after active`!
+  # Same-named foreign symbol (`active`) must NOT clash with bare group timer `afterGroup active`!
   const active = 42
 
   drive dynFlow(c: VarFlowCtx):
     guard CanRetry = false
     effect Bump = inc c.steps
-    after active, 100.milliseconds, Timeout
+    afterGroup active, 100.milliseconds, Timeout
 
   let letFlow = jobFlow(withRetry = false)
 
@@ -569,7 +600,7 @@ when not defined(fefsmNoChronos):
   drive JobFlowMachine(m: MachineParamCtx):
     guard CanRetry = false
     effect Bump = inc m.hits
-    after active, 100.milliseconds, Timeout
+    afterGroup active, 100.milliseconds, Timeout
 
 suite "implement and drive":
   test "implement supports ref object events and separates 2-arg lifecycle from 3-arg transition effects":
@@ -600,6 +631,8 @@ suite "implement and drive":
       let mRetry = jobFlow(withRetry = true)
       let j1 = JobCtx(answers: @[JobFlowTrigger.Fail, JobFlowTrigger.Ok])
       let d1 = newJobFlowMachine(mRetry, j1)
+      # Only this configuration has the group, so its timer is added by hand.
+      d1.afterGroup("active", 2.seconds, Timeout)
       d1.start(Go)
       waitFor d1.waitFinal().wait(2.seconds)
       check:
@@ -607,7 +640,7 @@ suite "implement and drive":
         j1.retries == 1
         j1.stepLog == @["Go->Working", "Fail->Retry", "Tick->Working", "Ok->Done"]
 
-      # FsmSharedMachine overload works too (region `active` and state `Retry` absent -> skipped cleanly!)
+      # FsmSharedMachine overload works too (state `Retry` absent -> its timer is skipped cleanly!)
       let shared = newFsmSharedMachine(jobFlow(withRetry = false))
       let j2 = JobCtx(answers: @[Fail])
       let d2 = newJobFlowMachine(shared, j2)
@@ -627,7 +660,7 @@ suite "implement and drive":
       check:
         d3.invalidEvents == 1
         j3.invalidLog == @["Working:Go"]
-      waitFor d3.stop()
+      waitFor d3.pause()
 
     test "drive with hooks external reuses hand-written or implement hooks":
       let m = MiniCtx()
@@ -679,7 +712,7 @@ drive worker(w: WorkerCtx):
   effect Record = w.privateHelper("fx")
   activity Working = w.privateAsync()
   onStep fired = w.privateHelper($fired.target)
-  onStop = w.privateHelper("stopped")
+  onPause = w.privateHelper("paused")
   unhandled = w.privateHelper("unh:" & $state)
 """,
       )
@@ -818,12 +851,16 @@ doAssert completed.load() == 4
       c.seen == 6
 
   when not defined(fefsmNoChronos):
-    test "drive allows context named `m` and unquoted region timers on machine types":
+    test "drive allows context named `m` and unquoted group timers on machine types":
       let ctx = MachineParamCtx()
       let d = newJobFlowMachine(jobFlow(withRetry = true), ctx)
       d.start(JobFlowTrigger.Go)
-      check d.state == JobFlowState.Working
-      waitFor d.stop()
+      check d.state == JobFlowState.Working and d.snapshot.armedGroupTimers == 1
+      waitFor d.pause()
+
+      # A machine of the same type without the group is refused.
+      expect AssertionDefect:
+        discard newJobFlowMachine(jobFlow(withRetry = false), MachineParamCtx())
 
     test "drive on module-level let machine is gcsafe inside async procs":
       proc runAsync(): Future[void] {.async.} =
@@ -835,7 +872,7 @@ doAssert completed.load() == 4
         doAssert c.steps == 0
       waitFor runAsync()
 
-    test "drive supports generic machine type, qualified timers, var machines, and non-clashing foreign region symbols":
+    test "drive supports generic machine type, qualified timers, var machines, and non-clashing foreign group symbols":
       # Generic machine type + qualified timer target `State.Ready`
       let gCtx = GenDrvCtx()
       let gd = newMyGenericMachine(reqMach, gCtx)
@@ -851,12 +888,29 @@ doAssert completed.load() == 4
       let vd = newDynFlow(vCtx)
       vd.start(JobFlowTrigger.Go)
       check vd.state == JobFlowState.Working
-      waitFor vd.stop()
+      waitFor vd.pause()
 
-      # Reassigning `var` machine without region `active` is re-checked at construction time!
+      # Reassigning `var` machine without group `active` is re-checked at construction time!
       dynFlow = jobFlow(withRetry = false)
       expect AssertionDefect:
         discard newDynFlow(VarFlowCtx())
+
+  test "implement emits the body of an effect once for both runEffect overloads":
+    # Regression: the body was in the 2-argument and in the 3-argument
+    # `runEffect`, so its `once` block ran twice, and each copy had its own
+    # `{.global.}` variable.
+    let c = SharedCtx(state: SharedBodyState.Idle)
+    discard sharedBody.step(
+      c, c.state, SharedEv(trigger: SharedBodyTrigger.Go, tag: "first")
+    )
+    check:
+      c.state == SharedBodyState.Busy
+      # The transition effect and the entry effect both ran the body.
+      c.runs == 2
+      c.tags == @["first"]
+      # One `once` block and one global for the two overloads.
+      c.setups == 1
+      c.calls == 2
 
   test "implement lifecycle effect stepping peer instance sees 3-arg runEffect and unhandled":
     let peer = PeerCtx(state: PeerRelayState.Idle)
@@ -869,15 +923,15 @@ doAssert completed.load() == 4
       peer.log == @["rec:from-peer", "unh:Active:bad-on-peer"]
 
   when not defined(fefsmNoChronos):
-    test "drive handles mutable field machine with string region timer and context-reading timer event":
+    test "drive handles mutable field machine with string group timer and context-reading timer event":
       holder.heldFlow = jobFlow(withRetry = true)
       let hc = HeldCtx()
       let hd = newHeldFlow(hc)
       hd.start(JobFlowTrigger.Go)
       check hd.state == JobFlowState.Working
-      waitFor hd.stop()
+      waitFor hd.pause()
 
-      # Mutating holder.heldFlow to drop region "active" must be caught at next construction!
+      # Mutating holder.heldFlow to drop group "active" must be caught at next construction!
       holder.heldFlow = jobFlow(withRetry = false)
       expect AssertionDefect:
         discard newHeldFlow(HeldCtx())
@@ -910,7 +964,7 @@ doAssert completed.load() == 4
         nd.state == JobFlowState.Done
         nmc.steps == 2
 
-    test "drive handles hand-written FsmNoGuard alias, typeof alias, onAbort/onDrop clauses, and qualified region timers":
+    test "drive handles hand-written FsmNoGuard alias, typeof alias, onAbort/onDrop clauses, and bare group timers":
       let manM = ManualNoGuardMach.build(initial = ManIdle, final = {ManDone}):
         ManIdle -- ManGo / {ManPing} --> ManWork
         ManWork -- ManEnd --> ManDone
@@ -937,7 +991,7 @@ doAssert completed.load() == 4
         ad.state == MiniState.Done
         ac.hits == 1
 
-      # Qualified region timer `test_implement.waitZone` survives WaitA -> WaitB intra-region hop!
+      # Group timer `waitZone` survives WaitA -> WaitB intra-group hop!
       let qd = newQualRegMach(QualRegCtx())
       qd.start(QualRegMachTrigger.Go)
       qd.post(QualRegMachTrigger.Hop) # WaitA -> WaitB (stays inside waitZone!)
@@ -984,7 +1038,7 @@ doAssert completed.load() == 4
       # Regression: drive timers previously emitted static checks at module top level
       # (failing when target referenced ctx and evaluating side-effecting event exprs
       # at import time), looped over multi-state `after` targets (re-evaluating delay/event),
-      # and matched `c.waiting` against `region waiting` instead of the ctx field.
+      # and matched `c.waiting` against `group waiting` instead of the ctx field.
       # Verify a multi-state (2-element) set still evaluates delay & event exactly once
       # (guards against reverting to a per-state `for st in statesSet: d.after(...)` loop).
       let scMulti = SingleEvalCtx(
@@ -1009,7 +1063,7 @@ doAssert completed.load() == 4
       sd.start(SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Go, seqNo: 0))
       waitFor sleepAsync(ZeroDuration)
       waitFor sleepAsync(ZeroDuration)
-      # If `c.waiting` had been misrouted to `region waiting = {S1, S2}`, S1 would have timed out!
+      # If `c.waiting` had been misrouted to `group waiting = {S1, S2}`, S1 would have timed out!
       check sd.state == SingleEvalTimerMachState.S1
       sd.post(SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Hop, seqNo: 0))
       waitFor sd.waitFinal().wait(2.seconds)

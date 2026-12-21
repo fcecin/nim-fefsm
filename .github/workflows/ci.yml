@@ -46,7 +46,7 @@ jobs:
             nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
           echo "=== core examples (no chronos) ==="
-          for ex in e01_turnstile e02_door e03_config e04_async e08_regions_constraints; do
+          for ex in e01_turnstile e02_door e03_config e04_async e08_groups_constraints; do
             nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
             "build/$ex" | tr -d '\r' > "build/$ex.out"
             tr -d '\r' < "examples/expected/$ex.txt" > "build/$ex.exp"
@@ -60,7 +60,7 @@ jobs:
           trap 'rm -rf "$TMPDIR"' EXIT
           nimble install -y --nimbleDir:"$TMPDIR/nimble"
           cat > "$TMPDIR/consumer.nim" <<'EOF'
-          import fefsm, fefsm/fsm_composition, fefsm/fsm_scheduler
+          import fefsm, fefsm/fsm_composition
 
           machine gate:
             initial Closed
@@ -74,37 +74,42 @@ jobs:
             ambient Closed, {}
 
           doAssert gate.verify().len == 0
-          let s = FsmScheduler.new()
-          var ran = 0
-          s.cascade:
-            inc ran
-          doAssert ran == 1
-          let p = compose(FsmCircuit(names: @["g"], parts: @[toModel(gate)]))
-          doAssert p.findings.len == 0
+          doAssert equivalent(gate, gate)
+          var net = initCircuit()
+          net.addPart("g", gate)
+          doAssert verify(compose(net)).ok
           EOF
           PKG=$(ls -d "$TMPDIR"/nimble/pkgs*/fefsm-* | head -n 1)
           (cd "$TMPDIR" && nim c -r --noNimblePath --path:"$PKG" --hints:off --outdir:"$TMPDIR" consumer.nim)
 
   full-suite:
-    name: Full suite + Chronos (${{ matrix.os }}, ${{ matrix.mm }})
+    name: Full suite + Chronos (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            nim: "2.2.6"
             mm: orc
           - os: ubuntu-latest
+            nim: "2.2.6"
             mm: arc
+          # The driver suites on the lowest Nim that the package supports.
+          - os: ubuntu-latest
+            nim: "2.2.0"
+            mm: orc
           - os: macos-latest
+            nim: "2.2.6"
             mm: orc
           - os: windows-latest
+            nim: "2.2.6"
             mm: orc
     steps:
       - uses: actions/checkout@v7
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: "2.2.6"
+          nim-version: ${{ matrix.nim }}
       - name: Run core suites without Chronos installed (macOS)
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -118,7 +123,7 @@ jobs:
             nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
           echo "=== core examples (no chronos) ==="
-          for ex in e01_turnstile e02_door e03_config e04_async e08_regions_constraints; do
+          for ex in e01_turnstile e02_door e03_config e04_async e08_groups_constraints; do
             nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
             "build/$ex" | tr -d '\r' > "build/$ex.out"
             tr -d '\r' < "examples/expected/$ex.txt" > "build/$ex.exp"
@@ -147,5 +152,186 @@ jobs:
             diff -u "build/$base.exp" "build/$base.out"
           done
       - name: Run release benchmark
-        if: matrix.os == 'ubuntu-latest' && matrix.mm == 'orc'
+        if: matrix.os == 'ubuntu-latest' && matrix.mm == 'orc' && matrix.nim == '2.2.6'
         run: nimble bench
+
+  nimble-tasks:
+    # The tasks that the README names, run through Nimble. The package file
+    # gives Chronos to `test` and `examples` as a task-level requirement, so
+    # this job installs nothing by hand. Windows runs the `.exe` and CRLF
+    # branch of the `examples` task.
+    name: Nimble tasks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Check the package file
+        shell: bash
+        run: nimble check
+      - name: Run the test task
+        shell: bash
+        run: nimble -y test
+      - name: Run the examples task
+        shell: bash
+        run: nimble -y examples
+
+  build-modes:
+    # The suites and the examples in the builds that users ship. A `-d:danger`
+    # build has no runtime check, and a `--panics:on` build ends the process
+    # on a Defect.
+    name: Build mode (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            flags: "-d:release"
+            defects: catchable
+          - name: release with guard checks
+            flags: "-d:release -d:fefsmCheckConstraints"
+            defects: catchable
+          - name: danger
+            flags: "-d:danger"
+            defects: catchable
+          # `danger` defined in a way that does not define `release`, as a
+          # `config.nims` of a project can do.
+          - name: danger without release
+            flags: "-d:danger -u:release"
+            defects: catchable
+          # A release build that keeps the source paths, and one that verifies each
+          # machine that a parameterized builder gives, as a debug build does.
+          - name: release with full paths
+            flags: "-d:release -d:fefsmFullPaths"
+            defects: catchable
+          - name: release with verified builders
+            flags: "-d:release -d:fefsmVerifyBuilders"
+            defects: catchable
+          - name: debug without verified builders
+            flags: "-d:fefsmNoVerifyBuilders"
+            defects: catchable
+          - name: panics
+            flags: "--panics:on"
+            defects: fatal
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install optional Chronos driver dependency
+        shell: bash
+        run: nimble install -y "chronos@>=4.4.0"
+      - name: Run all tests
+        shell: bash
+        run: |
+          mkdir -p build
+          for t in tests/test_*.nim; do
+            # With `--panics:on` a Defect ends the process, so a suite that
+            # asserts a Defect cannot run there.
+            if [ "${{ matrix.defects }}" = "fatal" ] &&
+                grep -qE 'expect [A-Za-z]*Defect|except [A-Za-z]*Defect|doAssertRaises' "$t"; then
+              if [ "$t" = "tests/test_driver.nim" ]; then
+                nim c --panics:on --threads:on --hints:off --outdir:build "$t"
+                # A filter that matches no test passes too, so each one runs
+                # alone and must show a test that passed.
+                for filter in 'Livelock recovery::*' 'wait and withTimeout*' 'Driver lifetime::*'; do
+                  echo "=== $t (${{ matrix.flags }}, '$filter') ==="
+                  build/test_driver "$filter" | tee build/filter.out
+                  if ! grep -qF '[OK]' build/filter.out; then
+                    echo "no test of $t matches the filter '$filter'"
+                    exit 1
+                  fi
+                done
+              else
+                echo "=== $t skipped: it asserts a Defect ==="
+              fi
+              continue
+            fi
+            echo "=== $t (${{ matrix.flags }}) ==="
+            nim c -r ${{ matrix.flags }} --threads:on --hints:off --outdir:build "$t"
+          done
+      - name: Run all examples
+        shell: bash
+        run: |
+          mkdir -p build
+          for ex in examples/e*.nim; do
+            base=$(basename "$ex" .nim)
+            nim c ${{ matrix.flags }} --threads:on --hints:off --outdir:build "$ex"
+            "build/$base" | tr -d '\r' > "build/$base.out"
+            tr -d '\r' < "examples/expected/$base.txt" > "build/$base.exp"
+            diff -u "build/$base.exp" "build/$base.out"
+          done
+
+  lint:
+    # Each public module checks clean for each supported system, with no
+    # unused import, and its API documentation has no broken link.
+    name: Module checks and API docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install optional Chronos driver dependency
+        shell: bash
+        run: nimble install -y "chronos@>=4.4.0"
+      - name: Check each module for each system
+        shell: bash
+        run: |
+          for os in linux windows macosx; do
+            for mm in orc arc; do
+              for m in fefsm.nim fefsm/fsm_composition.nim fefsm/fsm_driver.nim; do
+                echo "=== nim check $m (--os:$os --mm:$mm) ==="
+                nim check --os:$os --mm:$mm --threads:on --hints:off \
+                  --warning:UnusedImport:on --warningAsError:UnusedImport:on "$m"
+              done
+            done
+          done
+      - name: Build the API docs with no broken link
+        shell: bash
+        run: |
+          for m in fefsm.nim fefsm/fsm_composition.nim fefsm/fsm_driver.nim; do
+            echo "=== nim doc $m ==="
+            nim doc --hints:off --warningAsError:BrokenLink:on --outdir:build/apidocs "$m"
+          done
+
+  docs:
+    # The site in `docs/`: the generator, the parity of the JavaScript
+    # simulators with the Nim library, and the browser audit. `CI` is set here,
+    # so `docs/gen/widths.mjs` fails when the runner has no Chrome.
+    name: Docs site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Show the tools of the docs task
+        shell: bash
+        run: |
+          node --version
+          npm --version
+          google-chrome --version
+      - name: Install the formatter that the generator runs
+        shell: bash
+        run: nimble install -y "nph@0.7.0"
+      - name: Run the docs task
+        shell: bash
+        run: nimble -y docs
+      - name: Check the site against the sources and the examples
+        shell: bash
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --outdir:build tests/test_docs.nim
+          nim c -r --hints:off --outdir:build tests/test_readme.nim
+      - name: Check that the committed page is the assembled page
+        shell: bash
+        # `docs/assets/data.js` holds measured event times of real driver runs,
+        # so it differs from run to run. `docs/index.html` does not.
+        run: git diff --exit-code -- docs/index.html

@@ -1,7 +1,7 @@
-## Tests for UML arrow notation, `build`, `verified`, `addText`, regions,
+## Tests for UML arrow notation, `build`, `buildVerified`, `addText`, groups,
 ## negated guards, and guard constraints.
 
-import std/unittest
+import std/[strutils, unittest]
 import fefsm
 
 type
@@ -32,11 +32,18 @@ notation(S, T, G, E)
 
 type M = FsmMachine[S, T, G, E]
 
+type
+  BareS = enum Off, Low, High, Gone
+  BareT = enum Start, Stop
+  Bare = FsmMachine[BareS, BareT, FsmNoGuard, FsmNoEffect]
+
+notation(BareS, BareT, FsmNoGuard, FsmNoEffect)
+
 suite "UML notation and build":
   test "arrows support single/set sources, single/set triggers, guards, negation, and effects":
     let m = M.build(initial = Idle / {Setup}, final = {Done}, ambient = {Cancel}):
       Idle -- Go[Ready, !Fast] / {Log} --> Run
-      Idle -- Go[not Ready] --> Wait
+      Idle -- Go[!Ready] --> Wait
       Idle -- Go[Ready, Fast] / {Log} --> Done
       {Wait, Run} -- Retry / {Log} --> Run
       {Idle, Wait, Run} -- Cancel --> Done
@@ -73,9 +80,9 @@ suite "UML notation and build":
       make(true).transitions(Wait).len == 2
       make(false).transitions(Wait).len == 0
 
-  test "regions and guard constraints work in build and round-trip through addText":
+  test "groups and guard constraints work in build and round-trip through addText":
     const m = M.build(initial = Idle / {Setup}, final = {Done}):
-      region active = {Wait, Run}
+      group active = {Wait, Run}
       oneOf {Ready, Fast}
       implies VIP, Ready
       Idle -- Go[Ready] --> Wait
@@ -89,19 +96,21 @@ suite "UML notation and build":
 
     check m.verify().len == 0
     const printed = $m
-    var parsed = M.init(initial = Idle, final = {Done})
+    var parsed = M.init(initial = Run)
     parsed.addText(printed)
     check:
       $parsed == printed
-      parsed.regions == m.regions
+      parsed.groups == m.groups
       parsed.exclusives == m.exclusives
       parsed.exhaustives == m.exhaustives
       parsed.implications == m.implications
+      parsed.initial == m.initial
       parsed.startEffects == m.startEffects
+      parsed.final == m.final
       parsed.verify().len == 0
 
-  test "verified compiles constant machines and rejects defects":
-    const m = M.verified(initial = Idle, final = {Done}):
+  test "buildVerified compiles constant machines and rejects defects":
+    const m = M.buildVerified(initial = Idle, final = {Done}):
       Idle -- Go --> Done
     check m.transitions(Idle).len == 1
 
@@ -127,7 +136,7 @@ suite "UML notation and build":
       m.ambientOf(Run) == {Cancel}
       m.verify().len == 0
 
-  test "build supports single-guard exhaustive, qualified triggers, empty effect set, positional headers, and branch-scoped regions":
+  test "build supports single-guard exhaustive, qualified triggers, empty effect set, positional headers, and branch-scoped groups":
     let flag = false
     let m = M.build(Idle, {Done}, {Cancel}, {Setup}):
       exhaustive Ready
@@ -135,10 +144,10 @@ suite "UML notation and build":
       triggers Wait, {Ok}
       triggers Run, {Ok}
       if flag:
-        region machine = {Wait}
+        group machine = {Wait}
         machine.entry / {Open}
       else:
-        region machine = {Run}
+        group machine = {Run}
         machine.entry / {Log}
       let mode = 1
       case mode
@@ -152,17 +161,17 @@ suite "UML notation and build":
     check:
       m.startEffects == {Setup}
       m.exhaustives == @[{Ready}]
-      m.regions.len == 1
-      m.regions[0].name == "machine"
-      m.regions[0].states == {Run}
-      m.regions[0].entries == {Log}
+      m.groups.len == 1
+      m.groups[0].name == "machine"
+      m.groups[0].states == {Run}
+      m.groups[0].entries == {Log}
       m.transitions(Idle)[0].effects == {}
 
-  test "addText binds region names for subsequent arrows in the same block":
+  test "addText binds group names for subsequent arrows in the same block":
     var m = M.init(initial = Idle, final = {Done})
     m.addText(
       """
-      region active = {Wait, Run}
+      group active = {Wait, Run}
       Idle -- Go --> Wait
       Wait -- Ok --> Run
       Run -- Ok --> Done
@@ -171,13 +180,13 @@ suite "UML notation and build":
       """
     )
     check:
-      m.regions.len == 1
-      m.regions[0].entries == {Open}
+      m.groups.len == 1
+      m.groups[0].entries == {Open}
       m.transitions(Wait).len == 2
       m.transitions(Run).len == 2
       m.verify().len == 0
 
-  test "build supports positional startEffects header, when-scoped regions, and non-shadowing addText":
+  test "build supports positional startEffects header, when-scoped groups, and non-shadowing addText":
     let mPos = M.build(Idle / {Setup}, {Done}):
       Idle -- Go --> Done
       triggers Idle, Go
@@ -188,14 +197,14 @@ suite "UML notation and build":
 
     let mWhen = M.build(initial = Idle, final = {Done}):
       when true:
-        region r = {Wait}
+        group r = {Wait}
       r.entry / {Log}
       Idle -- Go --> Wait
       Wait -- Ok --> Done
     check:
-      mWhen.regions.len == 1
-      mWhen.regions[0].name == "r"
-      mWhen.regions[0].entries == {Log}
+      mWhen.groups.len == 1
+      mWhen.groups[0].name == "r"
+      mWhen.groups[0].entries == {Log}
       mWhen.entryEffects(Wait) == {}
 
     var evals = 0
@@ -205,7 +214,7 @@ suite "UML notation and build":
     var mText = M.init(initial = Idle, final = {Done})
     mText.addText(
       """
-      region m = makeSet()
+      group m = makeSet()
       m.entry / {Open}
       Idle -- Go --> Wait
       Wait -- Ok --> Done
@@ -213,49 +222,49 @@ suite "UML notation and build":
     )
     check:
       evals == 1
-      mText.regions.len == 1
-      mText.regions[0].name == "m"
-      mText.regions[0].entries == {Open}
+      mText.groups.len == 1
+      mText.groups[0].name == "m"
+      mText.groups[0].entries == {Open}
 
-  test "entry(r)/exit(r) call syntax attaches region boundary effects and empty regionEntry/Exit raises":
-    let mCall = M.build(initial = Idle, final = {Done}):
-      region active = {Wait, Run}
-      entry(active) / {Open}
-      exit(active) / {Close}
+  test "groupEntry and groupExit attach group boundary effects outside build, and an empty name raises":
+    var mCall = M.build(initial = Idle, final = {Done}):
+      group active = {Wait, Run}
       Idle -- Go --> Wait
       Wait -- Ok --> Run
       Run -- Ok --> Done
+    mCall.add(groupEntry[S]("active") / {Open})
+    mCall.add(groupExit[S]("active") / Close)
     check:
-      mCall.regions.len == 1
-      mCall.regions[0].entries == {Open}
-      mCall.regions[0].exits == {Close}
+      mCall.groups.len == 1
+      mCall.groups[0].entries == {Open}
+      mCall.groups[0].exits == {Close}
       mCall.entryEffects(Wait) == {}
       mCall.exitEffects(Run) == {}
 
     expect AssertionDefect:
-      discard regionEntry[S]("")
+      discard groupEntry[S]("")
     expect AssertionDefect:
-      discard regionExit[S]("")
+      discard groupExit[S]("")
 
-    # Region sharing a trigger/effect name in addText does not hijack trigger/effect/target positions.
+    # Group sharing a trigger/effect name in addText does not hijack trigger/effect/target positions.
     var mReuse = M.init(initial = Idle, final = {Done})
     mReuse.addText(
       """
-      region Go = {Wait}
+      group Go = {Wait}
       Idle -- Go / {Log} --> Wait
       Wait -- Ok --> Done
       """
     )
     check:
-      mReuse.regions.len == 1
+      mReuse.groups.len == 1
       mReuse.transitions(Idle).len == 1
       mReuse.transitions(Idle)[0].triggers == {Go}
 
-  test "region sharing a trigger or guard name does not hijack directives, and shadowed local stops region entry/exit redirect":
-    # Region named Go or Ready must NOT hijack `triggers`, `ambient`, or `exclusive`!
+  test "group sharing a trigger or guard name does not hijack directives, and shadowed local stops group entry/exit redirect":
+    # Group named Go or Ready must NOT hijack `triggers`, `ambient`, or `exclusive`!
     let mDirectives = M.build(initial = Idle, final = {Done}):
-      region Go = {Wait}
-      region Ready = {Run}
+      group Go = {Wait}
+      group Ready = {Run}
       exclusive {Ready, Fast}
       Idle -- Go[Ready] --> Wait
       Idle -- Go[Fast] --> Run
@@ -268,7 +277,7 @@ suite "UML notation and build":
       triggers Wait, Ok
       triggers Run, Ok
     check:
-      mDirectives.regions.len == 2
+      mDirectives.groups.len == 2
       mDirectives.exclusives == @[{Ready, Fast}]
       mDirectives.triggers(Idle) == {Go}
       mDirectives.ambientOf(Wait) == {Cancel}
@@ -278,8 +287,8 @@ suite "UML notation and build":
     var mTextDir = M.init(initial = Idle, final = {Done})
     mTextDir.addText(
       """
-      region Go = {Wait}
-      region Ready = {Run}
+      group Go = {Wait}
+      group Ready = {Run}
       exclusive {Ready, Fast}
       Idle -- Go[Ready] --> Wait
       Idle -- Go[Fast] --> Run
@@ -292,15 +301,15 @@ suite "UML notation and build":
       """
     )
     check:
-      mTextDir.regions.len == 2
+      mTextDir.groups.len == 2
       mTextDir.exclusives == @[{Ready, Fast}]
       mTextDir.triggers(Idle) == {Go}
       mTextDir.verify().len == 0
 
     # Inner `let active = Wait`, `for active in [Run]`, and `when true: let active = Idle`
-    # shadowing `region active` all attach state entry, NOT region entry!
+    # shadowing `group active` all attach state entry, NOT group entry!
     let mShadow = M.build(initial = Idle, final = {Done}):
-      region active = {Wait, Run}
+      group active = {Wait, Run}
       active.entry / {Open}
       block:
         let active = Wait
@@ -319,23 +328,21 @@ suite "UML notation and build":
       Wait -- Ok --> Run
       Run -- Ok --> Done
     check:
-      mShadow.regions.len == 1
-      mShadow.regions[0].entries == {Open}
+      mShadow.groups.len == 1
+      mShadow.groups[0].entries == {Open}
       mShadow.entryEffects(Wait) == {Log}
       mShadow.entryEffects(Run) == {Setup}
       mShadow.entryEffects(Idle) == {Close}
       mShadow.exitEffects(Done) == {Close}
 
   test "direct UML bracket operator [] supports positive, negated, mixed, and set-trigger guards outside build":
-    # Regression: moving internal `fefsmGuardTerm` into fefsm/private previously broke
-    # direct `[]` calls outside `machine`/`build`/`addText` because `varargs[T, conv]`
-    # resolves `conv` in the caller's scope. The hygienic macro `[]` must handle `!G`,
-    # `not G`, mixed `[G1, !G2]`, pure positive `[G1, G2]`, and `{T}[...]` directly.
+    # The `[]` of `notation` must handle `!G`, mixed `[G1, !G2]`, pure positive
+    # `[G1, G2]`, and `{T}[...]` directly.
     var m = M.init(initial = Idle, final = {Done})
     m.add(Idle -- Go[!Ready] --> Wait)
     m.add(Idle -- Go[Ready, !Fast] --> Run)
     m.add(Idle -- Go[Ready, Fast] / {Open} --> Done)
-    m.add({Wait, Run} -- {Ok, Cancel}[not Ready] --> Done)
+    m.add({Wait, Run} -- {Ok, Cancel}[!Ready] --> Done)
     m.add({Wait, Run} -- {Ok, Cancel}[Ready] --> Done)
     check:
       m.transitions(Idle).len == 3
@@ -349,3 +356,192 @@ suite "UML notation and build":
       m.transitions(Wait)[0].triggers == {Ok, Cancel}
       m.transitions(Wait)[0].negated == {Ready}
       m.verify().len == 0
+
+# --- The whole text of a machine ------------------------------------------------
+
+func rich(): M =
+  ## A machine with each kind of line that `$` gives.
+  result = M.build(
+    initial = Idle / {Setup, Log}, final = {Done}, ambient = {Cancel}
+  ):
+    group outer = {Wait, Run}
+    group inner = {Run}
+    oneOf {Ready, Fast}
+    exclusive {Ready, VIP}
+    exhaustive {Fast, VIP}
+    implies VIP, Fast
+    outer.entry / {Open}
+    outer.exit / {Close}
+    inner.exit / {Log}
+    Idle -- Go[Ready, !VIP] / {Log} --> Wait
+    Idle -- {Go, Retry}[Fast] --> Run
+    Idle -- Go
+    Wait -- Retry / {Log, Open}
+    Wait -- Ok --> Run
+    Run -- {Ok, Retry} --> Done
+    {Wait, Run} -- Cancel / {Close} --> Done
+    Idle.exit / {Log}
+    Run.entry / {Setup, Open}
+    triggers Idle, {Go, Retry}
+    triggers Wait, {}
+    ambient Idle, {}
+    ambient Run, {Cancel, Go}
+    ambient Done, {Cancel}
+
+func random(seed: int): M =
+  ## A machine with random parts, valid or not. Each value of `seed` gives the
+  ## same machine when the module compiles and when it runs.
+  var state = uint64(seed) * 0x9E3779B97F4A7C15'u64 + 1
+  proc roll(count: int): int =
+    state = state xor (state shl 13)
+    state = state xor (state shr 7)
+    state = state xor (state shl 17)
+    int(state mod uint64(count))
+  proc some[V: enum](chance: int): set[V] =
+    for value in V:
+      if roll(100) < chance:
+        result.incl(value)
+  template pick(V: typedesc): untyped = V(roll(ord(V.high) + 1))
+
+  result = M.init(pick(S), some[S](25), some[T](20), some[E](25))
+  if roll(2) == 0:
+    result.addGroup("outer", {Wait, Run, pick(S)}, some[E](30), some[E](30))
+    if roll(2) == 0:
+      result.addGroup("inner", {Run}, some[E](30), some[E](30))
+  for _ in 0 ..< roll(3):
+    let guards = some[G](60)
+    if guards.card >= 2:
+      case roll(3)
+      of 0: result.addExclusive(guards)
+      of 1: result.addExhaustive(guards)
+      else: result.addOneOf(guards)
+  if roll(3) == 0:
+    result.addImplies(VIP, Ready)
+  for _ in 0 ..< roll(9):
+    let source = pick(S)
+    let internal = roll(4) == 0
+    result.add(
+      FsmTransition[S, T, G, E](
+        source: source,
+        triggers: some[T](35),
+        guards: some[G](20),
+        negated: some[G](20),
+        target: if internal: source else: pick(S),
+        effects: some[E](30),
+        internal: internal,
+      )
+    )
+  for value in S:
+    if roll(4) == 0:
+      result.setTriggers(value, some[T](40))
+    if roll(4) == 0:
+      result.setAmbient(value, some[T](30))
+    if roll(4) == 0:
+      result.add(value.entry / some[E](40))
+    if roll(4) == 0:
+      result.add(value.exit / some[E](40))
+
+proc checkRoundTrip[seed: static int]() =
+  const
+    made = random(seed)
+    text = $made
+  # Each part of the start value differs from what the text can leave out.
+  var copy = M.init(initial = S.high)
+  copy.addText(text)
+  checkpoint("random machine " & $seed & ":\n" & text)
+  check:
+    $copy == text
+    diff(made, copy).len == 0
+    copy.initial == made.initial and copy.startEffects == made.startEffects
+    copy.final == made.final and copy.ambient == made.ambient
+    copy.groups == made.groups and copy.implications == made.implications
+    made.isContradictoryOrEquivalent(copy)
+
+func isContradictory(m: M): bool =
+  not m.isValidFacts({}, {})
+
+func isContradictoryOrEquivalent(a, b: M): bool =
+  ## No machine with contradictory guard constraints is equivalent to another.
+  if a.isContradictory:
+    b.isContradictory
+  else:
+    equivalent(a, b, strict = true)
+
+proc checkRoundTrips[first, last: static int]() =
+  checkRoundTrip[first]()
+  when first < last:
+    checkRoundTrips[first + 1, last]()
+
+suite "Round trip through text":
+  test "addText reads each line that `$` gives":
+    const text = $rich()
+    var copy = M.init(initial = Done, startEffects = {Close})
+    copy.addText(text)
+    check:
+      "initial Idle / {Setup, Log}" in text
+      "final {Done}" in text
+      "\nambient {Cancel}\n" in text
+      "ambient Idle, {}" in text
+      "triggers Wait, {}" in text
+      "group outer.entry / {Open}" in text
+      $copy == text
+      diff(rich(), copy).len == 0
+      equivalent(rich(), copy, strict = true)
+      copy.verify() == rich().verify() or copy.verify().len == rich().verify().len
+
+  test "40 random machines survive the round trip":
+    checkRoundTrips[1, 40]()
+
+  test "a declaring line sets its field, and `initial` alone drops the start effects":
+    var m = M.init(
+      initial = Run, final = {Wait}, ambient = {Go}, startEffects = {Setup, Log}
+    )
+    m.addText(
+      """
+      # The header of a machine as text.
+      initial Idle
+      final Done
+      ambient Cancel
+      """
+    )
+    check:
+      m.initial == Idle and m.startEffects == {}
+      m.final == {Done}
+      m.ambient == {Cancel}
+    m.addText("initial Wait / {Setup} / Log")
+    m.addText("final {Run, Done}")
+    m.addText("ambient {Cancel, Go}")
+    check:
+      m.initial == Wait and m.startEffects == {Setup, Log}
+      m.final == {Run, Done}
+      m.ambient == {Cancel, Go}
+
+  test "addText takes the effects of a group with and without the word `group`":
+    var m = M.init(initial = Idle, final = {Done})
+    m.addText(
+      """
+      group active = {Wait, Run}
+      active.entry / {Open}
+      group active.exit / {Close} / Log
+      final active + {Done}
+      """
+    )
+    # A group of an earlier text is known by its name.
+    m.addText("group active.entry / {Setup}")
+    check:
+      m.groups[0].entries == {Open, Setup}
+      m.groups[0].exits == {Close, Log}
+      m.final == {Wait, Run, Done}
+    expect AssertionDefect:
+      m.addText("group absent.entry / {Open}")
+
+  test "a machine with no guards and no effects survives the round trip":
+    const bare = Bare.build(initial = Off, final = {Gone}):
+      group active = {Low, High}
+      Off -- Start --> Low
+      active -- Stop --> Gone
+      triggers Off, Start
+    const text = $bare
+    var copy = Bare.init(initial = Gone)
+    copy.addText(text)
+    check $copy == text and copy.verify().len == 1

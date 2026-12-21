@@ -1,16 +1,24 @@
 import std/[algorithm, strutils]
 
 # Package
-version = "1.1.0"
+version = "2.0.0"
 author = "Fabiana Cecin"
 description =
-  "Extended finite state machines in Nim using UML arrow notation. Machines are pure values that verify at compile time, support regions and guard constraints, compose into circuits, and run asynchronously on chronos."
+  "Extended finite state machines in Nim using UML arrow notation. Machines are pure values that verify at compile time, support nested groups and guard constraints, compose into circuits, and run asynchronously on chronos."
 license = "Unlicense"
 skipDirs = @["tests", "examples", "benchmarks", "docs"]
 
 # Dependencies — core `fefsm` has zero external dependencies.
 # Users importing the optional `fefsm/fsm_driver` module add `requires "chronos >= 4.4.0"`.
 requires "nim >= 2.2.0"
+
+# The `test`, `examples` and `docs` tasks also build the optional Chronos
+# driver. A task-level requirement installs Chronos for these tasks only: it is
+# not a dependency of the package, and a project that requires `fefsm` does
+# not get it.
+taskRequires "test", "chronos >= 4.4.0"
+taskRequires "examples", "chronos >= 4.4.0"
+taskRequires "docs", "chronos >= 4.4.0"
 
 proc namesOf(dir, prefix: string): seq[string] =
   ## Sorted basenames (without `.nim`) of `prefix*.nim` files in `dir`.

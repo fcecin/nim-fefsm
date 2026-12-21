@@ -1,11 +1,11 @@
 ## Differential test verifying that `fefsm/fsm_composition` (`FsmProduct`) and live
 ## `fefsm/fsm_driver` instances sharing a `FsmScheduler` produce identical part states
 ## and effect sets across random 3-machine circuits (including positive/negated
-## guards, state effects, regions, start effects, internal transitions, and
+## guards, state effects, groups, start effects, internal transitions, and
 ## open/closed circuits).
 
-import std/[random, sets, tables, unittest]
-import fefsm, fefsm/fsm_driver, fefsm/fsm_composition
+import std/[random, sequtils, sets, strutils, tables, unittest]
+import fefsm, fefsm/[fsm_composition, fsm_driver, fsm_erasure]
 
 type
   AS = enum a0, a1, a2, a3
@@ -33,18 +33,18 @@ proc subset[T](r: var Rand, chance: float): set[T] =
       result.incl(value)
 
 proc randomMachine[S, T, G, E](
-    r: var Rand, ambient: set[T], addRegionFlag: bool, addConstraints: bool
+    r: var Rand, ambient: set[T], addGroupFlag: bool, addConstraints: bool
 ): FsmMachine[S, T, G, E] =
   result = FsmMachine[S, T, G, E].init(initial = S.low, final = {S.high}, ambient = ambient)
   if r.rand(1.0) < 0.3:
     result.startEffects = subset[E](r, 0.3)
-  if addRegionFlag:
+  if addGroupFlag:
     var regStates: set[S]
     for s in S.low ..< S.high:
       if r.rand(1.0) < 0.65:
         regStates.incl(s)
     if regStates != {}:
-      # When outer has >= 2 states, sometimes create a nested inner region and
+      # When outer has >= 2 states, sometimes create a nested inner group and
       # randomly declare inner BEFORE outer to exercise laminar normalization.
       var innerStates: set[S]
       if regStates.card >= 2 and r.rand(1.0) < 0.6:
@@ -53,14 +53,14 @@ proc randomMachine[S, T, G, E](
           break
       let innerFirst = innerStates != {} and r.rand(1.0) < 0.5
       if innerFirst:
-        result.addRegion(
+        result.addGroup(
           "rInner", innerStates, entries = subset[E](r, 0.25), exits = subset[E](r, 0.25)
         )
-      result.addRegion(
+      result.addGroup(
         "rOuter", regStates, entries = subset[E](r, 0.25), exits = subset[E](r, 0.25)
       )
       if innerStates != {} and not innerFirst:
-        result.addRegion(
+        result.addGroup(
           "rInner", innerStates, entries = subset[E](r, 0.25), exits = subset[E](r, 0.25)
         )
   if addConstraints:
@@ -103,14 +103,10 @@ proc randomMachine[S, T, G, E](
 type
   Oracle = ref object
     layout: FsmProductLayout
-    wires: seq[FsmWire]
     facts: seq[seq[HashSet[int]]] ## facts[part][occurrence-1] -> holding guard ordinals
     counts: array[3, int]
     asked: array[3, bool]
     effects: HashSet[int]
-    postA: proc(t: AT) {.gcsafe, raises: [].}
-    postB: proc(t: BT) {.gcsafe, raises: [].}
-    postC: proc(t: CT) {.gcsafe, raises: [].}
 
   CtxA = ref object
     oracle: Oracle
@@ -127,23 +123,16 @@ proc evalFact(o: Oracle, part, guard: int): bool =
   else:
     false
 
-proc emitWires(o: Oracle, part, effect: int) =
+proc recordEffect(o: Oracle, part, effect: int) =
   o.effects.incl(o.layout.effectId(part, effect))
-  for w in o.wires:
-    if w.fromPart == part and w.effect == effect:
-      case w.toPart
-      of 0: o.postA(AT(w.trigger))
-      of 1: o.postB(BT(w.trigger))
-      of 2: o.postC(CT(w.trigger))
-      else: discard
 
 proc holds(c: CtxA, g: AG): bool {.gcsafe, raises: [].} = evalFact(c.oracle, 0, ord(g))
 proc holds(c: CtxB, g: BG): bool {.gcsafe, raises: [].} = evalFact(c.oracle, 1, ord(g))
 proc holds(c: CtxC, g: CG): bool {.gcsafe, raises: [].} = evalFact(c.oracle, 2, ord(g))
 
-proc runEffect(c: CtxA, e: AE) {.gcsafe, raises: [].} = emitWires(c.oracle, 0, ord(e))
-proc runEffect(c: CtxB, e: BE) {.gcsafe, raises: [].} = emitWires(c.oracle, 1, ord(e))
-proc runEffect(c: CtxC, e: CE) {.gcsafe, raises: [].} = emitWires(c.oracle, 2, ord(e))
+proc runEffect(c: CtxA, e: AE) {.gcsafe, raises: [].} = recordEffect(c.oracle, 0, ord(e))
+proc runEffect(c: CtxB, e: BE) {.gcsafe, raises: [].} = recordEffect(c.oracle, 1, ord(e))
+proc runEffect(c: CtxC, e: CE) {.gcsafe, raises: [].} = recordEffect(c.oracle, 2, ord(e))
 
 proc productStep(
     p: FsmProduct, state: int, trigger: int, facts: HashSet[int]
@@ -198,13 +187,13 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
   for seed in 0 ..< 250:
     let openCircuit = (seed mod 3 == 0)
     let ma = randomMachine[AS, AT, AG, AE](
-      rng, {aIn1}, addRegionFlag = true, addConstraints = (seed mod 2 == 0)
+      rng, {aIn1}, addGroupFlag = true, addConstraints = (seed mod 2 == 0)
     )
     let mb = randomMachine[BS, BT, BG, BE](
-      rng, {}, addRegionFlag = (seed mod 2 == 0), addConstraints = (seed mod 3 == 1)
+      rng, {}, addGroupFlag = (seed mod 2 == 0), addConstraints = (seed mod 3 == 1)
     )
     let mc = randomMachine[CS, CT, CG, CE](
-      rng, {}, addRegionFlag = false, addConstraints = false
+      rng, {}, addGroupFlag = false, addConstraints = false
     )
 
     var wires: seq[FsmWire]
@@ -234,7 +223,7 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
 
     if product.findings.len == 0:
       # Spot-check that verify(toModel(product)) runs cleanly without crashing on
-      # arbitrary composed products with constraints and nested regions.
+      # arbitrary composed products with constraints and nested groups.
       let pModel = toModel(product)
       let mf = verify(pModel)
       if product.finals.len > 0 and product.traps().len == 0:
@@ -251,7 +240,6 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
     let sched = FsmScheduler.new()
     let oracle = Oracle(
       layout: product.layout,
-      wires: wires,
       facts: @[
         @[initHashSet[int](), initHashSet[int]()],
         @[initHashSet[int](), initHashSet[int]()],
@@ -261,9 +249,11 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
     let da = newFsmDriver(ma, CtxA(oracle: oracle), AT, sched)
     let db = newFsmDriver(mb, CtxB(oracle: oracle), BT, sched)
     let dc = newFsmDriver(mc, CtxC(oracle: oracle), CT, sched)
-    oracle.postA = proc(t: AT) {.gcsafe, raises: [].} = da.post(t)
-    oracle.postB = proc(t: BT) {.gcsafe, raises: [].} = db.post(t)
-    oracle.postC = proc(t: CT) {.gcsafe, raises: [].} = dc.post(t)
+    circuit.bindCircuit((a: da, b: db, c: dc))
+    defer:
+      waitFor da.close()
+      waitFor db.close()
+      waitFor dc.close()
 
     da.onStep = proc(ev: AT, f: FsmFiredTransition[AS, AT, AG, AE]) {.gcsafe, raises: [].} =
       if oracle.asked[0]:
@@ -320,9 +310,247 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
       doAssert oracle.effects == expectedEffects
 
 suite "Differential composition vs chronos driver":
-  test "random circuits with nested regions, negated guards, and constraints match drivers cascade by cascade":
+  test "random circuits with nested groups, negated guards, and constraints match drivers cascade by cascade":
     let (circuitsRun, cascadesRun, modelVerified) = runDifferential()
     check:
       circuitsRun >= 80
       cascadesRun >= 2000
       modelVerified > 0
+
+machine sender:
+  initial First / {Pulse}
+  final Last
+  effects Pulse, OuterIn, InnerIn, StateIn, StateOut, InnerOut, OuterOut, Cross, Arrive
+  group outer = {First, Middle}
+  group inner = {First}
+  group endZone = {Last}
+  outer.entry / {OuterIn}
+  inner.entry / {InnerIn}
+  First.entry / {StateIn, Pulse}
+  First.exit / {StateOut}
+  inner.exit / {InnerOut}
+  outer.exit / {OuterOut}
+  endZone.entry / {Arrive}
+  Last.entry / {Pulse}
+  First -- Skip / {Pulse, Cross} --> Last
+  First -- Advance --> Middle
+  Middle -- Advance --> Last
+  triggers First, {Skip, Advance}
+  triggers Middle, Advance
+
+machine relay:
+  initial Listening
+  effects Forward
+  Listening -- Receive / {Forward}
+  triggers Listening, Receive
+
+machine listener:
+  initial Ready
+  Ready -- {Direct, Relayed}
+  triggers Ready, {Direct, Relayed}
+
+type
+  Trace = ref object
+    log: seq[string]
+  Letter = object # An event with data for `listener`.
+    trigger: ListenerTrigger
+
+proc runEffect(c: Trace, e: SenderEffect) {.gcsafe, raises: [].} = c.log.add($e)
+proc runEffect(c: Trace, e: RelayEffect) {.gcsafe, raises: [].} = c.log.add($e)
+
+func orderedNet(): FsmCircuit =
+  result = initCircuit()
+  result.addPart("source", sender)
+  result.addPart("middle", relay)
+  result.addPart("sink", listener)
+  for e in SenderEffect:
+    result.addWire("source", sender, e, "middle", relay, Receive)
+  result.addWire("source", sender, Pulse, "sink", listener, Direct)
+  result.addWire("middle", relay, Forward, "sink", listener, Relayed)
+
+suite "Live circuit binding":
+  test "start and nested lifecycle effects keep multiplicity and FIFO fan-out":
+    proc run() =
+      let net = orderedNet()
+      let product = compose(net)
+      check product.findings.len == 0
+      let trace = Trace()
+      let s = FsmScheduler.new()
+      let a = newFsmDriver(sender, trace, SenderTrigger, s)
+      let b = newFsmDriver(relay, trace, RelayTrigger, s)
+      let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+      c.onStep = proc(event: ListenerTrigger,
+          fired: FsmFiredTransition[ListenerState, ListenerTrigger, FsmNoGuard, FsmNoEffect]) =
+        trace.log.add($event)
+      net.bindCircuit((source: a, middle: b, sink: c))
+      s.cascade:
+        a.start()
+        b.start()
+        c.start()
+      check trace.log == @[
+        "Pulse", "OuterIn", "InnerIn", "Pulse", "StateIn",
+        "Forward", "Direct", "Forward", "Forward", "Forward", "Direct", "Forward",
+        "Relayed", "Relayed", "Relayed", "Relayed", "Relayed"]
+      check @[ord(a.state), ord(b.state), ord(c.state)] == product.partStates[product.initial]
+      trace.log.setLen(0)
+      a.post(Skip)
+      check trace.log == @[
+        "StateOut", "InnerOut", "OuterOut", "Pulse", "Cross", "Arrive", "Pulse",
+        "Forward", "Forward", "Forward", "Forward", "Direct", "Forward", "Forward",
+        "Forward", "Direct", "Relayed", "Relayed", "Relayed", "Relayed", "Relayed",
+        "Relayed", "Relayed"]
+      let target = productStep(product, product.initial, ord(Skip), initHashSet[int]()).target
+      check @[ord(a.state), ord(b.state), ord(c.state)] == product.partStates[target]
+      waitFor a.close()
+      waitFor b.close()
+      waitFor c.close()
+    run()
+
+  test "each refused binding names the part and the reason":
+    let net = orderedNet()
+    let trace = Trace()
+    let s = FsmScheduler.new()
+    let a = newFsmDriver(sender, trace, SenderTrigger, s)
+    let b = newFsmDriver(relay, trace, RelayTrigger, s)
+    let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+    let payload = newFsmDriver(listener, trace, Letter, s)
+    template refusal(body: untyped): string =
+      var message = ""
+      try:
+        body
+      except AssertionDefect as e:
+        message = e.msg
+      message
+    let absent: typeof(c) = nil
+    check:
+      "`relay` where the circuit has the part `middle`" in
+        refusal(net.bindCircuit((source: a, relay: b, sink: c)))
+      "`extra` where the circuit has no part" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: c, extra: c)))
+      "got 2 drivers for 3 parts" in refusal(net.bindCircuit((source: a, middle: b)))
+      "the part `sink` is nil" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: absent)))
+      "`sink` takes payload events" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: payload)))
+    var twins = initCircuit()
+    twins.addPart("one", relay)
+    twins.addPart("two", relay)
+    check "`two` is the driver of another part too" in
+      refusal(twins.bindCircuit((one: b, two: b)))
+    # A driver that cannot run the circuit from its beginning.
+    waitFor c.close()
+    let begun = newFsmDriver(listener, trace, ListenerTrigger, s)
+    begun.start()
+    let saved = newFsmDriver(listener, trace, ListenerTrigger, s).restore(Ready)
+    let queued = newFsmDriver(listener, trace, ListenerTrigger, s)
+    check:
+      "the part `sink` is closed" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: c)))
+      "the part `sink` has begun; bind the circuit before `start` and `restore`" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
+      "the part `sink` has begun" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: saved)))
+    s.cascade:
+      queued.start()
+      check "the part `sink` has begun" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: queued)))
+    waitFor begun.pause()
+    check "the part `sink` has begun" in
+      refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
+    # No refusal left a wire behind.
+    s.cascade:
+      a.start()
+      b.start()
+    check "Forward" notin trace.log
+    for d in [begun, saved, queued]:
+      waitFor d.close()
+    waitFor a.close()
+    waitFor b.close()
+    waitFor payload.close()
+
+  test "a driver is bound one time, and each wire is there one time":
+    let net = orderedNet()
+    let trace = Trace()
+    let s = FsmScheduler.new()
+    let a = newFsmDriver(sender, trace, SenderTrigger, s)
+    let b = newFsmDriver(relay, trace, RelayTrigger, s)
+    let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+    let fresh = newFsmDriver(sender, trace, SenderTrigger, s)
+    net.bindCircuit((source: a, middle: b, sink: c))
+    for source in [a, fresh]:
+      var message = ""
+      try:
+        net.bindCircuit((source: source, middle: b, sink: c))
+      except AssertionDefect as e:
+        message = e.msg
+      let part = if source == a: "source" else: "middle"
+      check ("the part `" & part & "` is bound to a circuit already") in message
+    # The refused bindings did not count for `fresh`, and `restore` comes after.
+    let single = block:
+      var net = initCircuit()
+      net.addPart("source", sender)
+      net
+    single.bindCircuit((source: fresh))
+    discard fresh.restore(Middle)
+    s.cascade:
+      a.start()
+      b.start()
+      c.start()
+    check trace.log.count("Forward") == 5
+    for d in [a, fresh]:
+      waitFor d.close()
+    waitFor b.close()
+    waitFor c.close()
+
+  test "a machine that is declared on other lines is the same machine":
+    # The same two rows as `relay`, in other places, and one with another row.
+    var elsewhere = FsmMachine[RelayState, RelayTrigger, FsmNoGuard, RelayEffect].init(
+      initial = Listening
+    )
+    for arrow in relay.transitions(Listening):
+      elsewhere.add(arrow)
+    elsewhere.setTriggers(Listening, {Receive})
+    check:
+      elsewhere.origin(Listening, 0) != relay.origin(Listening, 0)
+      elsewhere.origin(Listening, 0).line > 0
+    var other = elsewhere
+    other.setTriggers(Listening, {})
+    let trace = Trace()
+    let s = FsmScheduler.new()
+    let a = newFsmDriver(sender, trace, SenderTrigger, s)
+    let b = newFsmDriver(elsewhere, trace, RelayTrigger, s)
+    let wrong = newFsmDriver(other, trace, RelayTrigger, s)
+    let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+    expect AssertionDefect:
+      orderedNet().bindCircuit((source: a, middle: wrong, sink: c))
+    orderedNet().bindCircuit((source: a, middle: b, sink: c))
+    s.cascade:
+      a.start()
+      b.start()
+      c.start()
+    check trace.log.count("Forward") == 5
+    waitFor a.close()
+    waitFor b.close()
+    waitFor c.close()
+    waitFor wrong.close()
+
+  test "a mismatched machine or scheduler rejects the whole binding":
+    let net = orderedNet()
+    let trace = Trace()
+    let s = FsmScheduler.new()
+    let a = newFsmDriver(sender, trace, SenderTrigger, s)
+    let b = newFsmDriver(relay, trace, RelayTrigger, s)
+    var changed = listener
+    changed.final = {ListenerState.Ready}
+    let wrong = newFsmDriver(changed, trace, ListenerTrigger, s)
+    let separate = newFsmDriver(listener, trace, ListenerTrigger)
+    expect AssertionDefect:
+      net.bindCircuit((source: a, middle: b, sink: wrong))
+    expect AssertionDefect:
+      net.bindCircuit((source: a, middle: b, sink: separate))
+    s.cascade:
+      a.start()
+      b.start()
+    check "Forward" notin trace.log
+    waitFor a.close()
+    waitFor b.close()

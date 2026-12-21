@@ -253,7 +253,7 @@ func storeMachine(resend: bool): StoreMachine =
       AwaitingStore -- StoreMissed[CanResend] --> StoreResend
       StoreResend -- StoreResendTriggers --> AwaitingStore
     AwaitingStore -- StoreMissed --> AwaitingStore
-  result.addRegion("waiting", waits, entries = {StartStoreWait})
+  result.addGroup("waiting", waits, entries = {StartStoreWait})
   result.setTriggers(
     AwaitingStore, {Started, StoreReported, StoreMissed, StoreWindowElapsed}
   )
@@ -318,14 +318,15 @@ func referenceView(): FsmNameView =
 
 func differenceFromReference(
     level: AnonymityLevel, transports: set[RoundState], resend: bool
-): Option[string] =
+): string =
+  ## What tells the circuit from the reference machine, or `""`.
   let circuit = sendCircuit(level, transports, resend)
   let flat = deliveryMachine(level, referenceOf(transports), resend)
   if circuit.isNone() != flat.isNone():
-    return some("only one accepts this configuration")
+    return "only one accepts this configuration"
   if circuit.isNone():
-    return none(string)
-  equivalent(toModel(compose(circuit.get())), toModel(flat.get()), referenceView())
+    return ""
+  compare(toModel(compose(circuit.get())), toModel(flat.get()), referenceView()).message
 
 const transportSets = [
   {Relay},
@@ -345,7 +346,7 @@ suite "Delivery send as a 4-machine composition":
       for transports in transportSets:
         for resend in [false, true]:
           checkpoint($level & " " & $transports & " resend=" & $resend)
-          check differenceFromReference(level, transports, resend) == none(string)
+          check differenceFromReference(level, transports, resend) == ""
           if sendCircuit(level, transports, resend).isSome():
             inc taken
     check taken == 26
@@ -373,7 +374,7 @@ suite "Delivery send as a 4-machine composition":
     let circuit = sendTask(round, storeMachine(true))
     let flat =
       deliveryMachine(AnonymityLevel.None, {DeliveryState.Lightpush}, true).get()
-    let diff = equivalent(toModel(compose(circuit)), toModel(flat), referenceView())
+    let found = compare(toModel(compose(circuit)), toModel(flat), referenceView())
     check:
-      diff.isSome()
-      "accepted triggers differ" in diff.get()
+      not found.equal
+      "accepted triggers differ" in found.message

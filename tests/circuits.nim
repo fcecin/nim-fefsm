@@ -1,9 +1,9 @@
 ## Helper utilities for composition tests.
 
 import std/sequtils
-import fefsm, fefsm/fsm_composition
+import fefsm, fefsm/[fsm_composition, fsm_erasure]
 
-export fsm_composition
+export fsm_composition, fsm_erasure
 
 func circuitOf*(
     names: openArray[string], parts: openArray[FsmModel], occurrences = 2

@@ -1,5 +1,5 @@
 // Browser simulator mirroring `fefsm/fsm_core` (`step`, `start`) and
-// `fefsm/fsm_coverage` (`record`, `missed`), including negated guards and region
+// `fefsm/fsm_coverage` (`record`, `missed`), including negated guards and group
 // boundary entry/exit effects. Verified against the Nim library by
 // `docs/gen/check.mjs`.
 
@@ -46,19 +46,19 @@
         if (!fires) continue;
         const constraintViolation = !isValidPartialFacts(m, known, holding);
         const name = (ids) => ids.map((e) => m.effects[e]);
-        const regions = m.regions || [];
+        const groups = m.groups || [];
         let exits = [];
         let entries = [];
         if (!row.internal) {
           exits = name(m.exits[state]);
-          for (let i = regions.length - 1; i >= 0; i--) {
-            const r = regions[i];
+          for (let i = groups.length - 1; i >= 0; i--) {
+            const r = groups[i];
             if (r.states.includes(state) && !r.states.includes(row.target)) {
               exits.push(...name(r.exits));
             }
           }
-          for (let i = 0; i < regions.length; i++) {
-            const r = regions[i];
+          for (let i = 0; i < groups.length; i++) {
+            const r = groups[i];
             if (!r.states.includes(state) && r.states.includes(row.target)) {
               entries.push(...name(r.entries));
             }
@@ -102,7 +102,7 @@
     const name = (ids) => ids.map((e) => m.effects[e]);
     const during = name(m.startEffects);
     const entries = [];
-    for (const r of m.regions || []) {
+    for (const r of m.groups || []) {
       if (r.states.includes(m.initial)) {
         entries.push(...name(r.entries));
       }

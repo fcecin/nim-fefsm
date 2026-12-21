@@ -1,5 +1,5 @@
 ## Composition tests: `FsmCircuit`, `FsmWire`, `FsmProduct`, `FsmProductLayout`, `compose`,
-## `traps`, `deadEnds`, start cascades, region wiring, negated guards, guard
+## `traps`, `deadEnds`, start cascades, group wiring, negated guards, guard
 ## constraints, shadowed branch pruning, and all CompositionKinds.
 
 import std/[sequtils, strutils, unittest]
@@ -102,13 +102,13 @@ suite "Composition":
       # Dead state (CWait, SBusy) was never reached!
       "(CWait, SBusy)" notin p.stateNames
 
-  test "region entry and exit effects trigger wires across parts":
+  test "group entry and exit effects trigger wires across parts":
     let client = Client.build(initial = CIdle, final = {CDone}):
       CIdle -- CGo / {CAsk} --> CWait
       CWait -- CReply --> CDone
 
     let server = Server.build(initial = SIdle):
-      region working = {SBusy}
+      group working = {SBusy}
       working.entry / {SRegIn}
       SIdle -- SReq --> SBusy
       SBusy -- SDone --> SIdle
@@ -527,3 +527,364 @@ suite "Composition":
       discard compose(
         FsmCircuit(names: @["a"], parts: @[toModel(counter)], maxStates: -1)
       )
+
+  test "merging rows of one line keeps its origin when only the columns differ":
+    var m = Client.init(initial = CIdle, final = {CDone})
+    let place = FsmCodeOrigin(file: "a.nim", line: 10, path: "/src/a.nim", column: 3)
+    m.addAt(CIdle -- CGo --> CDone, place)
+    m.addAt(
+      CIdle -- CReply --> CDone,
+      FsmCodeOrigin(file: "a.nim", line: 10, path: "/src/a.nim", column: 40),
+    )
+    let model = toModel(compose(FsmCircuit(names: @["c"], parts: @[toModel(m)])))
+    check:
+      model.transitions[model.initial].len == 1
+      model.transitions[model.initial][0].origin == place
+      model.transitions[model.initial][0].origin.column == 3
+
+  test "typed builders make the circuit that raw indices make":
+    let client = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CWait
+      CWait -- CReply --> CDone
+    let server = Server.build(initial = SIdle):
+      SIdle -- SReq / {SAns} --> SIdle
+
+    var net = initCircuit()
+    check:
+      net == FsmCircuit(occurrences: 1, maxStates: FsmMaxProductStates)
+      net.addPart("client", client) == 0
+      net.addPart("server", toModel(server)) == 1
+      net.partIndex("client") == 0
+      net.partIndex("server") == 1
+      net.partIndex("Server") == -1
+      net.partIndex("") == -1
+      net.wire("client", client, CAsk, "server", server, SReq) ==
+        FsmWire(fromPart: 0, effect: ord(CAsk), toPart: 1, trigger: ord(SReq))
+      net.wires.len == 0
+    net.addWire("client", client, CAsk, "server", server, SReq)
+    net.addWire("server", server, SAns, "client", client, CReply)
+
+    let raw = FsmCircuit(
+      names: @["client", "server"],
+      parts: @[toModel(client), toModel(server)],
+      wires: @[
+        FsmWire(fromPart: 0, effect: ord(CAsk), toPart: 1, trigger: ord(SReq)),
+        FsmWire(fromPart: 1, effect: ord(SAns), toPart: 0, trigger: ord(CReply)),
+      ],
+    )
+    check:
+      net.wires == raw.wires
+      $compose(net) == $compose(raw)
+      compose(net).verify().ok
+
+    # The result of `addPart` can be left out, and a part can wire itself.
+    var single = initCircuit(open = true, occurrences = 3, maxStates = 9)
+    single.addPart("server", server)
+    single.addWire("server", server, SAns, "server", server, SDone)
+    check:
+      single.open and single.occurrences == 3 and single.maxStates == 9
+      single.wires == @[
+        FsmWire(fromPart: 0, effect: ord(SAns), toPart: 0, trigger: ord(SDone))
+      ]
+    const atCompileTime = block:
+      var built = initCircuit()
+      built.addPart("server", Server.init(initial = SIdle))
+      built.partIndex("server")
+    check atCompileTime == 0
+
+  test "a circuit draws its parts and wires without a product":
+    let client = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CWait
+      CWait -- CReply / {CLog} --> CDone
+    let server = Server.build(initial = SIdle):
+      SIdle -- SReq --> SBusy
+      SBusy -- SDone / {SAns} --> SIdle
+    var net = initCircuit()
+    net.addPart("client", client)
+    net.addPart("server", server)
+    net.addWire("client", client, CAsk, "server", server, SReq)
+    net.addWire("server", server, SAns, "client", client, CReply)
+    check:
+      net.toMermaid() == """
+flowchart LR
+  p0["client"]
+  p1["server"]
+  p0 -- "CAsk -> SReq" --> p1
+  p1 -- "SAns -> CReply" --> p0"""
+      net.toDot() == """
+digraph "circuit" {
+  rankdir=LR;
+  node [shape=box, style=rounded];
+  "client";
+  "server";
+  "client" -> "server" [label="CAsk -> SReq"];
+  "server" -> "client" [label="SAns -> CReply"];
+}"""
+    const atCompileTime = block:
+      var lone = initCircuit()
+      lone.addPart("end", Server.init(initial = SIdle))
+      lone.toMermaid()
+    check atCompileTime == "flowchart LR\n  p0[\"end\"]"
+
+  test "the diagrams of a circuit escape each name and refuse a wrong circuit":
+    var part = toModel(Server.init(initial = SIdle))
+    part.effects[0] = "a \"b\" <i>#1;&lt;"
+    part.triggers[0] = "`c`\\d\ne"
+    var net = circuitOf(["say \"hi\"", "<b>"], [part, part])
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 1, trigger: 0))
+    check:
+      net.toMermaid() == """
+flowchart LR
+  p0["say #quot;hi#quot;"]
+  p1["#lt;b>"]
+  p0 -- "a #quot;b#quot; #lt;i>#35;1;#amp;lt; -> #96;c#96;\d<br>e" --> p1"""
+      """
+  "say \"hi\"" -> "<b>" [label="a \"b\" <i>#1;&lt; -> `c`\\d\ne"];
+""" in net.toDot()
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 2, trigger: 0))
+    var refused = 0
+    for draw in [
+      proc() = discard net.toMermaid(),
+      proc() = discard net.toDot(),
+      proc() = discard initCircuit().toMermaid(),
+    ]:
+      try:
+        draw()
+      except AssertionDefect:
+        inc refused
+    check refused == 3
+
+  test "a typed wire refuses an unknown part and a machine of another part":
+    let client = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CDone
+    let server = Server.build(initial = SIdle):
+      SIdle -- SReq --> SIdle
+    var net = initCircuit()
+    net.addPart("client", client)
+    net.addPart("server", server)
+
+    template problemOf(code: untyped): string =
+      var message = ""
+      try:
+        code
+      except AssertionDefect as problem:
+        message = problem.msg
+      message
+
+    check:
+      problemOf(net.addWire("clent", client, CAsk, "server", server, SReq)) ==
+        "circuit has no part named `clent` (parts: client, server)"
+      problemOf(net.addWire("client", client, CAsk, "sever", server, SReq)) ==
+        "circuit has no part named `sever` (parts: client, server)"
+      # The two names are swapped, so each machine is the one of the other part.
+      problemOf(net.addWire("server", client, CAsk, "client", server, SReq)) ==
+        "circuit part `server` has no effect `CAsk`; pass the machine that was added as `server`"
+      problemOf(net.addWire("client", client, CAsk, "client", server, SReq)) ==
+        "circuit part `client` has no trigger `SReq`; pass the machine that was added as `client`"
+      net.wires.len == 0
+      # The compiler refuses a value of another machine.
+      not compiles(net.addWire("client", client, SAns, "server", server, SReq))
+      not compiles(net.addWire("client", client, CAsk, "server", server, CGo))
+
+  test "checkCircuit lists each error, and compose raises the first one":
+    let server = toModel(Server.build(initial = SIdle) do:
+      SIdle -- SReq --> SIdle)
+    let good = FsmWire(fromPart: 0, effect: 0, toPart: 0, trigger: 0)
+    var broken = server
+    broken.initial = 7
+    broken.implications = @[(0, 9)]
+    var contradictory = server
+    contradictory.exhaustives = @[toBits([0])]
+    contradictory.exclusives = @[toBits([0, 1])]
+    contradictory.implications = @[(0, 1)]
+
+    proc raised(net: FsmCircuit): string =
+      try:
+        discard compose(net)
+      except AssertionDefect as problem:
+        result = problem.msg
+
+    let valid = FsmCircuit(names: @["a"], parts: @[server], wires: @[good])
+    check:
+      checkCircuit(valid).len == 0
+      raised(valid) == ""
+      checkCircuit(FsmCircuit()) == @["circuit has no parts"]
+
+    let bad = FsmCircuit(
+      names: @["a", "a", "", "x.y", "e"],
+      parts: @[server, broken, contradictory, server],
+      occurrences: -1,
+      maxStates: -2,
+      wires: @[
+        good,
+        good,
+        FsmWire(fromPart: 9, effect: 0, toPart: 0, trigger: 0),
+        FsmWire(fromPart: 0, effect: 50, toPart: 1, trigger: 60),
+        FsmWire(fromPart: 0, effect: 50, toPart: 1, trigger: 60),
+      ],
+    )
+    let errors = checkCircuit(bad)
+    check:
+      errors == @[
+        "circuit has 5 names but 4 parts",
+        "FsmModel initial state 7 is out of range (0 ..< 2)",
+        "FsmModel implication guard is out of range",
+        "circuit part `` has contradictory guard constraints",
+        "duplicate circuit part name `a`",
+        "circuit part names must be non-empty",
+        "circuit part name `x.y` must not contain `.`",
+        "circuit occurrences must be >= 0",
+        "circuit maxStates must be >= 0",
+        "duplicate wire from a.SAns to a.SReq",
+        "wire part index out of range (9 -> 0 for 4 parts)",
+        "wire effect 50 out of range for part a",
+        "wire trigger 60 out of range for part a",
+        "wire effect 50 out of range for part a",
+        "wire trigger 60 out of range for part a",
+      ]
+      raised(bad) == errors[0]
+
+    # Too few names: the errors on the parts without a name still come out.
+    check checkCircuit(
+      FsmCircuit(
+        parts: @[server, contradictory],
+        occurrences: FsmMaxCascadeSteps + 1,
+        wires: @[FsmWire(fromPart: 1, effect: -1, toPart: 0, trigger: 0)],
+      )
+    ) == @[
+      "circuit has 0 names but 2 parts",
+      "circuit part `#1` has contradictory guard constraints",
+      "circuit occurrences (513) exceeds FsmMaxCascadeSteps (512)",
+      "wire effect -1 out of range for part #1",
+    ]
+
+  test "checkCircuit reports a constraint search that is too large and does not raise":
+    # Pigeonhole constraints: 9 pigeons in 8 holes have no solution, and the
+    # solver finds that only after more than `FsmMaxSatNodes` nodes.
+    const (pigeons, holes) = (9, 8)
+    var part = toModel(Server.init(initial = SIdle))
+    part.guards.setLen(0)
+    for pigeon in 0 ..< pigeons:
+      var anyHole: FsmBits
+      for hole in 0 ..< holes:
+        part.guards.add("P" & $pigeon & "H" & $hole)
+        anyHole.incl(pigeon * holes + hole)
+      part.exhaustives.add(anyHole)
+    for hole in 0 ..< holes:
+      var onePigeon: FsmBits
+      for pigeon in 0 ..< pigeons:
+        onePigeon.incl(pigeon * holes + hole)
+      part.exclusives.add(onePigeon)
+    let net = FsmCircuit(names: @["p"], parts: @[part])
+    let errors = checkCircuit(net)
+    check errors == @[
+      "guard constraint solver exceeded FsmMaxSatNodes (65536) search nodes; simplify exhaustive guard constraints"
+    ]
+    var message = ""
+    try:
+      discard compose(net)
+    except AssertionDefect as problem:
+      message = problem.msg
+    check message == errors[0]
+
+  test "a circuit can be built and checked in a func":
+    func pair(client: Client, server: Server): FsmCircuit =
+      result = initCircuit()
+      result.addPart("c", client)
+      result.addPart("s", server)
+      result.addWire("c", client, CAsk, "s", server, SReq)
+
+    func problems(product: FsmProduct): int =
+      let report = product.verify()
+      report.composition.len + report.model.len
+
+    let client = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CDone
+    let server = Server.build(initial = SIdle):
+      SIdle -- SReq --> SIdle
+    let net = pair(client, server)
+    check net.wires.len == 1 and compose(net).problems == 0
+
+  test "verify(product) has the guard limit of verify, and guardLimitProblem finds it first":
+    # Each part has 9 guards on its trigger, which `verify` takes. One cascade
+    # of the two evaluates 18.
+    type
+      WideState = enum WideIdle
+      WideTrigger = enum WideGo
+      WideGuard = enum W1, W2, W3, W4, W5, W6, W7, W8, W9
+      WideEffect = enum WideNext
+      Wide = FsmMachine[WideState, WideTrigger, WideGuard, WideEffect]
+    var wide = Wide.init(initial = WideIdle)
+    for guard in WideGuard:
+      wide.add(FsmTransition[WideState, WideTrigger, WideGuard, WideEffect](
+        source: WideIdle, triggers: {WideGo}, guards: {guard}, target: WideIdle,
+        effects: {WideNext}, internal: true))
+    wide.add(FsmTransition[WideState, WideTrigger, WideGuard, WideEffect](
+      source: WideIdle, triggers: {WideGo}, target: WideIdle, effects: {WideNext},
+      internal: true))
+    check wide.verify().len == 0 and guardLimitProblem(toModel(wide)) == ""
+    var net = initCircuit()
+    net.addPart("a", wide)
+    net.addPart("b", wide)
+    net.addWire("a", wide, WideNext, "b", wide, WideGo)
+    let product = compose(net)
+    check:
+      product.findings.len == 0
+      "has 18 distinct guards on trigger a.WideGo (verification limit is 16)" in
+        guardLimitProblem(toModel(product))
+    expect AssertionDefect:
+      discard product.verify()
+
+  test "verify(product) reports what verify of the product model cannot see":
+    let client = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CDone
+    let server = Server.build(initial = SIdle):
+      SIdle -- SDone --> SIdle
+    var net = initCircuit()
+    net.addPart("c", client)
+    net.addPart("s", server)
+    let quiet = compose(net).verify()
+    check:
+      quiet.ok
+      $quiet == ""
+
+    # Nothing in the server takes `SReq`. The model of the product is clean.
+    net.addWire("c", client, CAsk, "s", server, SReq)
+    let product = compose(net)
+    let report = product.verify()
+    check:
+      verify(toModel(product)).len == 0
+      not report.ok
+      report.composition.kinds == @[FsmCompositionKind.Incompatible]
+      report.model.len == 0
+      ($report).splitLines() == @[
+        product.findings[0].text,
+        "note: model analysis ran on a product with composition findings, so a halted cascade is not in the model.",
+      ]
+
+    # A product with both kinds of findings: the composition comes first.
+    let stuck = Client.build(initial = CIdle, final = {CDone}):
+      CIdle -- CGo / {CAsk} --> CWait
+      CWait -- CGo --> CWait
+    var both = initCircuit()
+    both.addPart("c", stuck)
+    both.addPart("s", server)
+    both.addWire("c", stuck, CAsk, "s", server, SReq)
+    let bothReport = compose(both).verify()
+    let lines = ($bothReport).splitLines()
+    check:
+      not bothReport.ok
+      bothReport.model.anyIt(it.kind == FsmFindingKind.Trap)
+      lines.len == bothReport.composition.len + 1 + bothReport.model.len
+      lines[0].startsWith("incompatible: ")
+      lines[bothReport.composition.len].startsWith("note: ")
+      lines[^1] == bothReport.model[^1].text
+
+    # With findings on the model only, there is no note.
+    var alone = initCircuit()
+    alone.addPart("c", stuck)
+    let aloneReport = compose(alone).verify()
+    check:
+      not aloneReport.ok
+      aloneReport.composition.len == 0
+      $aloneReport == $aloneReport.model

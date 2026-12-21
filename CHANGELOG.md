@@ -2,6 +2,214 @@
 
 All notable changes to `fefsm` are documented in this file.
 
+## 2.0.0 — 2026-12-21
+
+A major release that removes synonyms, implicit rules and overlapping flags while adding
+verified live circuits, structured observability, non-fatal livelock recovery and a
+decomposed internal architecture. Each thing has one name and one form now.
+
+### Breaking changes
+
+**Driver**
+
+- One lifecycle: `start` starts a fresh driver, `pause` keeps the state, `resume` goes
+  on, `close` ends it permanently. `start` no longer resumes, and a call that does not
+  fit the phase changes nothing (its event is dropped and counted).
+- Only `start` runs the start transition, and only `resume` calls `onResume`. A `pause`
+  before the scheduler ran one of them takes the call back: the driver is `Fresh` or
+  `Paused` again, as it was, and no hook runs.
+- `isRunning` is true in the phase `Running` only (false while `Starting` in a `cascade`
+  block or hook until the scheduler runs the start).
+- One hook for each lifecycle event, with the state: `onPause(state)`, `onResume(state)`
+  and the new `onClose(state)`. `close` calls `onClose` and not `onPause`.
+- Removed: `stop`, `stop(graceMs)`, `stopAt`, `beginStop`, `pruneEnding`, `onStop`,
+  `onStopState`, `onResumeState`.
+- `pauseAt` is always cancelled on a final driver, also when `state` is that final state.
+- Timers name what they mean: `after` and `at` take states, `afterGroup` and `atGroup`
+  take the name of a group. `afterRegion`, `atRegion` and the implicit group timers of
+  `after name` and `at name` are gone, and `drive` rejects the old spelling.
+- A group name that the machine does not have is always an error. For a machine type it
+  raises in the constructor, also when only this configuration lacks the group.
+
+**Scheduler**
+
+- A livelock no longer raises `AssertionDefect`. The scheduler drops the queued events
+  (routing them through `onDrop`), counts it in `livelocks`, calls `onLivelock` if set,
+  and recovers the drivers automatically. Only a second livelock in the hook or in the
+  recovery raises `AssertionDefect`.
+- An activity whose own event began a livelock halts for the visit when it would run
+  again in the same state, and at the latest after the second livelock in a row, so a
+  prompt activity cannot restart the same livelock on every poll.
+- An exception that leaves a `cascade` block takes the batch back: no start and no event
+  of the block runs, and each driver that it started is `Fresh` or `Paused` again. That
+  holds for a re-raised exception in a handler too. A `return`, `break` or `continue`
+  runs the batch, also in a handler. The outermost block owns the batch.
+- No `onPause` and no `onClose` runs for a step that a defect ends. A `close` in that
+  step still releases the driver.
+- `limit` is now a validating property (`s.limit = n` raises if `n <= 0`; `inc s.limit`
+  and `FsmScheduler(limit: n)` no longer compile — use `FsmScheduler.new(limit = n)`).
+- The module `fefsm/fsm_scheduler` is gone. `fefsm/fsm_driver` exports the scheduler.
+
+**Machines**
+
+- `region` is now `group`, and `FsmRegion`, `regions`, `addRegion`, `regionIndex`,
+  `regionEntry` and `regionExit` follow it. A group cannot have the name of a state.
+- `!Guard` is the one negation of a guard. `not Guard` stops the compiler.
+- `build` and `addText` have one form for the effects of a group:
+  `name.entry / {Effect}` and `name.exit / {Effect}`.
+- A parameterized builder verifies its result in a debug build, and raises
+  `AssertionDefect` on a finding. `machine unchecked name(params):` opts out.
+- The macro `M.verified(...)` is now `M.buildVerified(...)`. `verified(machine)` stays.
+
+**Analysis and text**
+
+- `equivalent` returns a `bool`. `compare` returns the structured message and
+  counterexample trace.
+- `$`, `lines` and `diff` give the full machine contract by default (including
+  `initial`, `final`, `ambient`, groups and constraints). Pass `full = false` for the
+  short transition-table form.
+- The id that `toMermaid` generates for a group whose name collides with a Mermaid
+  keyword or a state name begins with `g_` (was `r_`).
+- An `FsmCoverage` must be initialized with `initCoverage(m)` or `FsmCoverage.init(m)`.
+  A default-initialized value raises `AssertionDefect`.
+
+**Names in scope**
+
+- `import fefsm` exports only `FsmModel`, `FsmModelTransition`, `FsmModelGroup`,
+  `toModel`, `validateModel`, `checkModel` and `guardLimitProblem` from the erasure
+  layer, and nothing from `std/options`.
+- No operator takes the enums of unrelated code. `!`, `[]`, `/`, `entry` and `exit`
+  exist only for the types of a machine, in the module that declares it (or after
+  `useNotation` / `notation`).
+- `isValidFacts` for `FsmModel`, `diff` of two string sequences and `fefsmCheckBinding`
+  are no longer public.
+
+### Migrating from 1.x to 2.0.0
+
+The compiler catches most of these. The ones in bold can compile and behave differently,
+so check them first.
+
+| 1.x | 2.0.0 |
+| --- | --- |
+| **`d.start()` after a stop or a `restore`** | `d.resume()`, and `d.resume(event)` |
+| **`except AssertionDefect` around a livelock** | `s.onLivelock`, or read `s.livelocks` |
+| **code that reads `$m`, `lines(m)` or `diff(a, b)`** | pass `full = false` for the short form |
+| **`d.isRunning` right after `d.start()` in a `cascade` block or hook** | false until the scheduler runs the start; `d.phase` is `Starting` until then |
+| **a builder `machine f(params):` whose result has findings** | raises `AssertionDefect` in a debug build; `machine unchecked f(params):` opts out |
+| **an `FsmCoverage` that no machine initialized** | raises `AssertionDefect`; call `initCoverage(m)` first |
+| **an exception in a `cascade` block after a `start`** | the start does not run; call it again |
+| **a `return` that a template hides in a `cascade` block, such as `?` from `results`** | takes the batch back; write the `return` directly |
+| **`onStop` for a step that stops the driver and then raises a `Defect`** | neither `onPause` nor `onClose` runs; check `d.phase` |
+| **an activity whose event ends in a livelock** | it halts for the visit; see `d.snapshot.activityHalted` |
+| **code that reads the id `r_name` of a group in Mermaid output** | `g_name` |
+| `equivalent(a, b).isNone` | `equivalent(a, b)`; diagnostics are in `compare(a, b)` |
+| `d.stop()`, `d.stop(grace)`, `d.stop(graceMs = 500)` | `d.pause()`, `d.pause(grace)`, `d.pause(500.milliseconds)` |
+| `d.stop()` as final teardown | `d.close()` |
+| `d.stopAt(state)` | `d.pauseAt(state)` |
+| `d.beginStop()` | `discard d.pause()` |
+| `d.pruneEnding()` | nothing; `pause` and `close` wait for teardown |
+| `onStop:`, `onStop st:` in `drive` | `onPause:`, `onPause st:` |
+| `d.onStop`, `d.onStopState` | `d.onPause = proc(state: S)` |
+| `d.onResume = proc()`, `d.onResumeState` | `d.onResume = proc(state: S)` |
+| cleanup in `onStop` before a `close` | `onClose` |
+| `after waiting, t, T` and `at waiting, t, T` on a region | `afterGroup waiting, t, T` and `atGroup waiting, t, T` |
+| `afterRegion`, `atRegion` | `afterGroup`, `atGroup` |
+| `after name, ...` in `drive` for a region that some configurations lack | `d.afterGroup(name, ...)` after the constructor |
+| `inc s.limit` | `s.limit = s.limit + 1` |
+| `FsmScheduler(limit: n)` | `FsmScheduler.new(limit = n)` |
+| `import fefsm/fsm_scheduler` | `import fefsm/fsm_driver` |
+| `region name = {A, B}` | `group name = {A, B}` |
+| `m.regions`, `m.addRegion`, `m.regionIndex` | `m.groups`, `m.addGroup`, `m.groupIndex` |
+| `[not Guard]` | `[!Guard]` |
+| `entry(name)`, `regionEntry[S]("name")`, `regionExit[S]("name")` in `build` | `name.entry`, `name.exit` |
+| `M.verified(...)` | `M.buildVerified(...)` |
+| arrows in a module that imports the enums | `useNotation(MachineType)`, `useNotation(machine)` or `useNotation(S, T, G, E)` first |
+| `FsmBits`, `stepEffects`, `isSatisfiable` and the like with `import fefsm` | `import fefsm/fsm_erasure` too |
+| `path`, `transition` or `fixedTarget` and their `Option` | `import std/options` too |
+| `isValidFacts(model, ...)` | `isSatisfiable(model, mustTrue, mustFalse)` |
+
+### Added
+
+- **Verified live circuits:** Build circuits with `initCircuit`, `addPart`, `partIndex`,
+  and typed `wire` / `addWire`, verify both composition and model findings together with
+  `verify(product)`, and run the exact same edges on Chronos drivers with `bindCircuit`,
+  `startCircuit(drivers)`, and `closeCircuit(drivers, grace)`. Direct driver wires also
+  accept payloads and event factories. Render circuit topology directly with
+  `toMermaid(circuit)` and `toDot(circuit)`.
+- **Driver lifecycle & observability:** `FsmDriverPhase` (`Fresh`, `Starting`,
+  `Running`, `Paused`, `Final`, `Closed`), `phase`, `isPaused`, `isClosed`,
+  `resume(event)`, `onClose`, `close(grace)` (breaking hook/timer/wire reference cycles
+  under `--mm:arc`), `d.inGroup(name)`, `driver.snapshot()` (`FsmDriverSnapshot`), and
+  `handoffGrace` (30 s default) + `onHandoffStall` for sequential handoff stalls (no
+  timer runs while the hook is nil).
+- **Non-fatal livelock hooks:** `FsmScheduler.onLivelock` (`FsmLivelock`,
+  `FsmLivelockKind`) and `livelocks` counter.
+- **Analysis, coverage & diagnostics:** `compare` (`FsmEquivalenceResult` with
+  counterexample trace and `.invalid` flag), `checkModel`, `checkCircuit`,
+  `validateCircuit`, `declaredAmbient`, `toLcov` transition coverage export, and
+  `FsmCodeOrigin.path` / `.column` with matching `hash` (paths stripped in `-d:release`
+  and `-d:danger` unless `-d:fefsmFullPaths` is set).
+- **DSL & build flags:** `machine private` for unexported machines, `useNotation` (local
+  companion of `notation` that exports nothing) plus 1-argument `notation(MachineType)`
+  and `useNotation(MachineType | machine)` shorthands, `-d:fefsmCheckConstraints`,
+  `-d:fefsmVerifyBuilders`, and `-d:fefsmNoVerifyBuilders`.
+- **Full round-trip text parsing:** `addText` reads everything `$` writes (`initial`,
+  `final`, machine-wide `ambient`, and `group name.entry / {Effects}`), and `build`
+  reports where misplaced header lines belong.
+- A `nil` proc in `FsmNameView` keeps original names in `equivalent` as well as
+  `compare`.
+
+### Changed
+
+- Cancelling a `pause` or `close` wait ends it successfully even when an activity
+  shields its cleanup, so Chronos timeout wrappers can bound teardown.
+- A custom `$` for a transition, finding or trigger set no longer alters `$machine`,
+  `diff`, findings or coverage reports.
+- Negative timer delays count as zero.
+- `import fefsm/fsm_driver` no longer compiles the product search of
+  `fefsm/fsm_composition`; `bindCircuit` still takes an `FsmCircuit`.
+- Nimble automatically installs Chronos for the test, example and documentation tasks
+  (`taskRequires`) while the core package still requires only Nim.
+
+### Fixed
+
+- A defect in an effect or a wire now ends the visits of the state already left, instead
+  of leaving old timers and activities running in the new state.
+- A driver can start its activity inside an exception handler without crashing on Nim
+  2.2.0 and 2.2.4.
+- Drivers can retry a `start` or `resume` lost when a cascade aborts, even when the
+  scheduler had already removed the last job from the queue.
+- An activity that returns an accepted trigger with no matching transition stays stopped
+  for the rest of the visit, preventing an immediate respawn spin.
+- Every `pauseAt` waiter for the same state completes (previously only the last waiter
+  completed and earlier ones stayed pending).
+- An `at` or `atGroup` deadline callback can safely add another timer to the visit it
+  opens without reading a reallocated deadline sequence.
+- Caller-defined overloads of names the library also overloads (`verify`, `lines`,
+  `transitions`, `resolve`, `pause`, `names`, `braced`, `handle`) no longer hijack
+  steps, drivers, checks or rendered text.
+- Both `runEffect` overloads share one effect body, so `once` blocks and globals behave
+  consistently with payload events.
+- Parameterized machines recognize case-insensitive spellings of `group` throughout
+  control flow, and runtime guard constraint checks stay disabled under `-d:danger`
+  without `-d:release`.
+- Typed and erased `verify` report nonempty ambient overrides on final states as
+  `FinalTriggers`, and `toModel` retains the declared triggers.
+- `equivalent` compares guard constraints across the whole product unless a constraint
+  involves a guard name shared by constrained guards of different parts.
+- `drive` reports dotted timer targets on machine types cleanly, guard clashes with
+  states or triggers report the first guard's source location, and misplaced `machine`,
+  `implement` and `drive` calls explain the module-level requirement.
+
+### Maintenance
+
+- Decomposed macro expansion, driver generation, scheduling, rendering and analysis into
+  focused private modules under `fefsm/private/`, and added `ARCHITECTURE.md`.
+- Expanded regression tests and CI coverage across compiler versions (Nim 2.2.0+),
+  platforms (Linux, macOS, Windows), build modes (`release`, `danger`, `panics`,
+  AddressSanitizer), zero-allocation `step` checks, randomized typed-vs-erased `verify`
+  parity, and interactive manual verification.
+
 ## 1.1.0 — 2026-12-16
 
 Hardening, API cleanup, and driver ergonomics release.

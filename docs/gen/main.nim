@@ -90,7 +90,20 @@ proc macroExpansions(examples: openArray[(string, string, string)]): JsonNode =
 
 const apiModules = [
   "fsm_core", "fsm_uml", "fsm_declaration", "fsm_implementation", "fsm_verification", "fsm_render", "fsm_coverage",
-  "fsm_equivalence", "fsm_erasure", "fsm_composition", "fsm_scheduler", "fsm_driver",
+  "fsm_equivalence", "fsm_erasure", "fsm_composition", "fsm_driver",
+]
+
+const reexports = [
+  ## The private modules with names that a public module exports as its own, and
+  ## those names. No name means each public one.
+  ("fsm_uml", "uml_internal", @[
+    "FsmGuardTerm", "FsmArrowGuardLabel", "FsmArrowEffectLabel", "FsmStateMark",
+  ]),
+  ("fsm_composition", "circuit", @[]),
+  ("fsm_driver", "scheduler", @[
+    "FsmScheduler", "new", "cascade", "limit", "limit=", "livelocks", "FsmLivelock",
+    "FsmLivelockKind",
+  ]),
 ]
 
 func unescaped(html: string): string =
@@ -98,33 +111,49 @@ func unescaped(html: string): string =
     ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")
   )
 
-proc api(): JsonNode =
-  result = newJObject()
+proc entriesOf(path: string, names: openArray[string] = []): tuple[doc: string, entries: JsonNode] =
+  ## The public symbols of `fefsm/path.nim`, or the ones in `names`.
   let folder = dir / "api"
   createDir(folder)
-  for module in apiModules:
-    let (output, code) = execCmdEx(
-      "nim jsondoc --hints:off --outdir:" & quoteShell(folder) & " " &
-        quoteShell(root / "fefsm" / (module & ".nim")),
-      workingDir = root,
+  let (output, code) = execCmdEx(
+    "nim jsondoc --hints:off --outdir:" & quoteShell(folder) & " " &
+      quoteShell(root / "fefsm" / (path & ".nim")),
+    workingDir = root,
+  )
+  doAssert code == 0, output
+  let doc = parseFile(folder / (path.lastPathPart & ".json"))
+  result.doc = doc{"moduleDescription"}.getStr("")
+  result.entries = newJArray()
+  var found: seq[string]
+  for entry in doc["entries"]:
+    let symName = unescaped(entry["name"].getStr)
+    let bare = symName.strip(chars = {'`'})
+    if bare.startsWith("fefsm") or bare.startsWith("=") or
+        (names.len > 0 and bare notin names):
+      continue
+    found.add(bare)
+    result.entries.add(
+      %*{
+        "name": symName,
+        "kind": entry["type"],
+        "file": "fefsm/" & path & ".nim",
+        "line": entry["line"],
+        "code": entry["code"],
+        "doc": entry{"description"}.getStr(""),
+      }
     )
-    doAssert code == 0, output
-    let doc = parseFile(folder / (module & ".json"))
-    var entries = newJArray()
-    for entry in doc["entries"]:
-      let symName = unescaped(entry["name"].getStr)
-      if symName.startsWith("fefsm") or symName.startsWith("=") or symName.startsWith("`="):
-        continue
-      entries.add(
-        %*{
-          "name": symName,
-          "kind": entry["type"],
-          "line": entry["line"],
-          "code": entry["code"],
-          "doc": entry{"description"}.getStr(""),
-        }
-      )
-    result[module] = %*{"doc": doc{"moduleDescription"}.getStr(""), "entries": entries}
+  for name in names:
+    doAssert name in found, "fefsm/" & path & ".nim has no public symbol " & name
+
+proc api(): JsonNode =
+  result = newJObject()
+  for module in apiModules:
+    let (doc, entries) = entriesOf(module)
+    for (owner, source, names) in reexports:
+      if owner == module:
+        for entry in entriesOf("private/" & source, names).entries:
+          entries.add(entry)
+    result[module] = %*{"doc": doc, "entries": entries}
 
 proc formatted(texts: JsonNode): JsonNode =
   let nph =

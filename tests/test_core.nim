@@ -1,9 +1,9 @@
 ## Core execution tests: `step`, `start`, `resolve`, guard evaluation,
-## positive & negated guards, guard constraints, regions, 2-arg/3-arg hooks,
+## positive & negated guards, guard constraints, groups, 2-arg/3-arg hooks,
 ## `ref object` events, and observer-only `unhandled`.
 
-import std/unittest
-import fefsm
+import std/[options, sets, strutils, tables, unittest]
+import fefsm, fefsm/fsm_erasure
 
 type
   S = enum
@@ -25,8 +25,8 @@ type
 
   E = enum
     Setup
-    EnterRegion
-    ExitRegion
+    EnterGroup
+    ExitGroup
     EnterA
     ExitA
     EnterB
@@ -62,6 +62,27 @@ proc runEffect(v: var ValCtx, e: E) =
 
 proc unhandled(v: var ValCtx, state: S, trig: T) =
   inc v.unhandledCount
+
+type CountCtx = object
+  ## A context whose hooks allocate nothing. Each hook samples the occupied
+  ## heap, so memory that a step holds only while it runs shows as well.
+  facts: set[G]
+  effects, unhandledCount: int
+  peak: int
+
+proc sample(c: var CountCtx) {.inline.} =
+  c.peak = max(c.peak, getOccupiedMem())
+
+proc holds(c: CountCtx, g: G): bool =
+  g in c.facts
+
+proc runEffect(c: var CountCtx, e: E) =
+  inc c.effects
+  c.sample()
+
+proc unhandled(c: var CountCtx, state: S, trig: T) =
+  inc c.unhandledCount
+  c.sample()
 
 proc holds(c: Ctx, g: G, ev: Ev): bool =
   c.asked.add(g)
@@ -169,12 +190,31 @@ proc runEffect(c: AutoHookCtx, e: auto, ev: SimpleEv) {.raises: [].} =
 template runEffect(c: TmplHookCtx, e, ev: untyped) =
   c.hits.add($e & ":" & ev.tag)
 
+const thisFile = currentSourcePath()
+
+# A release build leaves the full paths out, unless the build asks for them.
+const originPath =
+  when defined(fefsmFullPaths) or not (defined(release) or defined(danger)):
+    thisFile
+  else:
+    ""
+  ## Read here, because Nim 2.2.0 gives another file in the body of a `test`.
+
+template here(): int =
+  ## The line of the caller.
+  instantiationInfo().line
+
+const checksConstraints =
+  defined(fefsmCheckConstraints) or
+  not (defined(release) or defined(danger) or defined(fefsmNoConstraintCheck))
+  ## Whether this build compares guard results with the guard constraints.
+
 suite "Core":
-  test "step executes exit, region exit, state update, transition, region entry, state entry":
+  test "step executes exit, group exit, state update, transition, group entry, state entry":
     let m = M.build(initial = Idle / {Setup}, final = {Done}):
-      region active = {WorkA, WorkB}
-      active.entry / {EnterRegion}
-      active.exit / {ExitRegion}
+      group active = {WorkA, WorkB}
+      active.entry / {EnterGroup}
+      active.exit / {ExitGroup}
       WorkA.entry / {EnterA}
       WorkA.exit / {ExitA}
       WorkB.entry / {EnterB}
@@ -193,15 +233,15 @@ suite "Core":
       state == Idle
       c.log == @["Setup"]
 
-    # Enter region `active` and state `WorkA` using a ref object event!
+    # Enter group `active` and state `WorkA` using a ref object event!
     c.log.setLen(0)
     let f1 = m.step(c, state, Ev(trigger: Go, tag: "req-1"))
     check:
       f1.handled
       state == WorkA
-      c.log == @["TransFx", "payload:req-1", "EnterRegion", "EnterA"]
+      c.log == @["TransFx", "payload:req-1", "EnterGroup", "EnterA"]
 
-    # Intra-region move WorkA --> WorkB does NOT exit or re-enter `active`.
+    # Intra-group move WorkA --> WorkB does NOT exit or re-enter `active`.
     c.log.setLen(0)
     let f2 = m.step(c, state, Ev(trigger: Switch, tag: "s1"))
     check:
@@ -209,18 +249,18 @@ suite "Core":
       state == WorkB
       c.log == @["ExitA", "TransFx", "EnterB"]
 
-    # Exit region `active` going to `Done`: ExitB then ExitRegion then TransFx.
+    # Exit group `active` going to `Done`: ExitB then ExitGroup then TransFx.
     c.log.setLen(0)
     let f3 = m.step(c, state, Ev(trigger: Finish, tag: "end"))
     check:
       f3.handled
       state == Done
-      c.log == @["ExitB", "ExitRegion", "TransFx"]
+      c.log == @["ExitB", "ExitGroup", "TransFx"]
 
-  test "start runs start effects, region entries containing initial, and initial entries":
+  test "start runs start effects, group entries containing initial, and initial entries":
     let m = M.build(initial = WorkA / {Setup}, final = {Done}):
-      region active = {WorkA, WorkB}
-      active.entry / {EnterRegion}
+      group active = {WorkA, WorkB}
+      active.entry / {EnterGroup}
       WorkA.entry / {EnterA}
       WorkA -- Finish --> Done
 
@@ -229,14 +269,14 @@ suite "Core":
     m.start(c, state)
     check:
       state == WorkA
-      c.log == @["Setup", "EnterRegion", "EnterA"]
+      c.log == @["Setup", "EnterGroup", "EnterA"]
 
-  test "nested regions exit inside-out and enter outside-in":
+  test "nested groups exit inside-out and enter outside-in":
     let m = M.build(initial = Idle, final = {Done}):
-      region outer = {WorkA, WorkB}
-      region inner = {WorkA}
-      outer.entry / {EnterRegion}
-      outer.exit / {ExitRegion}
+      group outer = {WorkA, WorkB}
+      group inner = {WorkA}
+      outer.entry / {EnterGroup}
+      outer.exit / {ExitGroup}
       inner.entry / {EnterA}
       inner.exit / {ExitA}
       Idle -- Go --> WorkA
@@ -245,10 +285,10 @@ suite "Core":
     let c = Ctx()
     var state = Idle
     discard m.step(c, state, Go)
-    check c.log == @["EnterRegion", "EnterA"]
+    check c.log == @["EnterGroup", "EnterA"]
     c.log.setLen(0)
     discard m.step(c, state, Finish)
-    check c.log == @["ExitA", "ExitRegion"]
+    check c.log == @["ExitA", "ExitGroup"]
 
   test "negated guards and lazy once-per-step guard evaluation":
     let m = M.build(initial = Idle, final = {Done}):
@@ -311,11 +351,11 @@ suite "Core":
       c.log.len == 0
       c.unhandledLog == @[(Idle, Ping, "oops")]
 
-  test "self-loop exits and re-enters state, stays in region":
+  test "self-loop exits and re-enters state, stays in group":
     let m = M.build(initial = WorkA, final = {Done}):
-      region active = {WorkA, WorkB}
-      active.entry / {EnterRegion}
-      active.exit / {ExitRegion}
+      group active = {WorkA, WorkB}
+      active.entry / {EnterGroup}
+      active.exit / {ExitGroup}
       WorkA.entry / {EnterA}
       WorkA.exit / {ExitA}
       WorkA -- Ping / {TransFx} --> WorkA
@@ -368,52 +408,71 @@ suite "Core":
       m.verify()[0].kind == FsmFindingKind.Unreachable
       m.verify()[0].state == WorkB
 
-  test "laminar region forest normalizes inner-before-outer order and rejects overlaps or duplicates":
+  test "laminar group forest normalizes inner-before-outer order and rejects overlaps or duplicates":
     # Declaring inner BEFORE outer still enters outside-in and exits inside-out.
     let m = M.build(initial = Idle, final = {Done}):
-      region inner = {WorkA}
-      region outer = {WorkA, WorkB}
+      group inner = {WorkA}
+      group outer = {WorkA, WorkB}
       inner.entry / {EnterA}
       inner.exit / {ExitA}
-      outer.entry / {EnterRegion}
-      outer.exit / {ExitRegion}
+      outer.entry / {EnterGroup}
+      outer.exit / {ExitGroup}
       Idle -- Go --> WorkA
       WorkA -- Finish --> Done
 
     let c = Ctx()
     var state = Idle
     discard m.step(c, state, Go)
-    check c.log == @["EnterRegion", "EnterA"]
+    check c.log == @["EnterGroup", "EnterA"]
     c.log.setLen(0)
     discard m.step(c, state, Finish)
-    check c.log == @["ExitA", "ExitRegion"]
+    check c.log == @["ExitA", "ExitGroup"]
 
-    # Starting inside nested regions also enters outside-in.
+    # Starting inside nested groups also enters outside-in.
     let mStart = M.build(initial = WorkA, final = {Done}):
-      region inner = {WorkA}
-      region outer = {WorkA, WorkB}
+      group inner = {WorkA}
+      group outer = {WorkA, WorkB}
       inner.entry / {EnterA}
-      outer.entry / {EnterRegion}
+      outer.entry / {EnterGroup}
       WorkA -- Finish --> Done
     let cs = Ctx()
     var st = Done
     mStart.start(cs, st)
-    check cs.log == @["EnterRegion", "EnterA"]
+    check cs.log == @["EnterGroup", "EnterA"]
 
     # Partial overlap is rejected.
     expect AssertionDefect:
       var bad = M.init(initial = Idle, final = {Done})
-      bad.addRegion("r1", {Idle, WorkA})
-      bad.addRegion("r2", {WorkA, WorkB})
+      bad.addGroup("r1", {Idle, WorkA})
+      bad.addGroup("r2", {WorkA, WorkB})
 
     # Duplicate state set under a different name is rejected.
     expect AssertionDefect:
       var dup = M.init(initial = Idle, final = {Done})
-      dup.addRegion("r1", {WorkA, WorkB})
-      dup.addRegion("r2", {WorkA, WorkB})
+      dup.addGroup("r1", {WorkA, WorkB})
+      dup.addGroup("r2", {WorkA, WorkB})
+
+  test "a group cannot have the name of a state":
+    # `WorkA.entry` would mean the state or the group.
+    for name in ["WorkA", "Worka", "Work_A", "Done"]:
+      checkpoint(name)
+      var m = M.init(initial = Idle, final = {Done})
+      var message = ""
+      try:
+        m.addGroup(name, {WorkA, WorkB})
+      except AssertionDefect as problem:
+        message = problem.msg
+      check message.startsWith("group `" & name & "` collides with state `")
+      check m.groups.len == 0
+    # The first letter counts, as it does for a Nim identifier. The name of a
+    # trigger stands in no place of a group.
+    var m = M.init(initial = Idle, final = {Done})
+    m.addGroup("workA", {WorkA, WorkB})
+    m.addGroup("Go", {WorkB})
+    check m.groups.len == 2
 
   test "debug builds enforce guard constraints at runtime in resolve and step":
-    when not defined(release) and not defined(fefsmNoConstraintCheck):
+    when checksConstraints:
       let mOneOf = M.build(initial = Idle, final = {Done}):
         oneOf {Ready, Fast}
         Idle -- Go[Ready] --> WorkA
@@ -447,6 +506,90 @@ suite "Core":
         var sBad = Idle
         discard mImp.step(Ctx(facts: {Admin}), sBad, Go)
 
+  test "release and danger builds do not check guard constraints at runtime":
+    # Regression: a build with `danger` defined and `release` not defined kept
+    # the check, and with it a constraint solve on each guarded step. The
+    # `-d:danger` switch of the compiler defines `release` too, so this was a
+    # build that defines `danger` in another way, for example in `config.nims`
+    # (`-d:danger -u:release` on the command line makes the same build).
+    when not checksConstraints:
+      let mOneOf = M.build(initial = Idle, final = {Done}):
+        oneOf {Ready, Fast}
+        Idle -- Go[Ready] --> WorkA
+        Idle -- Go[Fast] --> WorkB
+        {WorkA, WorkB} -- Finish --> Done
+        triggers Idle, Go
+        triggers WorkA, Finish
+        triggers WorkB, Finish
+      # Both guards false violates `oneOf {Ready, Fast}`. With no check, the
+      # event is an ordinary unhandled event.
+      let c = Ctx(facts: {})
+      check not mOneOf.resolve(c, Idle, Go).handled
+      var s = Idle
+      check not mOneOf.step(c, s, Go).handled
+      check s == Idle
+      # Both guards true violates it too. The first row that matches fires.
+      let both = Ctx(facts: {Ready, Fast})
+      check mOneOf.step(both, s, Go).handled
+      check s == WorkA
+
+  test "step allocates no heap memory":
+    # Guards, a guard constraint, a group with entry and exit effects, state
+    # entry and exit effects, a transition effect, an internal transition, a
+    # self-loop and an unhandled event: 10,000 steps over all of them leave the
+    # occupied heap as it was. The hooks sample it during each step as well.
+    let m = M.build(initial = Idle / {Setup}, final = {Done}):
+      implies Admin, Ready
+      group work = {WorkA, WorkB}
+      work.entry / {EnterGroup}
+      work.exit / {ExitGroup}
+      WorkA.entry / {EnterA}
+      WorkA.exit / {ExitA}
+      Idle -- Go[Ready] / {TransFx} --> WorkA
+      Idle -- Go[!Ready] --> Idle
+      WorkA -- Switch / {TransFx} --> WorkB
+      WorkA -- Ping / {NotePayload}
+      WorkB -- Switch[Fast] --> WorkA
+      WorkB -- Switch[!Fast] --> WorkB
+      WorkB -- Go --> Idle
+      {WorkA, WorkB} -- Finish[Admin] --> Done
+      triggers Idle, Go
+      triggers WorkA, {Switch, Ping, Finish}
+      triggers WorkB, {Switch, Go, Finish}
+    const script = [Go, Ping, Switch, Switch, Ping, Finish, Switch, Go, Go, Switch]
+    var c = CountCtx(facts: {Ready, Fast})
+    var st: S
+    m.start(c, st)
+    var handled, total = 0
+    template lap(count: int) =
+      for i in 0 ..< count:
+        # Each lap of the script turns one guard over, so both branches of
+        # each guarded row run.
+        if i mod script.len == 0:
+          c.facts = (if Fast in c.facts: {Ready} else: {Ready, Fast})
+        if m.step(c, st, script[i mod script.len]).handled:
+          inc handled
+        inc total
+    lap(script.len * 2) # The first laps may grow the heap for other reasons.
+    let before = getOccupiedMem()
+    c.peak = before
+    c.unhandledCount = 0
+    c.effects = 0
+    handled = 0
+    total = 0
+    lap(10_000)
+    let after = getOccupiedMem()
+    check:
+      after == before
+      c.peak == before
+      total == 10_000
+      # The script has handled and unhandled events, and effects ran.
+      handled > 1_000
+      c.unhandledCount > 1_000
+      handled + c.unhandledCount == total
+      c.effects > 1_000
+      st != Done
+
   test "step and start support stack-allocated var value contexts":
     let m = M.build(initial = Idle / {Setup}, final = {Done}):
       Idle -- Go[Ready] / {TransFx} --> Done
@@ -469,17 +612,17 @@ suite "Core":
       not unh.handled
       v.unhandledCount == 1
 
-  test "regionIndex uses Nim identifier matching (first character case-sensitive)":
+  test "groupIndex uses Nim identifier matching (first character case-sensitive)":
     var m = M.init(initial = Idle, final = {Done})
-    m.addRegion("waiting", {WorkA, WorkB})
-    m.addRegion("Waiting", {Idle})
+    m.addGroup("waiting", {WorkA, WorkB})
+    m.addGroup("Waiting", {Idle})
     check:
-      m.regionIndex("waiting") == 0
-      m.regionIndex("wait_ing") == 0
-      m.regionIndex("waitIng") == 0
-      m.regionIndex("Waiting") == 1
-      m.regionIndex("_waiting") == -1
-      m.regionIndex("") == -1
+      m.groupIndex("waiting") == 0
+      m.groupIndex("wait_ing") == 0
+      m.groupIndex("waitIng") == 0
+      m.groupIndex("Waiting") == 1
+      m.groupIndex("_waiting") == -1
+      m.groupIndex("") == -1
 
   test "FsmSharedMachine copy/dup/destroy lifecycle, nil check, and pure query helpers":
     var uninit: FsmSharedMachine[S, T, G, E]
@@ -505,18 +648,18 @@ suite "Core":
       m.transition(Idle, Go, {}).get.target == WorkA
       m.transition(Idle, Finish, {}).isNone
 
-  test "FsmBits.incl rejects negative indices and stepEffects/startEffectsOf match runtime nested regions":
+  test "FsmBits.incl rejects negative indices and stepEffects/startEffectsOf match runtime nested groups":
     var bits: FsmBits
     expect AssertionDefect:
       bits.incl(-1)
 
     let m = M.build(initial = WorkA / {Setup}, final = {Done}):
-      region inner = {WorkA}
-      region outer = {WorkA, WorkB}
+      group inner = {WorkA}
+      group outer = {WorkA, WorkB}
       inner.entry / {EnterB}
       inner.exit / {ExitB}
-      outer.entry / {EnterRegion}
-      outer.exit / {ExitRegion}
+      outer.entry / {EnterGroup}
+      outer.exit / {ExitGroup}
       WorkA.entry / {EnterA}
       WorkA.exit / {ExitA}
       Done.entry / {NotePayload}
@@ -571,7 +714,7 @@ suite "Core":
 
   test "FsmNoEffect machines reject non-empty {noEffect} sets everywhere":
     # Regression: FsmMachine[..., FsmNoEffect] skips executing effects at runtime,
-    # so previously passing `{noEffect}` to init, addRegion, addAt, add(FsmStateEffects),
+    # so previously passing `{noEffect}` to init, addGroup, addAt, add(FsmStateEffects),
     # or add(FsmStartArrow) was silently accepted and created ghost effects in metadata
     # that never ran. All constructors and mutators must reject non-empty `{noEffect}`.
     type NoEffM = FsmMachine[S, T, FsmNoGuard, FsmNoEffect]
@@ -579,10 +722,10 @@ suite "Core":
       discard NoEffM.init(initial = Idle, final = {Done}, startEffects = {noEffect})
     expect AssertionDefect:
       var m = NoEffM.init(initial = Idle, final = {Done})
-      m.addRegion("r", {WorkA}, entries = {noEffect})
+      m.addGroup("r", {WorkA}, entries = {noEffect})
     expect AssertionDefect:
       var m = NoEffM.init(initial = Idle, final = {Done})
-      m.addRegion("r", {WorkA}, exits = {noEffect})
+      m.addGroup("r", {WorkA}, exits = {noEffect})
     expect AssertionDefect:
       var m = NoEffM.init(initial = Idle, final = {Done})
       m.addAt(
@@ -681,3 +824,77 @@ suite "Core":
     sm.start(tc, s4)
     discard sm.step(tc, s4, SimpleEv(trigger: Go, tag: "tmpl"))
     check s4 == Done and tc.hits == @["Hit:tmpl"]
+
+  test "a transition origin has the file name, the line, the full path and the column":
+    var m = M.init(initial = Idle, final = {Done})
+    m.add(Idle -- Go --> WorkA)
+    const addLine = here() - 1
+    let built = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> WorkA
+      WorkA -- Ping
+      {WorkA, WorkB} -- Finish --> Done
+    const buildLine = here() - 4
+    var parsed = M.init(initial = Idle)
+    parsed.addText("Idle -- Go --> WorkA")
+
+    let added = m.origin(Idle, 0)
+    check:
+      added.file == "test_core.nim"
+      added.line == addLine
+      added.path == originPath
+      added.column > 0
+      built.origin(Idle, 0).line == buildLine + 1
+      # The column of an arrow is the one of its operator, as in a message of
+      # the compiler: `      Idle -- Go --> WorkA`.
+      built.origin(Idle, 0).column == 18
+      built.origin(WorkA, 0).column == 13
+      parsed.origin(Idle, 0).path == originPath
+    for state, rank in {WorkA: 1, WorkB: 0}.items:
+      let origin = built.origin(state, rank)
+      check:
+        origin.file == "test_core.nim"
+        origin.path == originPath
+        origin.line == buildLine + 3
+        origin.column == 32
+
+  test "path and column change neither the equality nor the text of an origin":
+    let short = FsmCodeOrigin(file: "a.nim", line: 3)
+    let long = FsmCodeOrigin(file: "a.nim", line: 3, path: "/src/a.nim", column: 7)
+    check:
+      short == long
+      long != FsmCodeOrigin(file: "a.nim", line: 4, path: "/src/a.nim", column: 7)
+      long != FsmCodeOrigin(file: "b.nim", line: 3, path: "/src/a.nim", column: 7)
+      $long == "(file: \"a.nim\", line: 3)"
+      $FsmCodeOrigin() == "(file: \"\", line: 0)"
+
+  test "equal origins have one hash, so a set and a table hold them one time":
+    let short = FsmCodeOrigin(file: "a.nim", line: 3)
+    let long = FsmCodeOrigin(file: "a.nim", line: 3, path: "/src/a.nim", column: 7)
+    let other = FsmCodeOrigin(file: "a.nim", line: 4, path: "/src/a.nim", column: 7)
+    check:
+      hash(short) == hash(long)
+      hash(short) != hash(other)
+      hash(FsmCodeOrigin(file: "b.nim", line: 3)) != hash(short)
+      toHashSet([short, long, other]).len == 2
+      long in toHashSet([short])
+    var count: CountTable[FsmCodeOrigin]
+    for origin in [short, long, other]:
+      count.inc(origin)
+    check count[short] == 2 and count[long] == 2 and count[other] == 1
+    # Two arrows on one line are one place.
+    let m = M.build(initial = Idle, final = {Done}):
+      {Idle, WorkA} -- Go --> Done
+    check toHashSet([m.origin(Idle, 0), m.origin(WorkA, 0)]).len == 1
+
+  test "declaredAmbient reads the override of a state, also of a final one":
+    var m = M.init(initial = Idle, final = {Done}, ambient = {Ping})
+    m.setAmbient(WorkA, {Switch})
+    m.setAmbient(WorkB, {})
+    m.setAmbient(Done, {Go, Ping})
+    check:
+      m.declaredAmbient(Idle) == {}
+      m.ambientOf(Idle) == {Ping}
+      m.declaredAmbient(WorkA) == {Switch}
+      m.declaredAmbient(WorkB) == {}
+      m.declaredAmbient(Done) == {Go, Ping}
+      m.ambientOf(Done) == {}

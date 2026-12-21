@@ -1,11 +1,11 @@
 ## Reference port of the logos-delivery PR 4791
 ## (https://github.com/logos-messaging/logos-delivery/pull/4791) send state
 ## machine across all 26 configurations, using `fefsm`'s 4-parameter
-## `FsmMachine` and `region` for the Store wait window.
+## `FsmMachine` and `group` for the Store wait window.
 
 {.push raises: [].}
 
-import std/[sequtils, setutils]
+import std/[options, sequtils, setutils]
 import fefsm
 
 type AnonymityLevel* {.pure.} = enum
@@ -246,7 +246,7 @@ func deliveryMachine*(
 
   if plain != {}:
     let waits = if resend: StoreWaitStates else: {AwaitingStore}
-    m.addRegion("waiting", waits, entries = {StartStoreWait})
+    m.addGroup("waiting", waits, entries = {StartStoreWait})
     m.add waits -- Started --> AwaitingStore
     m.add waits -- StoreReported --> Stored
     m.add waits -- StoreWindowElapsed / {ReportStoreTimeout} --> NotStored

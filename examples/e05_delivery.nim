@@ -1,6 +1,6 @@
 ## Message delivery send state machine (modeled after
 ## https://github.com/logos-messaging/logos-delivery/pull/4791).
-## Uses a named `region waiting` so the Store deadline opens once on region
+## Uses a named `group waiting` so the Store deadline opens once on group
 ## entry, persists across polling and resends, and pauses/resumes cleanly
 ## without boolean flags in the context.
 
@@ -12,7 +12,7 @@ machine send:
   final {Stored, Propagated, NotStored, NotPropagated}
   ambient Started
 
-  region waiting = {AwaitingStore, StoreResend}
+  group waiting = {AwaitingStore, StoreResend}
 
   const
     plain = {Relay, Lightpush}
@@ -130,8 +130,8 @@ drive send(t: Task):
   at {Relay, Lightpush, NextRoundRetry}, t.deliverBy, WindowElapsed
   at NextRoundRetry, t.parkedBy, ParkedTooLong
   after StoreResend, 1.seconds, AttemptTimedOut
-  # Region-scoped timer: survives AwaitingStore <-> StoreResend transitions.
-  at waiting, t.storeBy, StoreWindowElapsed
+  # Group timer: survives AwaitingStore <-> StoreResend transitions.
+  atGroup waiting, t.storeBy, StoreWindowElapsed
 
   effect MarkAdmitted:
     t.admitted = true
@@ -145,7 +145,7 @@ drive send(t: Task):
     inc t.refreshes
     t.admitted = false
   effect StartStoreWait:
-    # Runs once upon entering the `waiting` region — no boolean guard needed.
+    # Runs once upon entering the group `waiting` — no boolean guard needed.
     t.storeBy = Moment.fromNow(t.storeLeft)
   effect Finish:
     t.events.add("finish")
@@ -153,7 +153,8 @@ drive send(t: Task):
   onStep fired:
     t.visits.add(fired.target)
 
-  onStop st:
+  # A pause keeps the rest of the Store deadline, and a resume opens it again.
+  onPause st:
     if st in waiting:
       t.storeLeft = max(ZeroDuration, t.storeBy - Moment.now())
 
@@ -194,17 +195,18 @@ proc main() {.async.} =
   )
   let run = newSend(t)
   try:
-    let paused = run.stopAt(AwaitingStore)
+    let paused = run.pauseAt(AwaitingStore)
     run.start(Started)
     await paused.wait(2.seconds)
     let first = t.storeBy
+    doAssert run.isPaused
     await sleepAsync(20.milliseconds)
-    run.start(Started)
+    run.resume(Started)
     let deadline = t.storeBy
     doAssert deadline - first >= 20.milliseconds
     await run.waitFinal().wait(2.seconds)
     await peer.wait(2.seconds)
-    # Region entry ran once; polls and resends kept the single Store deadline.
+    # Group entry ran once; polls and resends kept the single Store deadline.
     doAssert t.storeBy == deadline
 
     doAssert t.visits ==
@@ -217,7 +219,7 @@ proc main() {.async.} =
     echo "visits: ", t.visits.join(", ")
     echo "events: ", t.events.join(", ")
   finally:
-    await run.stop()
+    await run.close()
     await peer.cancelAndWait()
     await server.closeWait()
 

@@ -154,7 +154,7 @@ type
 implement m(c: C, ev: Ev):
   effect EnterB = echo ev.note
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "i_unhandled_returns_value",
@@ -230,13 +230,13 @@ drive m2(c: C):
     "timer emits `Go`, which state `B` does not accept",
   ),
   (
-    "d_region_timer_unaccepted",
+    "d_group_timer_unaccepted",
     13,
-    "drive rejects region timer emitting trigger not accepted by every state in region",
+    "drive rejects group timer emitting trigger not accepted by every state in group",
     """machine m:
   initial A
   final Done
-  region r = {A, B}
+  group r = {A, B}
   A -- Go --> B
   B -- Finish --> Done
   triggers A, Go
@@ -245,9 +245,9 @@ drive m2(c: C):
 type C = ref object
 
 drive m(c: C):
-  after r, 10.milliseconds, Go
+  afterGroup r, 10.milliseconds, Go
 """,
-    "region timer emits `Go`, which state `B` of region `r` does not accept",
+    "group timer emits `Go`, which state `B` of group `r` does not accept",
   ),
   (
     "d_gcsafe_effect",
@@ -267,6 +267,48 @@ drive m(c: C):
   effect Log = globalLog.add("hi")
 """,
     "effect `Log` in `drive` for `m` is not gcsafe",
+  ),
+  (
+    "d_gcsafe_group_deadline",
+    12,
+    "drive names atGroup for a group deadline that is not gcsafe",
+    """import fefsm/fsm_driver
+machine m:
+  initial A
+  final B
+  group busy = {A}
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+var due = @[Moment.high]
+drive m(c: C):
+  atGroup busy, due[0], Go
+""",
+    "deadline of `atGroup` in `drive` for `m` is not gcsafe",
+  ),
+  (
+    "d_manual_gcsafe_guard",
+    13,
+    "newFsmDriver rejects a non-gcsafe hand-written guard at its declaration",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Open
+notation(S, T, G, FsmNoEffect)
+let m = FsmMachine[S, T, G, FsmNoEffect].build(initial = A, final = {B}):
+  A -- Go[Open] --> B
+  A -- Go --> A
+
+var answers = @[true]
+type C = object
+
+proc holds(c: C, g: G): bool =
+  answers[0]
+
+discard newFsmDriver(m, C(), T)
+""",
+    "hook `holds` for context `C` is not gcsafe",
   ),
   (
     "d_manual_gcsafe_hook",
@@ -392,7 +434,7 @@ machine bad(flag: bool):
 type C = object
 
 drive m(c: var C):
-  onStop:
+  onPause:
     discard
 """,
     "`drive` requires a reference/value handle context (not `var`)",
@@ -428,7 +470,7 @@ drive m(c: C):
 
 type C = ref object
 drive m(scheduler: C):
-  onStop:
+  onPause:
     discard
 """,
     "`scheduler` is reserved in `drive`",
@@ -477,18 +519,18 @@ implement m(c: C):
     "`exhaustive` requires at least one guard",
   ),
   (
-    "m_region_collides_state",
+    "m_group_collides_state",
     5,
-    "machine rejects region colliding with state name",
+    "machine rejects group colliding with state name",
     """machine bad:
   initial A
   final B
   states C
-  region C = {A}
+  group C = {A}
   A -- Go --> B
   triggers A, Go
 """,
-    "alias/region `C` collides with state `C`",
+    "alias/group `C` collides with state `C`",
   ),
   (
     "i_table_key_reads_event",
@@ -512,7 +554,7 @@ implement m(c: C, ev: Ev):
     let t = {ev.id: 1}
     discard t
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "d_unsafe_var_hook",
@@ -621,7 +663,7 @@ implement m(c: C, ev: Ev):
     let s = fmt"id={ev.id}"
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "m_duplicate_guard_constraint",
@@ -664,19 +706,19 @@ implement m(c: C, ev: Ev):
     "alias syntax is `const name = {A, B}`",
   ),
   (
-    "m_cond_region_collides_lower_top",
+    "m_cond_group_collides_lower_top",
     5,
-    "parameterized machine rejects control-flow region colliding with lower top-level region",
+    "parameterized machine rejects control-flow group colliding with lower top-level group",
     """machine bad(flag: bool):
   initial A
   final B
   if flag:
-    region r = {A}
-  region r = {A}
+    group r = {A}
+  group r = {A}
   A -- Go --> B
   triggers A, Go
 """,
-    "duplicate alias or region `r` in `bad`",
+    "duplicate alias or group `r` in `bad`",
   ),
   (
     "m_param_in_initial",
@@ -752,7 +794,7 @@ implement m(c: C, ev: Ev):
     let s = &"id={ev.id}"
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "i_strformat_call_lifecycle",
@@ -778,7 +820,7 @@ implement m(c: C, ev: Ev):
     let s = fmt("id={ev.id}")
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "u_build_header_line",
@@ -797,32 +839,32 @@ discard m
     "type mismatch",
   ),
   (
-    "m_cond_region_collides_state",
+    "m_cond_group_collides_state",
     5,
-    "parameterized machine rejects conditional region colliding with state name",
+    "parameterized machine rejects conditional group colliding with state name",
     """machine bad(flag: bool):
   initial A
   final B
   if flag:
-    region A = {B}
+    group A = {B}
   A -- Go --> B
   triggers A, Go
 """,
-    "alias/region `A` collides with state `A`",
+    "alias/group `A` collides with state `A`",
   ),
   (
-    "m_cond_region_empty",
+    "m_cond_group_empty",
     5,
-    "parameterized machine rejects empty conditional region",
+    "parameterized machine rejects empty conditional group",
     """machine bad(flag: bool):
   initial A
   final B
   if flag:
-    region r = {}
+    group r = {}
   A -- Go --> B
   triggers A, Go
 """,
-    "region `r` must contain at least one state",
+    "group `r` must contain at least one state",
   ),
   (
     "m_param_constraint_local",
@@ -873,45 +915,45 @@ discard m.step(c, st, MTrigger.Go)
     "`unhandled` takes `var C`",
   ),
   (
-    "m_region_subtract_typo",
+    "m_group_subtract_typo",
     5,
     "machine rejects undeclared state typo on right-hand side of set subtraction",
     """machine bad:
   initial A
   final B
   const all = {A, B}
-  region r = all - {Typo}
+  group r = all - {Typo}
   A -- Go --> B
   triggers A, Go
 """,
     "`Typo` is not a state of `bad`",
   ),
   (
-    "m_region_collides_guard",
+    "m_group_collides_guard",
     5,
-    "machine rejects region colliding with declared guard name",
+    "machine rejects group colliding with declared guard name",
     """machine bad:
   initial A
   final B
   guards G1
-  region G1 = {A}
+  group G1 = {A}
   A -- Go --> B
   triggers A, Go
 """,
-    "alias/region `G1` collides with guard `G1`",
+    "alias/group `G1` collides with guard `G1`",
   ),
   (
-    "m_region_collides_param",
+    "m_group_collides_param",
     4,
-    "parameterized machine rejects region colliding with parameter name",
+    "parameterized machine rejects group colliding with parameter name",
     """machine bad(flag: bool):
   initial A
   final B
-  region flag = {A}
+  group flag = {A}
   A -- Go --> B
   triggers A, Go
 """,
-    "alias/region `flag` collides with parameter `flag`",
+    "alias/group `flag` collides with parameter `flag`",
   ),
   (
     "i_strformat_suffix_lifecycle",
@@ -937,7 +979,7 @@ implement m(c: C, ev: Ev):
     let s = fmt"{ev.id + 1'i32}"
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "i_ufcs_fmt_receiver_lifecycle",
@@ -963,7 +1005,7 @@ implement m(c: C, ev: Ev):
     let s = ev.fmt("short")
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "d_type_typo_state_timer",
@@ -975,7 +1017,7 @@ machine m(flag: bool):
   initial Asking
   final Done
   if flag:
-    region active = {Asking}
+    group active = {Asking}
   Asking -- Timeout --> Done
   triggers Asking, Timeout
 
@@ -984,33 +1026,344 @@ type C = ref object
 drive MMachine(c: C):
   after Askng, 10.milliseconds, Timeout
 """,
-    "`Askng` is not a state, visible state set, or declared region",
+    "`Askng` is not a state or visible state set of `MMachine`; name a group with `afterGroup Askng, ...`",
   ),
   (
-    "d_type_typo_region_timer",
-    14,
-    "drive on machine type rejects unknown quoted region timer instead of dropping it silently",
-    """import fefsm/fsm_driver
-
-machine m(flag: bool):
+    "d_type_dotted_timer",
+    10,
+    "drive on a machine type reports the full dotted timer subject",
+    """machine m:
   initial Asking
   final Done
-  if flag:
-    region active = {Asking}
   Asking -- Timeout --> Done
   triggers Asking, Timeout
 
 type C = ref object
 
 drive MMachine(c: C):
-  after "typoReg", 10.milliseconds, Timeout
+  after mymod.busy, 10.milliseconds, Timeout
 """,
-    "unknown region `typoReg`",
+    "`mymod.busy` is not a state or visible state set of `MMachine`; name a group with `afterGroup busy, ...`",
   ),
   (
-    "u_verified_macro_rejects_defect",
+    "d_type_dotted_timer_no_metadata",
+    7,
+    "drive reports a dotted timer subject on a manually defined machine type",
+    """type
+  S = enum Shut, Open
+  T = enum Unlock
+  Gate = FsmMachine[S, T, FsmNoGuard, FsmNoEffect]
+  C = ref object
+drive Gate(c: C):
+  after DoorState.Opne, 2.milliseconds, Unlock
+""",
+    "`DoorState.Opne` is not a state or visible state set of `Gate`",
+  ),
+  (
+    "d_after_group_typo",
+    13,
+    "afterGroup rejects a name that is no group",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  afterGroup typoReg, 10.milliseconds, Timeout
+""",
+    "unknown group `typoReg` (groups: active)",
+  ),
+  (
+    "d_after_group_state",
+    13,
+    "afterGroup rejects a state",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  afterGroup Asking, 10.milliseconds, Timeout
+""",
+    "unknown group `Asking` (groups: active)",
+  ),
+  (
+    "d_unknown_clause",
+    13,
+    "drive names each clause that it knows when it finds another one",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  onHandofStall(state, count):
+    discard
+""",
+    "expected `guard`, `effect`, `activity`, `after`, `at`, `afterGroup`, `atGroup`, `onStep`, `onDrop`, `onPause`, `onResume`, `onClose`, `onAbort`, `onInvalidEvent`, `onHandoffStall`, `unhandled`, `handoff`, or `hooks external`",
+  ),
+  (
+    "d_after_region_renamed",
+    15,
+    "drive points the 1.x clause afterRegion at its new name",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  afterRegion active, 10.milliseconds, Timeout
+""",
+    "`afterRegion` was renamed; use `afterGroup` / `atGroup` in 2.0.0",
+  ),
+  (
+    "d_at_region_renamed",
+    15,
+    "drive points the 1.x clause atRegion at its new name",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  atRegion "active", Moment.high, Timeout
+""",
+    "`atRegion` was renamed; use `afterGroup` / `atGroup` in 2.0.0",
+  ),
+  (
+    "d_on_stop_renamed",
+    15,
+    "drive points the 1.x clause onStop at onPause and onClose",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  onStop st:
+    discard st
+""",
+    "`onStop` was renamed; use `onPause` in 2.0.0, and `onClose` for the end of the driver",
+  ),
+  (
+    "d_after_names_group",
+    15,
+    "after refuses the name of a group",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  after active, 10.milliseconds, Timeout
+""",
+    "`active` is a group; write `afterGroup active, ...` for one timer over the group, or `after {State, ...}, ...` for one in each state",
+  ),
+  (
+    "d_at_names_group",
+    15,
+    "at refuses the name of a group",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  at active, Moment.high, Timeout
+""",
+    "`active` is a group; write `atGroup active, ...` for one timer over the group",
+  ),
+  (
+    "d_after_quoted_group",
+    15,
+    "after refuses the name of a group in quotes",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  after "active", 10.milliseconds, Timeout
+""",
+    "`after` expects a state or a set of states; name a group with `afterGroup \"active\", ...`",
+  ),
+  (
+    "d_after_unknown_name",
+    15,
+    "after on a constant machine refuses a name that is no state",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  after Askng, 10.milliseconds, Timeout
+""",
+    "`Askng` is not a state or visible state set of `m`; name a group with `afterGroup Askng, ...`",
+  ),
+  (
+    "d_after_short",
+    15,
+    "after with a missing trigger shows its own syntax",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  after Asking, 10.milliseconds
+""",
+    "`after` syntax is `after StateOrSet, delay, Trigger`",
+  ),
+  (
+    "d_on_close_two",
+    15,
+    "onClose shows its forms",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking, Backoff}
+  Asking -- Fail --> Backoff
+  {Asking, Backoff} -- Timeout --> Done
+  triggers Asking, {Fail, Timeout}
+  triggers Backoff, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  onClose(a, b):
+    discard
+""",
+    "expected `onClose:`, `onClose = code`, `onClose state:`, or `onClose state = code`",
+  ),
+  (
+    "d_after_group_set",
+    13,
+    "afterGroup rejects a set of states",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  afterGroup {Asking}, 10.milliseconds, Timeout
+""",
+    "`afterGroup` expects the name of a group",
+  ),
+  (
+    "d_at_group_short",
+    13,
+    "atGroup with a missing trigger shows its own syntax",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type C = ref object
+
+drive m(c: C):
+  atGroup active, Moment.high
+""",
+    "`atGroup` syntax is `atGroup groupName, deadline, Trigger`",
+  ),
+  (
+    "u_build_verified_rejects_defect",
     8,
-    "M.verified macro rejects machine with verification defect at compile time",
+    "M.buildVerified rejects machine with verification defect at compile time",
     """type
   S = enum A, B
   T = enum Go
@@ -1018,7 +1371,7 @@ drive MMachine(c: C):
 notation(S, T, G, FsmNoEffect)
 type M = FsmMachine[S, T, G, FsmNoEffect]
 
-const bad = M.verified(initial = A, final = {B}):
+const bad = M.buildVerified(initial = A, final = {B}):
   A -- Go[Ok] --> B
 discard bad
 """,
@@ -1045,14 +1398,14 @@ discard m.step(c, st, MTrigger.Go)
     "`unhandled` matches",
   ),
   (
-    "m_region_intersect_typo",
+    "m_group_intersect_typo",
     5,
     "machine rejects undeclared state typo inside set intersection",
     """machine bad:
   initial A
   final B
   const all = {A, B}
-  region r = all * {A, Typo}
+  group r = all * {A, Typo}
   A -- Go --> B
   triggers A, Go
 """,
@@ -1109,7 +1462,7 @@ implement m(c: C, ev: Ev):
     let s = ev.fmt"short"
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "i_fmt_custom_delims_lifecycle",
@@ -1135,7 +1488,7 @@ implement m(c: C, ev: Ev):
     let s = fmt("<ev.id>", '<', '>')
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "i_fmt_concat_lifecycle",
@@ -1161,7 +1514,7 @@ implement m(c: C, ev: Ev):
     let s = fmt("id=" & "{ev.id}")
     discard s
 """,
-    "cannot be used as a start, state, or region entry/exit effect",
+    "cannot be used as a start, state, or group entry/exit effect",
   ),
   (
     "m_fixed_implicit_guard_collides_const",
@@ -1175,7 +1528,7 @@ implement m(c: C, ev: Ev):
   A -- Go --> B
   triggers A, Go
 """,
-    "alias/region `G1` collides with guard `G1`",
+    "alias/group `G1` collides with guard `G1`",
   ),
   (
     "i_wrong_event_second_binding_line",
@@ -1249,37 +1602,31 @@ discard m.step(c, st, Ev(trigger: MTrigger.Go, id: 1))
     "transition effect hook expects bound event type `MTrigger`, got `Ev`",
   ),
   (
-    "d_fixed_type_typo_region_timer",
-    13,
-    "drive on fixed machine type rejects unknown quoted region timer",
-    """import fefsm/fsm_driver
-
-machine m:
-  initial Asking
-  final Done
-  region active = {Asking}
-  Asking -- Timeout --> Done
-  triggers Asking, Timeout
-
-type C = ref object
-
-drive MMachine(c: C):
-  after "typoReg", 10.milliseconds, Timeout
-""",
-    "unknown region `typoReg`",
-  ),
-  (
-    "m_region_in_triggers_error",
+    "m_group_in_triggers_error",
     5,
-    "machine rejects using a state region name in triggers",
+    "machine rejects using a state group name in triggers",
     """machine bad:
   initial A
   final B
-  region Go = {A}
+  group Go = {A}
   triggers A, Go
   A -- Ping --> B
 """,
-    "`Go` is a state region and cannot be used as a trigger",
+    "`Go` is a state group and cannot be used as a trigger",
+  ),
+  (
+    "m_guard_collides_state",
+    2,
+    "machine reports a guard clash at its first use before the guards line",
+    """machine bad:
+  initial A
+  final B
+  exclusive A, Other
+  guards A, Other
+  A -- Go[A] --> B
+  triggers A, Go
+""",
+    "m_guard_collides_state.nim(" & $(linesOf(prelude) + 4) & ", 13)",
   ),
   (
     "m_guard_collides_trigger",
@@ -1311,6 +1658,323 @@ let m = M.build(initial = A, final = {B}):
 discard m
 """,
     "`initial` belongs in the `build(initial = ...)` header",
+  ),
+  (
+    "m_region_renamed",
+    4,
+    "machine points a 1.x region at its new name",
+    """machine bad:
+  initial A
+  final B
+  region busy = {A}
+  A -- Go --> B
+  triggers A, Go
+""",
+    "`region` was renamed to `group` in 2.0.0; write `group busy = ...`",
+  ),
+  (
+    "m_region_renamed_builder",
+    5,
+    "a builder points a 1.x region in control flow at its new name",
+    """machine bad(flag: bool):
+  initial A
+  final B
+  if flag:
+    region busy = {A}
+  A -- Go --> B
+  triggers A, Go
+""",
+    "`region` was renamed to `group` in 2.0.0; write `group busy = ...`",
+  ),
+  (
+    "m_region_renamed_effect",
+    6,
+    "machine points the effects of a 1.x region at the line that it takes",
+    """machine bad:
+  initial A
+  final B
+  effects Fx
+  group busy = {A}
+  region busy.entry / {Fx}
+  A -- Go --> B
+  triggers A, Go
+""",
+    "`region` was renamed to `group` in 2.0.0; write `busy.entry / ...`",
+  ),
+  (
+    "u_region_renamed_effect",
+    11,
+    "build points the effects of a 1.x region at the line that it takes",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  group busy = {A}
+  region busy.exit / {Fx}
+  A -- Go --> B
+discard m
+""",
+    "`region` was renamed to `group` in 2.0.0; write `busy.exit / ...`",
+  ),
+  (
+    "u_region_renamed",
+    10,
+    "build points a 1.x region at its new name",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  region busy = {A}
+  A -- Go --> B
+discard m
+""",
+    "`region` was renamed to `group` in 2.0.0; write `group busy = ...`",
+  ),
+  (
+    "u_region_renamed_text",
+    10,
+    "addText points the text of a 1.x machine at the new name",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+var m = M.init(initial = A, final = {B})
+m.addText("region busy = {A}")
+""",
+    "`region` was renamed to `group` in 2.0.0; write `group busy = ...`",
+  ),
+  (
+    "u_region_renamed_text_effect",
+    10,
+    "addText points the effects of a 1.x region at the new name",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+var m = M.init(initial = A, final = {B})
+m.addText("region busy.entry / {Fx}")
+""",
+    "`region` was renamed to `group` in 2.0.0; write `group busy.entry / ...`",
+  ),
+  (
+    "m_not_guard",
+    4,
+    "machine refuses `not` before a guard",
+    """machine bad:
+  initial A
+  final B
+  A -- Go[not Ready] --> B
+  triggers A, Go
+""",
+    "`not` does not negate a guard; write `!Ready`",
+  ),
+  (
+    "u_not_guard",
+    10,
+    "build refuses `not` before a guard",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  A -- Go[not Ok]
+  A -- Go --> B
+discard m
+""",
+    "`not` does not negate a guard; write `!Ok`",
+  ),
+  (
+    "m_group_effect_in_group_line",
+    5,
+    "machine tells how to write the effects of a group",
+    """machine bad:
+  initial A
+  final B
+  effects Fx
+  group busy.entry / {Fx}
+  A -- Go --> B
+  triggers A, Go
+""",
+    "its effects are `name.entry / {Effect}`",
+  ),
+  (
+    "u_group_effect_in_group_line",
+    10,
+    "build tells how to write the effects of a group",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  group busy.entry / {Fx}
+  A -- Go --> B
+discard m
+""",
+    "its effects are `name.entry / {Effect}`",
+  ),
+  (
+    "u_group_call_mark",
+    11,
+    "build has one form for the effects of a group",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  group busy = {A}
+  entry(busy) / {Fx}
+  A -- Go --> B
+discard m
+""",
+    "write the entry effects of a group as `busy.entry / {Effects}`",
+  ),
+  (
+    "u_group_collides_state",
+    10,
+    "build refuses a group with the name of a state",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  group B = {A}
+  A -- Go --> B
+discard m
+""",
+    "group `B` collides with state `B`",
+  ),
+  (
+    "u_final_line",
+    10,
+    "build refuses a `final` line in the block",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  final {B}
+  A -- Go --> B
+discard m
+""",
+    "`final` belongs in the `build(final = ...)` header",
+  ),
+  (
+    "u_ambient_line",
+    10,
+    "build refuses a machine-wide `ambient` line in the block",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  ambient {Go}
+  A -- Go --> B
+discard m
+""",
+    "`ambient` belongs in the `build(ambient = ...)` header",
+  ),
+  (
+    "u_initial_line",
+    10,
+    "build refuses an `initial` line with no effects",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+notation(S, T, G, E)
+type M = FsmMachine[S, T, G, E]
+
+let m = M.build(initial = A, final = {B}):
+  initial A
+  A -- Go --> B
+discard m
+""",
+    "`initial` belongs in the `build(initial = ...)` header",
+  ),
+  (
+    "u_free_operators",
+    11,
+    "no operator of the library takes the enums of other code",
+    """type
+  S = enum A, B
+  T = enum Go
+  G = enum Ok
+  E = enum Fx
+  Free = enum One
+notation(S, T, G, E)
+
+
+
+discard One / Fx
+""",
+    "type mismatch",
+  ),
+  (
+    "m_unchecked_fixed",
+    1,
+    "`unchecked` needs a builder",
+    """machine unchecked bad:
+  initial A
+  final B
+  A -- Go --> B
+  triggers A, Go
+""",
+    "`unchecked` is only for a builder `machine unchecked bad(params...):`",
+  ),
+  (
+    "m_wrong_word_order",
+    1,
+    "the words before a machine name have one order",
+    """machine unchecked private bad(flag: bool):
+  initial A
+  final B
+  A -- Go --> B
+  triggers A, Go
+""",
+    "expected `machine name:` or `machine name(params...):`",
   ),
   (
     "u_addtext_empty_guard_points_at_call",
@@ -1352,7 +2016,7 @@ let c = C()
 var st = A
 m.start(c, st)
 """,
-    "missing `runEffect(ctx, effect)` hook for start/state/region effects",
+    "missing `runEffect(ctx, effect)` hook for start/state/group effects",
   ),
   (
     "c_lifecycle_effect_raises_surfaces_real_error",
@@ -1382,10 +2046,37 @@ m.start(c, st)
     "can raise an unlisted exception",
   ),
   (
+    "c_lifecycle_var_effect_raises_surfaces_real_error",
+    -1,
+    "start with a raising 2-arg runEffect on a var context reports the raises error",
+    # The same for a hook that takes `var`: the check must try both forms of the
+    # context, or this hook looks like a missing one and fails at run time.
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Boot
+notation(S, T, FsmNoGuard, E)
+type M = FsmMachine[S, T, FsmNoGuard, E]
+let m = M.build(initial = A / {Boot}, final = {B}):
+  A -- Go --> B
+
+type C = object
+  n: int
+proc runEffect(c: var C, e: E) =
+  inc c.n
+  raise newException(ValueError, "boom")
+
+var c = C()
+var st = A
+m.start(c, st)
+""",
+    "can raise an unlisted exception",
+  ),
+  (
     "i_lifecycle_elif_expr_reads_event",
     16,
     "implement catches event read inside nnkElifExpr in lifecycle effect",
-    # Regression: usesIdent in fefsm/private/parts.nim previously handled nnkElifBranch
+    # Regression: usesIdent in fefsm/private/identuse.nim previously handled nnkElifBranch
     # (statement `if`) but not nnkElifExpr (expression `if`), missing event references
     # inside expression-position `elif` conditions in lifecycle effects.
     """machine m:
@@ -1458,6 +2149,183 @@ doAssert c.n == 42
   triggers A, Go
 """,
     "`Cancel` is a local variable or parameter and cannot be used in `ambient`",
+  ),
+  (
+    "m_verify_final_ambient",
+    1,
+    "machine with a per-state ambient on a final state fails verification",
+    # Regression: `ambient Done, {Cancel}` on a final state was stored and then
+    # ignored, because a final state accepts no event.
+    """machine bad:
+  initial Idle
+  final Done
+  Idle -- Go --> Done
+  triggers Idle, Go
+  ambient Done, {Cancel}
+""",
+    "final triggers: final state Done declares triggers {Cancel}",
+  ),
+  (
+    "m_final_ambient_empty_ok",
+    0,
+    "an empty per-state ambient on a final state and a machine-wide ambient pass",
+    """machine fine:
+  initial Idle
+  final Done
+  ambient Cancel
+  Idle -- Go --> Done
+  Idle -- Cancel --> Done
+  triggers Idle, Go
+  ambient Done, {}
+
+doAssert fine.verify().len == 0
+doAssert fine.ambientOf(FineState.Done) == {}
+doAssert fine.ambientOf(FineState.Idle) == {FineTrigger.Cancel}
+""",
+    "",
+  ),
+  (
+    "m_toplevel_proc",
+    2,
+    "machine inside a proc fails at the machine name",
+    """proc make() =
+  machine nested:
+    initial A
+    final B
+    A -- Go --> B
+    triggers A, Go
+""",
+    "`machine` declares exported symbols, so it works only at the top level of a module",
+  ),
+  (
+    "m_toplevel_block",
+    2,
+    "machine inside a block fails at the machine name",
+    """block:
+  machine nested:
+    initial A
+    final B
+    A -- Go --> B
+    triggers A, Go
+""",
+    "`machine` declares exported symbols, so it works only at the top level of a module",
+  ),
+  (
+    "m_toplevel_param_proc",
+    2,
+    "parameterized machine inside a proc fails at the machine name",
+    """proc make() =
+  machine nested(extra: bool):
+    initial A
+    final B
+    A -- Go --> B
+    if extra:
+      A -- Go --> B
+    triggers A, Go
+""",
+    "`machine` declares exported symbols, so it works only at the top level of a module",
+  ),
+  (
+    "i_toplevel_proc",
+    13,
+    "implement inside a proc fails at the implement line",
+    """machine m:
+  initial A
+  final B
+  effects Beep
+  A -- Go / {Beep} --> B
+  triggers A, Go
+
+type C = ref object
+  n: int
+
+proc attach() =
+  var unused = 0
+  implement m(c: C):
+    effect Beep = inc c.n
+""",
+    "`implement` declares exported symbols, so it works only at the top level of a module",
+  ),
+  (
+    "d_toplevel_block",
+    12,
+    "drive inside a block fails at the drive line",
+    """machine m:
+  initial A
+  final B
+  effects Beep
+  A -- Go / {Beep} --> B
+  triggers A, Go
+
+type C = ref object
+  n: int
+
+block:
+  drive m(c: C):
+    effect Beep = inc c.n
+""",
+    "`drive` declares exported symbols, so it works only at the top level of a module",
+  ),
+  (
+    "m_toplevel_when_ok",
+    0,
+    "machine and implement inside a top-level when and a nested when pass",
+    """when true:
+  machine first:
+    initial A
+    final B
+    effects Beep
+    A -- Go / {Beep} --> B
+    triggers A, Go
+
+  type C = ref object
+    n: int
+
+  when not defined(fefsmNeverDefined):
+    implement first(c: C):
+      effect Beep = inc c.n
+
+    machine second(extra: bool):
+      initial A
+      final B
+      A -- Go --> B
+      if extra:
+        A -- Skip --> B
+      triggers A, {Go, Skip}
+
+let c = C()
+var st: FirstState
+first.start(c, st)
+discard first.step(c, st, FirstTrigger.Go)
+doAssert st == FirstState.B and c.n == 1
+doAssert second(true).verify().len == 0
+""",
+    "",
+  ),
+  (
+    "d_toplevel_when_ok",
+    0,
+    "drive inside a top-level when passes",
+    """machine m:
+  initial A
+  final B
+  effects Beep
+  A -- Go / {Beep} --> B
+  triggers A, Go
+
+type C = ref object
+  n: int
+
+when true:
+  drive m(c: C):
+    effect Beep = inc c.n
+
+let c = C()
+let d = newM(c)
+d.start(Go)
+doAssert d.isFinal and c.n == 1
+""",
+    "",
   ),
 ]
 

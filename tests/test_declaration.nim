@@ -2,6 +2,14 @@
 
 import std/unittest
 import fefsm
+import ./private_machines
+
+machine private:
+  initial Off
+  Off -- Flip --> On
+  On -- Flip --> Off
+  triggers Off, Flip
+  triggers On, Flip
 
 machine door:
   initial Closed / {Init}
@@ -9,7 +17,7 @@ machine door:
   guards HasKey, Strong
   effects Init, Beep, LightOn, LightOff
 
-  region secured = {Closed, Locked}
+  group secured = {Closed, Locked}
   secured.entry / {LightOn}
   secured.exit / {LightOff}
 
@@ -106,10 +114,10 @@ machine fancy(machine: bool):
   const activeBoth = {Wait, Run}
 
   if machine:
-    region zone = {Wait}
+    group zone = {Wait}
     zone.entry / {Log}
   else:
-    region zone = {Run}
+    group zone = {Run}
     zone.entry / {Log}
 
   let picked = if flagHelper(Idle = machine): Wait else: Run
@@ -132,25 +140,25 @@ machine noFxEmpty:
   A -- Go / {} --> B
   triggers A, Go
 
-machine localVarsAndRegions(flag: bool):
+machine localVarsAndGroups(flag: bool):
   initial Idle
   final Done
   guards G1, G2
   effects Mark
 
-  # Forward region entry before top-level region declaration!
+  # Forward group entry before top-level group declaration!
   topZone.entry / {Mark}
 
   if flag:
-    region outer = laterAlias
-    region inner = outer - {Run}
+    group outer = laterAlias
+    group inner = outer - {Run}
     inner.entry / {Mark}
   else:
-    region single = Wait
+    group single = Wait
     single.entry / {Mark}
 
   const laterAlias = {Wait, Run}
-  region topZone = {Idle, Wait, Run}
+  group topZone = {Idle, Wait, Run}
 
   const goSet = {Go}
   let extra = {Ok}
@@ -197,7 +205,7 @@ machine setExprAndOneof(flag: bool):
     okTrigs = {Ok}
   let nextOf = [Idle: Wait, Wait: Done, Run: Done, Done: Done, Failed: Failed]
   final {ends, Failed}
-  region active = onlyWait + Run
+  group active = onlyWait + Run
   active.entry / {Open}
   {busy, Run}.entry / {Mark}
   (busy + Run).exit / {Mark}
@@ -209,7 +217,7 @@ machine setExprAndOneof(flag: bool):
     case sCheck
     of busy: discard
     else: discard
-    # Local shadowing `region active` attaches state entry and works as transition target!
+    # Local shadowing `group active` attaches state entry and works as transition target!
     block:
       let active = Wait
       active.entry / {Open}
@@ -233,7 +241,7 @@ machine chainedSlash(flag: bool):
   initial Idle / Mark / Open
   final Done
   effects Mark, Open
-  region work = {Busy}
+  group work = {Busy}
   work.entry / Mark / Open
   work.exit / Open / Mark
   Busy.entry / Mark / Open
@@ -247,7 +255,7 @@ machine perStateAmbientFixed:
   initial Idle
   final Done
   ambient Cancel, Reset
-  region working = {Busy, Hold}
+  group working = {Busy, Hold}
   Idle -- Go --> Busy
   Busy -- Pause --> Hold
   Hold -- Resume --> Busy
@@ -264,7 +272,7 @@ machine perStateAmbientParam(lockHold: bool):
   initial Idle
   final Done
   ambient Cancel
-  region working = {Busy, Hold}
+  group working = {Busy, Hold}
   if true:
     let
       Idle = 10
@@ -313,6 +321,46 @@ machine shadowAmbientLine(overrideIdle: bool):
   triggers Idle, Go
   triggers Busy, Finish
 
+# The letter case of a directive head does not matter. Each `Group` below
+# must put its name in scope, also inside control flow and inside `when`.
+machine groupHeadFixed:
+  initial A / {Boot}
+  final Done
+  effects Boot, In, Out
+  Group outer = {A, B}
+  outer.entry / {In}
+  outer.exit / {Out}
+  A -- Go --> B
+  B -- Go --> Done
+  triggers A, Go
+  triggers B, Go
+
+machine groupHeadParam(wide: bool):
+  initial A / {Boot}
+  final Done
+  effects Boot, In, Out, Note
+  ambient Reset
+  Group outer = {A, B, C}
+  outer.entry / {In}
+  A -- Go --> B
+  B -- Go --> C
+  C -- Go --> Done
+  A -- Reset --> A
+  triggers A, Go
+  triggers B, Go
+  triggers C, Go
+  if wide:
+    Group inner = {B, C}
+    inner.entry / {Note}
+    inner.exit / {Out}
+    ambient inner, {}
+  else:
+    B -- Reset --> A
+  when true:
+    GROUP last = {C}
+    last.exit / {Note}
+    ambient last, {}
+
 suite "FsmMachine declaration macro":
   test "fixed machine generates pure 4-param types without Unreported":
     check:
@@ -320,11 +368,11 @@ suite "FsmMachine declaration macro":
       PlainMachine is FsmMachine[PlainState, PlainTrigger, FsmNoGuard, FsmNoEffect]
       DoorTrigger.low == DoorTrigger.Open # No synthetic Unreported!
       door.startEffects == {DoorEffect.Init}
-      door.regions.len == 1
-      door.regions[0].name == "secured"
-      door.regions[0].states == secured
-      door.regions[0].entries == {DoorEffect.LightOn}
-      door.regions[0].exits == {DoorEffect.LightOff}
+      door.groups.len == 1
+      door.groups[0].name == "secured"
+      door.groups[0].states == secured
+      door.groups[0].entries == {DoorEffect.LightOn}
+      door.groups[0].exits == {DoorEffect.LightOff}
 
   test "fixed machine with guard constraints verifies without dead fallback":
     check:
@@ -350,33 +398,33 @@ suite "FsmMachine declaration macro":
         m.verify().len == 0
         m.transitions(LoopedState.Idle).len == 2
 
-  test "parameterized machine supports hoisted const aliases, conditional regions, single start effect, empty effect set, tuple loops, and hygiene":
+  test "parameterized machine supports hoisted const aliases, conditional groups, single start effect, empty effect set, tuple loops, and hygiene":
     for flag in [false, true]:
       let m = fancy(flag)
       check:
         m.verify().len == 0
         m.startEffects == {FancyEffect.Boot}
         m.final == {FancyState.Done}
-        m.regions.len == 1
-        m.regions[0].name == "zone"
-        m.regions[0].states == (if flag: {FancyState.Wait} else: {FancyState.Run})
+        m.groups.len == 1
+        m.groups[0].name == "zone"
+        m.groups[0].states == (if flag: {FancyState.Wait} else: {FancyState.Run})
         # Loop variables `s`/`t` must NOT pollute FancyState or FancyTrigger!
         ord(FancyState.high) == 3
         ord(FancyTrigger.high) == 2
 
-  test "empty effect set without effects line and local trigger/guard/region hygiene":
+  test "empty effect set without effects line and local trigger/guard/group hygiene":
     check:
       noFxEmpty is FsmMachine[NoFxEmptyState, NoFxEmptyTrigger, FsmNoGuard, FsmNoEffect]
       noFxEmpty.verify().len == 0
 
     for flag in [false, true]:
-      let m = localVarsAndRegions(flag)
+      let m = localVarsAndGroups(flag)
       check:
         m.verify().len == 0
         # Local `ts` and `g` must not pollute trigger/guard enums!
-        ord(LocalVarsAndRegionsTrigger.high) == 1
-        ord(LocalVarsAndRegionsGuard.high) == 1
-        m.regions.len >= 2
+        ord(LocalVarsAndGroupsTrigger.high) == 1
+        ord(LocalVarsAndGroupsGuard.high) == 1
+        m.groups.len >= 2
 
   test "bare single effect after /, single-name const alias, and when-scoped locals in machine":
     let m = bareAndWhen(true)
@@ -386,15 +434,15 @@ suite "FsmMachine declaration macro":
       m.entryEffects(BareAndWhenState.Done) == {BareAndWhenEffect.Mark}
       m.transitions(BareAndWhenState.Idle)[0].effects == {BareAndWhenEffect.Mark}
 
-  test "parameterized machine supports set expressions with aliases, array literals, lowercase oneof, real const, and shadowed regions":
+  test "parameterized machine supports set expressions with aliases, array literals, lowercase oneof, real const, and shadowed groups":
     for flag in [false, true]:
       let m = setExprAndOneof(flag)
       check:
         m.verify().len == 0
         m.final == {SetExprAndOneofState.Done, SetExprAndOneofState.Failed}
-        m.regions.len == 1
-        m.regions[0].states == {SetExprAndOneofState.Wait, SetExprAndOneofState.Run}
-        m.regions[0].entries == {SetExprAndOneofEffect.Open}
+        m.groups.len == 1
+        m.groups[0].states == {SetExprAndOneofState.Wait, SetExprAndOneofState.Run}
+        m.groups[0].entries == {SetExprAndOneofEffect.Open}
         m.entryEffects(SetExprAndOneofState.Run) == {SetExprAndOneofEffect.Mark}
         m.exitEffects(SetExprAndOneofState.Wait) == {SetExprAndOneofEffect.Mark}
         m.entryEffects(SetExprAndOneofState.Wait) ==
@@ -403,15 +451,15 @@ suite "FsmMachine declaration macro":
         m.exclusives.len == 1
         m.exhaustives.len == 1
 
-  test "chained `/` works on initial, state/region entry & exit, and parameterized dynamic effect expressions":
+  test "chained `/` works on initial, state/group entry & exit, and parameterized dynamic effect expressions":
     let mTrue = chainedSlash(true)
     let mFalse = chainedSlash(false)
     check:
       mTrue.verify().len == 0
       mFalse.verify().len == 0
       mTrue.startEffects == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.regions[0].entries == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.regions[0].exits == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
+      mTrue.groups[0].entries == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
+      mTrue.groups[0].exits == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
       mTrue.entryEffects(ChainedSlashState.Busy) == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
       mTrue.exitEffects(ChainedSlashState.Busy) == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
       mTrue.transitions(ChainedSlashState.Idle)[0].effects == {ChainedSlashEffect.Mark}
@@ -447,3 +495,112 @@ suite "FsmMachine declaration macro":
       over.ambientOf(ShadowAmbientLineState.Idle) == {ShadowAmbientLineTrigger.B}
       plain.ambientOf(ShadowAmbientLineState.Idle) ==
         {ShadowAmbientLineTrigger.A, ShadowAmbientLineTrigger.B}
+
+  test "a directive head in another letter case puts its group in scope":
+    # Regression: the parser read `Group r = {...}` as a group, and the scope
+    # trackers did not, so a later `r.entry / {...}` or `ambient r, {...}` took
+    # `r` for a state and the state enum got a phantom state `r`.
+    check:
+      GroupHeadFixedState.high == GroupHeadFixedState.Done
+      GroupHeadFixedState.high.ord == 2
+      groupHeadFixed.groups.len == 1
+      groupHeadFixed.groups[0].name == "outer"
+      groupHeadFixed.groups[0].entries == {GroupHeadFixedEffect.In}
+      groupHeadFixed.groups[0].exits == {GroupHeadFixedEffect.Out}
+      groupHeadFixed.verify().len == 0
+
+    type
+      St = GroupHeadParamState
+      Tr = GroupHeadParamTrigger
+      Fx = GroupHeadParamEffect
+    # A, B, C and Done: no state `inner`, `last` or `outer`.
+    check St.high == St.Done
+    check St.high.ord == 3
+
+    let narrow = groupHeadParam(wide = false)
+    check:
+      narrow.groups.len == 2
+      narrow.groups[0].name == "outer"
+      narrow.groups[0].states == {St.A, St.B, St.C}
+      narrow.groups[1].name == "last"
+      narrow.groups[1].states == {St.C}
+      narrow.groups[1].exits == {Fx.Note}
+      narrow.ambientOf(St.B) == {Tr.Reset}
+      narrow.ambientOf(St.C) == {}
+      narrow.isAmbientDeclared(St.C)
+      not narrow.isAmbientDeclared(St.B)
+
+    let wide = groupHeadParam(wide = true)
+    check:
+      wide.groups.len == 3
+      wide.groups[0].name == "outer"
+      wide.groups[1].name == "inner"
+      wide.groups[1].states == {St.B, St.C}
+      wide.groups[1].entries == {Fx.Note}
+      wide.groups[1].exits == {Fx.Out}
+      wide.groups[2].name == "last"
+      wide.ambientOf(St.A) == {Tr.Reset}
+      wide.ambientOf(St.B) == {}
+      wide.ambientOf(St.C) == {}
+
+  test "private machines work in their module and export nothing":
+    check:
+      runHidden() == 1
+      hiddenFindings(up = true, down = true) == 0
+      hiddenArrow() == "Idle -- Go[!Ready] / {Log} --> Done"
+      # The types, the constant, the group, the alias and the builder.
+      not declared(HiddenState)
+      not declared(HiddenTrigger)
+      not declared(HiddenGuard)
+      not declared(HiddenEffect)
+      not declared(HiddenMachine)
+      not declared(hidden)
+      not declared(busy)
+      not declared(stoppers)
+      not declared(HiddenBuilderState)
+      not declared(HiddenBuilderTrigger)
+      not declared(HiddenBuilderMachine)
+      not declared(hiddenBuilder)
+      not declared(private_machines.hidden)
+      not declared(private_machines.`--`)
+      declared(private_machines.runHidden)
+    # The builder is `unchecked`, so it gives the machine with the finding.
+    check hiddenFindings(up = true, down = false) == 1
+
+  test "a private machine can stand in a local scope":
+    machine private inner:
+      initial Idle
+      final Done
+      effects Log
+      group busy = {Run}
+      busy.entry / {Log}
+      Idle -- Go[Ready] --> Run
+      Idle -- Go[!Ready] --> Done
+      Run -- Stop --> Done
+      triggers Idle, Go
+      triggers Run, Stop
+    machine private chosen(fast: bool):
+      initial Off
+      final On
+      if fast:
+        Off -- Push --> On
+        triggers Off, Push
+      else:
+        Off -- {Push, Hold} --> On
+        triggers Off, {Push, Hold}
+    check:
+      inner.verify().len == 0
+      inner.groups[0].states == busy
+      chosen(true).transitions(ChosenState.Off)[0].triggers == {Push}
+      chosen(false).transitions(ChosenState.Off)[0].triggers == {Push, Hold}
+
+  test "`private` and `unchecked` are still names for a machine":
+    machine private unchecked:
+      initial Off
+      final On
+      Off -- Push --> On
+      triggers Off, Push
+    check unchecked.verify().len == 0
+    check:
+      PrivateMachine is FsmMachine[PrivateState, PrivateTrigger, FsmNoGuard, FsmNoEffect]
+      private.initial == PrivateState.Off

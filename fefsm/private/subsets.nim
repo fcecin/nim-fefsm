@@ -1,8 +1,21 @@
-## Internal helper for iterating over subsets of a small enum set.
+## Walks over all subsets of a small set in Gray-code order.
+##
+## Invariants:
+## * Two subsets that follow each other differ in one element, so a walk over
+##   `2^n` subsets costs `O(2^n)` single changes, not `O(n * 2^n)`.
+## * The walk starts with the empty subset, and it gives each subset one time.
+## * `subsets` raises `AssertionDefect` before the first subset when the set is
+##   larger than `limit` or than the bits of an `int` allow.
 
 {.push raises: [].}
 
 import std/bitops
+
+iterator grayFlips*(count: int): int =
+  ## For each subset of `count` elements after the empty one, the index of the
+  ## one element that enters or leaves the subset before it.
+  for step in 1 ..< (1 shl count):
+    yield countTrailingZeroBits(step)
 
 iterator subsets*[G](guards: set[G], limit: int): set[G] =
   ## Yields every subset of `guards`, starting with `{}`.
@@ -19,9 +32,8 @@ iterator subsets*[G](guards: set[G], limit: int): set[G] =
     raiseAssert "guard set has " & $list.len & " guards, exceeding bit width limit of " & $maxBits
   var facts: set[G]
   yield facts
-  let total = 1 shl list.len
-  for step in 1 ..< total:
-    let g = list[countTrailingZeroBits(step)]
+  for flip in grayFlips(list.len):
+    let g = list[flip]
     if g in facts:
       facts.excl(g)
     else:

@@ -1,7 +1,8 @@
-## Tests for rendering (`$`, `diff`, `toMermaid`, `toDot`) and `FsmCoverage`.
+## Tests for rendering (`$`, `lines`, `diff`, `toMermaid`, `toDot`) and
+## `FsmCoverage` with its LCOV export.
 
-import std/[strutils, unittest]
-import fefsm
+import std/[importutils, sequtils, strutils, unittest]
+import fefsm, fefsm/fsm_erasure
 
 type
   S = enum
@@ -33,7 +34,7 @@ type M = FsmMachine[S, T, G, E]
 type
   WS = enum Note, State, Done
   WT = enum Go
-  CS = enum work, r_work, Done
+  CS = enum work, g_work, Done
   CovCtx = ref object
     state: S
 
@@ -49,10 +50,12 @@ type
 
 notation(ResS, ResT, FsmNoGuard, FsmNoEffect)
 
+const thisFile = currentSourcePath()
+
 suite "Rendering and FsmCoverage":
-  test "print, diff, Mermaid, and DOT include regions, negated guards, constraints, and start effects":
+  test "print, diff, Mermaid, and DOT include groups, negated guards, constraints, and start effects":
     let m1 = M.build(initial = Idle / {Setup}, final = {Done}, ambient = {Start}):
-      region active = {Wait, Retry}
+      group active = {Wait, Retry}
       active.entry / {Open}
       active.exit / {Close}
       implies VIP, CanRetry
@@ -65,7 +68,7 @@ suite "Rendering and FsmCoverage":
 
     let text = $m1
     check:
-      "region active = {Wait, Retry}" in text
+      "group active = {Wait, Retry}" in text
       "implies VIP, CanRetry" in text
       "initial Idle / {Setup}" in text
       "Wait -- Fail[!CanRetry] --> Done" in text
@@ -90,7 +93,7 @@ suite "Rendering and FsmCoverage":
     let d = diff(m2, m1)
     check:
       "- Idle -- Start --> Done" in d
-      "+ region active = {Wait, Retry}" in d
+      "+ group active = {Wait, Retry}" in d
 
   test "Mermaid escapes reserved keywords like Note or State":
     let m = FsmMachine[WS, WT, FsmNoGuard, FsmNoEffect].build(initial = Note, final = {Done}):
@@ -101,14 +104,18 @@ suite "Rendering and FsmCoverage":
       "as s_Note" in mmd
       "as s_State" in mmd
 
-  test "Mermaid deduplicates region IDs colliding with state names":
-    let m = FsmMachine[CS, WT, FsmNoGuard, FsmNoEffect].build(initial = CS.work, final = {CS.Done}):
-      region work = {CS.work, CS.r_work}
-      CS.work -- Go --> CS.r_work
-      CS.r_work -- Go --> CS.Done
+  test "Mermaid deduplicates group IDs colliding with state names":
+    # No typed machine has such a group, but a model made by hand can.
+    var m = toModel(FsmMachine[CS, WT, FsmNoGuard, FsmNoEffect].build(
+      initial = CS.work, final = {CS.Done}
+    ) do:
+      group both = {CS.work, CS.g_work}
+      CS.work -- Go --> CS.g_work
+      CS.g_work -- Go --> CS.Done)
+    m.groups[0].name = "work"
     let mmd = m.toMermaid()
     check:
-      "state \"work\" as r_work_2 {" in mmd
+      "state \"work\" as g_work_2 {" in mmd
 
   test "FsmCoverage records, merges, and reports missed transitions":
     let m = M.build(initial = Idle, final = {Done}):
@@ -117,7 +124,7 @@ suite "Rendering and FsmCoverage":
 
     let c = CovCtx(state: Idle)
 
-    var cov1 = FsmCoverage[S, T].init(m)
+    var cov1 = FsmCoverage.init(m)
     cov1.record(m.step(c, c.state, Start))
     check cov1.missed(m).len == 2 # Ok on row 0, Fail on row 1
 
@@ -135,10 +142,10 @@ suite "Rendering and FsmCoverage":
       cov1.summary(m) == "1/2"
       cov1.summary(m, "demo") == "demo=1/2"
 
-  test "nested regions declared inner-before-outer render as nested containers in Mermaid and DOT":
+  test "nested groups declared inner-before-outer render as nested containers in Mermaid and DOT":
     let m = M.build(initial = Idle, final = {Done}):
-      region inner = {Wait}
-      region outer = {Wait, Retry}
+      group inner = {Wait}
+      group outer = {Wait, Retry}
       inner.entry / {Log}
       outer.entry / {Open}
       outer.exit / {Close}
@@ -161,29 +168,29 @@ suite "Rendering and FsmCoverage":
       outerDot >= 0
       innerDot > outerDot
 
-  test "toMermaid escapes quotes in state and region labels and rejects empty raw model regions":
+  test "toMermaid escapes quotes in state and group labels and rejects empty raw model groups":
     let m = M.build(initial = Idle, final = {Done}):
-      region active = {Wait}
+      group active = {Wait}
       Idle -- Start --> Wait
       Wait -- Ok --> Done
     var model = toModel(m)
     model.states[ord(Wait)] = "Wait \"quoted\""
-    model.regions[0].name = "act \"r\""
+    model.groups[0].name = "act \"r\""
     let mmd = model.toMermaid()
     check:
       "act #quot;r#quot;" in mmd
       "Wait #quot;quoted#quot;" in mmd
 
-    # Raw FsmModel with two empty regions must not cycle in regionForest.
-    model.regions.add(FsmModelRegion(name: "e1"))
-    model.regions.add(FsmModelRegion(name: "e2"))
+    # Raw FsmModel with two empty groups must not cycle in groupForest.
+    model.groups.add(FsmModelGroup(name: "e1"))
+    model.groups.add(FsmModelGroup(name: "e2"))
     let mmdSafe = model.toMermaid()
     let dotSafe = model.toDot()
     check:
       "stateDiagram-v2" in mmdSafe
       "digraph" in dotSafe
 
-  test "FsmCoverage validates shape, handles unhandled/default grow, and preserves rank and origin":
+  test "FsmCoverage takes the steps of its machine only, ignores unhandled ones, and keeps rank and origin":
     let m1 = M.build(initial = Idle, final = {Done}):
       Idle -- {Start, Ok} --> Done
       Idle -- Fail --> Idle
@@ -192,12 +199,11 @@ suite "Rendering and FsmCoverage":
       Idle -- {Start, Ok} --> Done
 
     let c = CovCtx(state: Idle)
-    # Default-initialized table grows dynamically on record and merge, ignores unhandled.
-    var rawCov: FsmCoverage[S, T]
-    let unh = m1.step(c, c.state, Tick) # unhandled
-    rawCov.record(unh)
-    rawCov.record(m1.step(c, c.state, Fail)) # rank 1
-    let misses = rawCov.missed(m1)
+    # An unhandled step counts for nothing.
+    var cov = initCoverage(m1)
+    cov.record(m1.step(c, c.state, Tick)) # unhandled
+    cov.record(m1.step(c, c.state, Fail)) # rank 1
+    let misses = cov.missed(m1)
     check:
       misses.len == 1
       misses[0].rank == 0
@@ -205,45 +211,47 @@ suite "Rendering and FsmCoverage":
       misses[0].origin.line == m1.origin(Idle, 0).line
       "test_render.nim(" in $misses[0]
 
-    # Initialized coverage rejects mismatched machine on merge and missed.
+    # A table rejects another machine on merge and missed.
     let covA = FsmCoverage[S, T].init(m1)
     var covB = FsmCoverage[S, T].init(m2)
     expect AssertionDefect:
       covB.merge(covA)
     expect AssertionDefect:
       discard covA.missed(m2)
+    # The rows tell two machines apart also when their fingerprints are equal.
+    block:
+      let shorter = M.build(initial = Idle, final = {Done}):
+        Idle -- Start --> Done
+      var collided = initCoverage(shorter)
+      privateAccess(typeof(collided))
+      collided.shape = covA.shape
+      expect AssertionDefect:
+        collided.merge(covA)
 
-    # Merging an unshaped coverage table with out-of-range ranks into a shaped table is rejected (both directions).
-    var bigCov: FsmCoverage[S, T]
+    # A table rejects record() from a different machine: a rank that its machine
+    # does not have, and the same rank with another effect.
     let m3 = M.build(initial = Idle, final = {Done}):
       Idle -- Start --> Idle
       Idle -- Ok --> Idle
       Idle -- Fail --> Done
     let c3 = CovCtx(state: Idle)
-    bigCov.record(m3.step(c3, c3.state, Fail)) # rank 2, exceeds m1's 2 rows
-    var shaped1 = FsmCoverage[S, T].init(m1)
+    var sized = initCoverage(m1)
     expect AssertionDefect:
-      shaped1.merge(bigCov)
-    var unshapedBig = bigCov
-    expect AssertionDefect:
-      unshapedBig.merge(shaped1)
-    expect AssertionDefect:
-      discard unshapedBig.missed(m1)
+      sized.record(m3.step(c3, c3.state, Fail)) # rank 2, and m1 has 2 rows
 
-    # Shaped table rejects record() from a different machine (even with same rank) and detects effect-only diffs.
     let m1Fx = M.build(initial = Idle, final = {Done}):
       Idle -- {Start, Ok} / {Log} --> Done
       Idle -- Fail --> Idle
     let cFx = CovCtx(state: Idle)
     let firedFx = m1Fx.step(cFx, cFx.state, Start)
     expect AssertionDefect:
-      shaped1.record(firedFx)
+      sized.record(firedFx)
     expect AssertionDefect:
-      discard shaped1.missed(m1Fx)
+      discard sized.missed(m1Fx)
 
   test "toMermaid escapes expanded Mermaid reserved words (end, direction, fork, join, choice, default, href, root, stateDiagram)":
     let m = FsmMachine[ResS, ResT, FsmNoGuard, FsmNoEffect].build(initial = direction, final = {`end`}):
-      region root = {fork}
+      group scale = {fork}
       direction -- Step --> fork
       fork -- Step --> join
       join -- Step --> choice
@@ -263,7 +271,7 @@ suite "Rendering and FsmCoverage":
       "s_href" in mmd
       "s_root" in mmd
       "s_stateDiagram" in mmd
-      "r_root" in mmd
+      "g_scale" in mmd
 
   test "toMermaid escapes quotes, colons, and semicolons in start effects and edge labels":
     let m = M.build(initial = Idle / {Open}, final = {Done}):
@@ -280,51 +288,41 @@ suite "Rendering and FsmCoverage":
       "Retry #quot;ok#quot;#58;x#59;y" in mmd
       "Log #quot;fx#quot;#58;p#59;q" in mmd
 
-  test "unshaped FsmCoverage validates per-row hashes across record, merge, and missed":
-    let mA = M.build(initial = Idle, final = {Done}):
-      Idle -- Start / {Log} --> Done
-      Idle -- Fail --> Idle
-    let mB = M.build(initial = Idle, final = {Done}):
+  test "every use of an FsmCoverage that no machine initialized raises":
+    let m = M.build(initial = Idle, final = {Done}):
       Idle -- Start --> Done
       Idle -- Fail --> Idle
-    let cA = CovCtx(state: Idle)
-    let cB = CovCtx(state: Idle)
-    var unshapedA: FsmCoverage[S, T]
-    var unshapedB: FsmCoverage[S, T]
-    let fA = mA.step(cA, cA.state, Start)
-    let fB = mB.step(cB, cB.state, Start)
-    unshapedA.record(fA)
-    unshapedB.record(fB)
+    let c = CovCtx(state: Idle)
+    let fired = m.step(c, c.state, Fail)
+    let ignored = m.step(c, c.state, Tick)
+    check fired.handled and not ignored.handled
+    var blank: FsmCoverage[S, T]
+    var ready = initCoverage(m)
 
-    # Recording a different machine's row at the same (state, rank) into unshaped fails!
-    expect AssertionDefect:
-      unshapedA.record(fB)
-    # Merging two unshaped tables from different machines fails!
-    expect AssertionDefect:
-      unshapedA.merge(unshapedB)
-    # Merging an unshaped table into a shaped table from a different machine fails (both directions)!
-    var shapedB = FsmCoverage[S, T].init(mB)
-    expect AssertionDefect:
-      shapedB.merge(unshapedA)
-    expect AssertionDefect:
-      unshapedA.merge(shapedB)
-    # Calling missed() on an unshaped table with a different machine fails!
-    expect AssertionDefect:
-      discard unshapedA.missed(mB)
+    template refuses(use: untyped) =
+      var message = ""
+      try:
+        use
+      except AssertionDefect as problem:
+        message = problem.msg
+      check "FsmCoverage is not initialized; make it with `initCoverage(machine)`" in message
 
-    # Successful merge INTO an unshaped table from both unshaped and shaped tables!
-    var dstUnshaped: FsmCoverage[S, T]
-    let cA2 = CovCtx(state: Idle)
-    var part1: FsmCoverage[S, T]
-    part1.record(mA.step(cA2, cA2.state, Fail)) # rank 1
-    dstUnshaped.merge(part1)
-    check dstUnshaped.missed(mA).len == 1
-    var shapedPart2 = initCoverage(mA)
-    let cA3 = CovCtx(state: Idle)
-    shapedPart2.record(mA.step(cA3, cA3.state, Start)) # rank 0
-    dstUnshaped.merge(shapedPart2)
-    check dstUnshaped.missed(mA).len == 0
-    check dstUnshaped.summary(mA, "mA") == "mA=2/2"
+    refuses(blank.record(fired))
+    refuses(blank.record(ignored))
+    refuses(blank.merge(ready))
+    refuses(ready.merge(blank))
+    refuses(blank.merge(FsmCoverage[S, T]()))
+    refuses:
+      discard blank.missed(m)
+    refuses:
+      discard blank.missedCount(m)
+    refuses:
+      discard blank.hitCount(m)
+    refuses:
+      discard blank.summary(m)
+    refuses:
+      discard blank.toLcov(m)
+    check ready.missedCount(m) == 2
 
   test "bare single-effect `/` shorthand on transitions, guards, entry/exit, and initial":
     let m = M.build(initial = Idle / Open, final = {Done}):
@@ -345,3 +343,270 @@ suite "Rendering and FsmCoverage":
       discard toMermaid(FsmModel())
     expect AssertionDefect:
       discard toDot(FsmModel())
+
+  test "full lines add the initial and final states and the trigger contracts":
+    let m = M.build(initial = Idle, final = {Done}, ambient = {Fail}):
+      group active = {Wait, Retry}
+      active.entry / {Open}
+      oneOf {CanRetry, VIP}
+      Idle -- Start --> Wait
+      Wait -- {Ok, Fail} --> Done
+      Retry.exit / {Log}
+      triggers Idle, Start
+      triggers Wait, {Ok, Fail}
+      ambient Idle, {}
+      ambient {Retry, Done}, {Tick}
+    const short = @[
+      "group active = {Wait, Retry}",
+      "oneOf {CanRetry, VIP}",
+      "Idle -- Start --> Wait",
+      "Wait -- {Fail, Ok} --> Done",
+      "group active.entry / {Open}",
+      "Retry.exit / {Log}",
+    ]
+    check:
+      m.lines(full = false) == short
+      m.lines == m.lines(full = true)
+      $m == m.lines.join("\n")
+      m.lines == @[
+        "group active = {Wait, Retry}",
+        "oneOf {CanRetry, VIP}",
+        "initial Idle",
+        "final {Done}",
+        "ambient {Fail}",
+        "triggers Idle, {Start}",
+        "triggers Wait, {Fail, Ok}",
+        "ambient Idle, {}",
+        "ambient Retry, {Tick}",
+        "ambient Done, {Tick}",
+        "Idle -- Start --> Wait",
+        "Wait -- {Fail, Ok} --> Done",
+        "group active.entry / {Open}",
+        "Retry.exit / {Log}",
+      ]
+      # A model has the contract of each state, and marks what nobody declared.
+      toModel(m).lines(full = false) == short
+      toModel(m).lines == @[
+        "group active = {Wait, Retry}",
+        "oneOf {CanRetry, VIP}",
+        "initial Idle",
+        "final {Done}",
+        "triggers Idle, {Start}",
+        "triggers Wait, {Fail, Ok}",
+        "ambient Idle, {}",
+        "ambient Wait, {Fail} # inferred",
+        "ambient Retry, {Tick}",
+        "ambient Done, {Tick}",
+        "Idle -- Start --> Wait",
+        "Wait -- {Fail, Ok} --> Done",
+        "group active.entry / {Open}",
+        "Retry.exit / {Log}",
+      ]
+    # A start effect is on the `initial` line in both modes.
+    let started = M.init(initial = Wait, startEffects = {Setup})
+    check:
+      started.lines(full = false) == @["initial Wait / {Setup}"]
+      started.lines == @["initial Wait / {Setup}"]
+      M.init(initial = Wait).lines(full = false).len == 0
+      M.init(initial = Wait).lines == @["initial Wait"]
+
+  test "the lines tell the effects of a group from the ones of a state":
+    var onGroup, onState = M.init(initial = Idle)
+    for m in [addr onGroup, addr onState]:
+      m[].add(Idle -- Start --> Wait)
+      m[].addGroup("waiting", {Wait, Retry})
+    onGroup.add(groupEntry[S]("waiting") / {Open})
+    onGroup.add(groupExit[S]("waiting") / {Close})
+    onState.add(Wait.entry / {Open})
+    onState.add(Wait.exit / {Close})
+    const changes = @[
+      "- group waiting.entry / {Open}", "- group waiting.exit / {Close}",
+      "+ Wait.entry / {Open}", "+ Wait.exit / {Close}",
+    ]
+    check:
+      diff(onGroup, onState) == changes
+      diff(onGroup, onState, full = false) == changes
+      diff(toModel(onGroup), toModel(onState)) == changes
+
+  test "a full diff is empty only for machines with the same structure":
+    func base(): M =
+      M.build(initial = Idle, final = {Done}):
+        group active = {Wait, Retry}
+        active.entry / {Open}
+        active.exit / {Close}
+        exclusive {CanRetry, VIP}
+        implies VIP, CanRetry
+        Idle -- Start --> Wait
+        Wait -- Tick --> Wait
+        Wait -- Ok --> Done
+        Retry -- Tick[VIP] --> Wait
+        Idle.entry / {Setup}
+        Idle.exit / {Log}
+
+    func arrow(
+        source, target: S, triggers: set[T], internal = false
+    ): FsmTransition[S, T, G, E] =
+      FsmTransition[S, T, G, E](
+        source: source, triggers: triggers, target: target, internal: internal
+      )
+
+    # Each entry changes one thing. `hidden` tells what a diff with
+    # `full = false` does not show.
+    var variants: seq[tuple[what: string, m: M, hidden: bool]]
+    template variant(name: string, isHidden: bool, change: untyped) =
+      block:
+        var m {.inject.} = base()
+        change
+        variants.add((name, m, isHidden))
+
+    variant("initial", true):
+      m.initial = Wait
+    variant("start effects", false):
+      m.startEffects = {Log}
+    variant("final", true):
+      m.final = {Done, Retry}
+    variant("no final", true):
+      m.final = {}
+    variant("ambient", true):
+      m.ambient = {Fail}
+    variant("local triggers", true):
+      m.setTriggers(Idle, {Start})
+    variant("empty local triggers", true):
+      m.setTriggers(Done, {})
+    variant("ambient of a state", true):
+      m.setAmbient(Wait, {Fail})
+    variant("empty ambient of a state", true):
+      m.setAmbient(Wait, {})
+    variant("ambient of a final state", true):
+      m.setAmbient(Done, {Fail})
+    variant("group", false):
+      m.addGroup("inner", {Retry})
+    variant("group effect", false):
+      m.add(groupEntry[S]("active") / {Log})
+    variant("exhaustive", false):
+      m.addExhaustive({CanRetry, VIP})
+    variant("implies", false):
+      m.addImplies(CanRetry, VIP)
+    variant("transition", false):
+      m.add(@[arrow(Wait, Idle, {Fail})])
+    variant("empty transition", false):
+      m.add(@[arrow(Wait, Idle, {})])
+    variant("internal", false):
+      m.add(@[arrow(Wait, Wait, {Fail}, internal = true)])
+    variant("self loop", false):
+      m.add(@[arrow(Wait, Wait, {Fail})])
+    variant("entry", false):
+      m.add(Wait.entry / {Log})
+    variant("exit", false):
+      m.add(Wait.exit / {Log})
+
+    const none = newSeq[string]()
+    check:
+      diff(base(), base()) == none
+      diff(base(), base(), full = false) == none
+      diff(toModel(base()), toModel(base())) == none
+    for i, (what, m, hidden) in variants:
+      checkpoint(what)
+      check:
+        diff(base(), m).len > 0
+        diff(base(), m) == diff(base(), m, full = true)
+        diff(toModel(base()), toModel(m)).len > 0
+        (diff(base(), m, full = false).len == 0) == hidden
+        (diff(toModel(base()), toModel(m), full = false).len == 0) == hidden
+      for j in 0 ..< i:
+        checkpoint(what & " against " & variants[j].what)
+        check:
+          diff(variants[j].m, m).len > 0
+          diff(toModel(variants[j].m), toModel(m)).len > 0
+    check diff(base(), variants[0].m) == @["- initial Idle", "+ initial Wait"]
+
+  test "a full diff of models sees fields that no typed machine sets alone":
+    let base = toModel(M.build(initial = Idle) do:
+      Idle -- Start --> Wait
+      Wait -- Tick --> Idle)
+    var declared, ambientDeclared, extraTrigger, expectsFinal = base
+    declared.declared.incl(ord(Idle))
+    ambientDeclared.ambientDeclared.incl(ord(Idle))
+    extraTrigger.stateTriggers[ord(Idle)].incl(ord(Fail))
+    expectsFinal.expectFinal = true
+    for changed in [declared, ambientDeclared, extraTrigger, expectsFinal]:
+      check:
+        diff(base, changed, full = false).len == 0
+        diff(base, changed).len > 0
+    check diff(base, expectsFinal) == @["+ final {}"]
+    expect AssertionDefect:
+      discard lines(FsmModel())
+
+  test "toLcov counts the triggers that fired on each line":
+    var m = M.init(initial = Idle, final = {S.Done})
+    template at(fileName: string, lineNumber: int, fullPath = ""): FsmCodeOrigin =
+      FsmCodeOrigin(file: fileName, line: lineNumber, path: fullPath)
+
+    m.addAt(Idle -- {Start, Tick} --> Wait, at("b.nim", 30, "/src/b.nim"))
+    m.addAt({Idle, Wait} -- Ok --> S.Done, at("b.nim", 4, "/src/b.nim"))
+    m.addAt(Wait -- {Start, Fail} --> Idle, at("a.nim", 12))
+    m.addAt(Wait -- Tick --> Wait, at("b.nim", 100, "/src/b.nim"))
+    # No place in a source file: these rows are left out.
+    m.addAt(Retry -- Ok --> S.Done, at("", 7))
+    m.addAt(Retry -- Tick --> S.Done, at("c.nim", 0))
+    m.addAt(Retry -- Fail --> S.Done, FsmCodeOrigin())
+
+    var cover = initCoverage(m)
+    check cover.toLcov(m) == """
+TN:
+SF:/src/b.nim
+DA:4,0
+DA:30,0
+DA:100,0
+LF:3
+LH:0
+end_of_record
+TN:
+SF:a.nim
+DA:12,0
+LF:1
+LH:0
+end_of_record
+"""
+    proc fire(source: S, trigger: T) =
+      var state = source
+      cover.record(m.step(CovCtx(), state, trigger))
+
+    # Two triggers of one row, the same trigger again, and two rows of one line.
+    for (source, trigger) in {Idle: Start, Idle: Tick, Idle: Start, Idle: Ok, Wait: Ok, Wait: Fail}:
+      fire(source, trigger)
+    check cover.toLcov(m, testName = "wait_test") == """
+TN:wait_test
+SF:/src/b.nim
+DA:4,2
+DA:30,2
+DA:100,0
+LF:3
+LH:2
+end_of_record
+TN:wait_test
+SF:a.nim
+DA:12,1
+LF:1
+LH:1
+end_of_record
+"""
+    check:
+      # A hit line can have a trigger that never fired.
+      cover.missed(m).anyIt(it.origin.file == "a.nim" and it.triggers == {Start})
+      cover.toLcov(m, "two\nlines").startsWith("TN:two lines\nSF:")
+      initCoverage(M.init(initial = Idle)).toLcov(M.init(initial = Idle)) == ""
+    # A table of another machine does not work.
+    expect AssertionDefect:
+      discard cover.toLcov(M.init(initial = Idle))
+
+    # The origins of `build` give the full path of this file.
+    let built = M.build(initial = Idle, final = {Done}):
+      Idle -- Start --> Done
+    # A release build has no full path, and then the name of the file is there.
+    const source =
+      when defined(fefsmFullPaths) or not (defined(release) or defined(danger)):
+        thisFile
+      else:
+        "test_render.nim"
+    check ("SF:" & source & "\n") in initCoverage(built).toLcov(built)

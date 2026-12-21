@@ -224,10 +224,22 @@ suite "The site":
           return true
       false
     for (module, sym) in [
-      ("fsm_driver", "beginStop"),
-      ("fsm_driver", "pruneEnding"),
-      ("fsm_driver", "stop"),
-      ("fsm_driver", "stopAt"),
+      ("fsm_driver", "FsmDriverPhase"),
+      ("fsm_driver", "start"),
+      ("fsm_driver", "pause"),
+      ("fsm_driver", "pauseAt"),
+      ("fsm_driver", "resume"),
+      ("fsm_driver", "close"),
+      ("fsm_driver", "phase"),
+      ("fsm_driver", "afterGroup"),
+      ("fsm_driver", "bindCircuit"),
+      ("fsm_driver", "FsmScheduler"),
+      ("fsm_driver", "cascade"),
+      ("fsm_driver", "limit"),
+      ("fsm_driver", "limit="),
+      ("fsm_driver", "FsmLivelock"),
+      ("fsm_composition", "initCircuit"),
+      ("fsm_composition", "compose"),
       ("fsm_coverage", "initCoverage"),
       ("fsm_coverage", "totalTransitions"),
       ("fsm_coverage", "hitCount"),
@@ -235,12 +247,17 @@ suite "The site":
       ("fsm_coverage", "summary"),
       ("fsm_erasure", "validateModel"),
       ("fsm_uml", "`/`"),
-      ("fsm_uml", "regionEntry"),
-      ("fsm_scheduler", "FsmScheduler"),
-      ("fsm_scheduler", "cascade"),
+      ("fsm_uml", "groupEntry"),
+      ("fsm_uml", "useNotation"),
     ]:
       checkpoint(module & "." & sym)
       check hasSym(module, sym)
+    # What the driver module uses inside, and the names before 2.0.0.
+    check not api.hasKey("fsm_scheduler")
+    for sym in ["stop", "stopAt", "beginStop", "pruneEnding", "setLimit", "afterRegion",
+        "atRegion", "drain", "postStart", "abortGen", "newFsmScheduler"]:
+      checkpoint(sym)
+      check not hasSym("fsm_driver", sym)
     # Internal macro helpers and ARC/ORC hooks must never appear in API docs.
     for module, info in api:
       for entry in info["entries"]:

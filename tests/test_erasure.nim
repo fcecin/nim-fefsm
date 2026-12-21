@@ -1,8 +1,8 @@
-## Tests for `FsmModel`, `FsmBits`, `toModel`, region effects, and guard
+## Tests for `FsmModel`, `FsmBits`, `toModel`, group effects, and guard
 ## constraints in `fefsm/fsm_erasure`.
 
 import std/[hashes, sets, unittest]
-import fefsm
+import fefsm, fefsm/fsm_erasure
 
 type
   S = enum
@@ -60,9 +60,9 @@ suite "Erasure and FsmModel":
       FsmBits() <= a
       a <= (a + b)
 
-  test "toModel preserves regions, negated guards, constraints, and computes exact effect order":
+  test "toModel preserves groups, negated guards, constraints, and computes exact effect order":
     let m = M.build(initial = Idle / {Init}, final = {Done}):
-      region r = {A, B}
+      group r = {A, B}
       r.entry / {RegIn}
       r.exit / {RegOut}
       A.entry / {AIn}
@@ -78,20 +78,18 @@ suite "Erasure and FsmModel":
       model.triggers == @["Go", "Hop", "End"]
       model.guards == @["G1", "G2"]
       model.effects == @["Init", "RegIn", "RegOut", "AIn", "AOut", "Fx"]
-      model.regions.len == 1
+      model.groups.len == 1
       model.exclusives.len == 1
       model.startEffectsOf() == @[ord(Init)]
-      # Idle -> A: transition Fx, region entry RegIn, state entry AIn
+      # Idle -> A: transition Fx, group entry RegIn, state entry AIn
       model.stepEffects(ord(Idle), model.transitions[ord(Idle)][0]) ==
         @[ord(Fx), ord(RegIn), ord(AIn)]
-      # A -> B (inside region): state exit AOut, transition Fx (NO RegOut/RegIn)
+      # A -> B (inside group): state exit AOut, transition Fx (NO RegOut/RegIn)
       model.stepEffects(ord(A), model.transitions[ord(A)][0]) == @[ord(AOut), ord(Fx)]
-      # B -> Done (leaves region): region exit RegOut, transition Fx
+      # B -> Done (leaves group): group exit RegOut, transition Fx
       model.stepEffects(ord(B), model.transitions[ord(B)][0]) == @[ord(RegOut), ord(Fx)]
       model.isSatisfiable(toBits([ord(G1)]), toBits([ord(G2)]))
       not model.isSatisfiable(toBits([ord(G1), ord(G2)]), FsmBits())
-      model.isValidFacts(toBits([ord(G1), ord(G2)]), toBits([ord(G1)]))
-      not model.isValidFacts(toBits([ord(G1), ord(G2)]), toBits([ord(G1), ord(G2)]))
 
   test "effectIndex and triggerIndex map enum values to ordinals":
     check:
@@ -164,3 +162,90 @@ suite "Erasure and FsmModel":
     badGuardPart.guardPart = @[]
     expect AssertionDefect:
       validateModel(badGuardPart)
+
+  test "checkModel lists each error, and validateModel raises the first one":
+    proc raised(m: FsmModel): string =
+      try:
+        validateModel(m)
+      except AssertionDefect as problem:
+        result = problem.msg
+
+    let good = toModel(M.build(initial = Idle, final = {Done}) do:
+      group busy = {A, B}
+      Idle -- Go[G1] / {Fx} --> A
+      A -- End --> Done)
+    check:
+      checkModel(good).len == 0
+      raised(good) == ""
+      checkModel(FsmModel()) == @["FsmModel has no states"]
+
+    var bad = good
+    bad.initial = -1
+    bad.final.incl(9)
+    bad.declared.incl(10)
+    bad.ambientDeclared.incl(11)
+    bad.startEffects = @[20]
+    bad.groups[0].states.incl(12)
+    bad.groups[0].entries = @[21]
+    bad.groups[0].exits = @[22]
+    bad.exclusives = @[toBits([0, 30])]
+    bad.exhaustives = @[toBits([31])]
+    bad.implications = @[(0, 32)]
+    bad.triggerPart = @[0, 70_000]
+    bad.guardPart = @[-1]
+    bad.stateTriggers[0].incl(40)
+    bad.ambient[0].incl(41)
+    bad.entries[0] = @[23]
+    bad.exits[0] = @[24]
+    bad.transitions[0][0].target = 13
+    bad.transitions[0][0].internal = true
+    bad.transitions[0][0].triggers.incl(42)
+    bad.transitions[0][0].guards = @[33]
+    bad.transitions[0][0].negated = @[34]
+    bad.transitions[0][0].effects = @[25]
+    bad.transitions[0][0].partsStepped.incl(70_001)
+    let errors = checkModel(bad)
+    check:
+      errors == @[
+        "FsmModel initial state -1 is out of range (0 ..< 4)",
+        "FsmModel final state 9 is out of range (0 ..< 4)",
+        "FsmModel declared state 10 is out of range (0 ..< 4)",
+        "FsmModel ambientDeclared state 11 is out of range (0 ..< 4)",
+        "FsmModel start effect 20 is out of range",
+        "FsmModel group state 12 is out of range (0 ..< 4)",
+        "FsmModel group entry effect 21 is out of range",
+        "FsmModel group exit effect 22 is out of range",
+        "FsmModel exclusive guard 30 is out of range",
+        "FsmModel exhaustive guard 31 is out of range",
+        "FsmModel implication guard is out of range",
+        "FsmModel triggerPart length must be 0 or 3",
+        "FsmModel triggerPart entry 70000 is out of range (0 .. 65535)",
+        "FsmModel guardPart length must be 0 or 2",
+        "FsmModel guardPart entry -1 is out of range (0 .. 65535)",
+        "FsmModel state trigger 40 is out of range",
+        "FsmModel ambient trigger 41 is out of range",
+        "FsmModel entry effect 23 is out of range",
+        "FsmModel exit effect 24 is out of range",
+        "FsmModel transition target 13 is out of range (0 ..< 4)",
+        "FsmModel internal transition in state 0 must target 0, got 13",
+        "FsmModel trigger 42 is out of range",
+        "FsmModel guard 33 is out of range",
+        "FsmModel negated guard 34 is out of range",
+        "FsmModel effect 25 is out of range",
+        "FsmModel transition partsStepped entry 70001 is out of range (0 .. 65535)",
+      ]
+      raised(bad) == errors[0]
+
+    # Tables of different lengths: the rows that each table has are checked.
+    var short = good
+    short.entries.setLen(1)
+    short.exits[0] = @[99]
+    check checkModel(short) == @[
+      "FsmModel per-state tables must have length 4",
+      "FsmModel exit effect 99 is out of range",
+    ]
+    short.ambient.setLen(0)
+    check checkModel(short) == @["FsmModel per-state tables must have length 4"]
+    var long = good
+    long.entries.setLen(6)
+    check checkModel(long) == @["FsmModel per-state tables must have length 4"]

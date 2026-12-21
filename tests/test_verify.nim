@@ -2,8 +2,8 @@
 ## constraints, multi-row shadowing, outcomes, targets, fixedTarget, reachable,
 ## path, and the candidate guard limit.
 
-import std/[sequtils, strutils, unittest]
-import fefsm, fefsm/fsm_composition
+import std/[options, random, sequtils, strutils, unittest]
+import fefsm, fefsm/[fsm_composition, fsm_erasure]
 
 type
   S = enum
@@ -33,6 +33,116 @@ notation(S, T, G, E)
 type
   M = FsmMachine[S, T, G, E]
   VerifyDummyCtx = object
+
+proc randomSet[X: enum](rng: var Rand, chance: float): set[X] =
+  ## Each value of `X` with the probability `chance`.
+  for x in X:
+    if rng.rand(1.0) < chance:
+      result.incl(x)
+
+proc randomMachine(rng: var Rand): M =
+  ## A machine with no care for its rules: rows out of final states, empty
+  ## trigger sets, guards that contradict, triggers and ambient triggers on
+  ## any state, groups and guard constraints. `verify` has much to find.
+  proc state(rng: var Rand): S =
+    S(rng.rand(S.high.ord))
+
+  proc fx(rng: var Rand): set[E] =
+    if rng.rand(2) == 0: {Fx} else: {}
+
+  let final: set[S] =
+    if rng.rand(4) == 0: {} else: randomSet[S](rng, 0.25)
+  result = M.init(
+    initial = rng.state,
+    final = final,
+    ambient = randomSet[T](rng, 0.25),
+    startEffects = rng.fx,
+  )
+
+  # Groups: one, or one with a strict part of it, or two apart.
+  let outer = randomSet[S](rng, 0.5)
+  if outer != {} and rng.rand(2) > 0:
+    result.addGroup("outer", outer, entries = rng.fx, exits = rng.fx)
+    case rng.rand(2)
+    of 0:
+      if outer.card >= 2:
+        var inner = outer
+        for st in outer:
+          inner.excl(st)
+          break
+        result.addGroup("inner", inner, entries = rng.fx, exits = rng.fx)
+    of 1:
+      let side = {S.low .. S.high} - outer
+      if side != {}:
+        result.addGroup("side", side, entries = rng.fx, exits = rng.fx)
+    else:
+      discard
+
+  case rng.rand(7)
+  of 0:
+    result.addExclusive({A, B})
+  of 1:
+    result.addExhaustive({B, C})
+  of 2:
+    result.addOneOf({A, C})
+  of 3:
+    result.addImplies(A, B)
+  of 4:
+    # `A` can never hold.
+    result.addImplies(A, B)
+    result.addExclusive({A, B})
+  of 5:
+    # No assignment satisfies these.
+    result.addExhaustive({A})
+    result.addImplies(A, B)
+    result.addExclusive({A, B})
+  else:
+    discard
+
+  for _ in 0 ..< rng.rand(3 .. 12):
+    let source = rng.state
+    let internal = rng.rand(5) == 0
+    result.add(
+      FsmTransition[S, T, G, E](
+        source: source,
+        triggers: randomSet[T](rng, 0.4),
+        guards: randomSet[G](rng, 0.25),
+        negated: randomSet[G](rng, 0.2),
+        target: (if internal: source else: rng.state),
+        effects: rng.fx,
+        internal: internal,
+      )
+    )
+
+  for st in S:
+    if rng.rand(2) == 0:
+      result.setTriggers(st, randomSet[T](rng, 0.5))
+    if rng.rand(3) == 0:
+      result.setAmbient(st, randomSet[T](rng, 0.4))
+    if rng.rand(5) == 0:
+      result.add(FsmStateEffects[S, E](states: {st}, exit: rng.rand(1) == 0, effects: {Fx}))
+
+func ords[X: enum](values: set[X]): seq[int] =
+  for value in values:
+    result.add(ord(value))
+
+proc verifyMismatch(m: M): string =
+  ## The first difference between the typed `verify` and the `verify` of the
+  ## erased model of `m`, or "" when each finding is the same in both.
+  let typed = m.verify()
+  let erased = verify(toModel(m))
+  if typed.len != erased.len:
+    return "typed verify has " & $typed.len & " findings, erased verify has " &
+      $erased.len & ":\n" & $typed & "\n---\n" & $erased
+  for i, finding in typed:
+    let other = erased[i]
+    if finding.kind != other.kind or ord(finding.state) != other.state or
+        finding.rank != other.rank or finding.triggers.ords != other.triggers.members or
+        finding.facts.ords != other.facts.members or finding.origin != other.origin or
+        finding.earlier != other.earlier or finding.origins != other.origins or
+        finding.path.len != other.path.len or $finding != other.text:
+      return "finding " & $i & " differs:\n" & $finding & "\n---\n" & other.text
+  ""
 
 proc holds(c: VerifyDummyCtx, g: G): bool =
   true
@@ -155,9 +265,9 @@ suite "Verification":
       triggers Idle, Go
     check mUndec.verify().kinds == @[FsmFindingKind.Undeclared]
 
-    # Unreachable (including states only named in a region or single transition)
+    # Unreachable (including states only named in a group or single transition)
     let mUnreach = M.build(initial = Idle, final = {Done}):
-      region unused = {Ghost}
+      group unused = {Ghost}
       Idle -- Go --> Done
       Ghost -- Go --> Done
     let unreachF = mUnreach.verify()
@@ -284,7 +394,7 @@ suite "Verification":
 
     # Unreachable
     let mUnreach = M.build(initial = Idle, final = {Done}):
-      region unused = {Ghost}
+      group unused = {Ghost}
       Idle -- Go --> Done
     check verify(toModel(mUnreach)).modelKinds == @[FsmFindingKind.Unreachable]
 
@@ -541,10 +651,10 @@ suite "Verification":
     expect AssertionDefect:
       discard verify(badExit)
 
-    var badRegion = base
-    badRegion.regions = @[FsmModelRegion(name: "r", states: toBits([99]))]
+    var badGroup = base
+    badGroup.groups = @[FsmModelGroup(name: "r", states: toBits([99]))]
     expect AssertionDefect:
-      discard verify(badRegion)
+      discard verify(badGroup)
 
     var badExcl = base
     badExcl.exclusives = @[toBits([99])]
@@ -619,3 +729,120 @@ suite "Verification":
       model.exclusives.add(col)
     expect AssertionDefect:
       discard model.isSatisfiable(FsmBits(), FsmBits())
+
+  test "a per-state ambient on a final state is a FinalTriggers finding":
+    # Regression: `ambient Done, {Cancel}` was stored and then ignored, because
+    # a final state accepts no event. Only `triggers Done, {...}` was reported.
+    let mAmbient = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      triggers Idle, Go
+      ambient Done, {Cancel}
+    let typed = mAmbient.verify()
+    let erased = verify(toModel(mAmbient))
+    check:
+      typed.kinds == @[FsmFindingKind.FinalTriggers]
+      typed[0].state == Done
+      typed[0].triggers == {Cancel}
+      $typed[0] ==
+        "final triggers: final state Done declares triggers {Cancel}, but final states do not accept events."
+      erased.len == 1
+      erased[0].kind == FsmFindingKind.FinalTriggers
+      erased[0].state == ord(Done)
+      erased[0].triggers.members == @[ord(Cancel)]
+      erased[0].text == $typed[0]
+      # The final state still accepts nothing, and the model keeps the declaration.
+      mAmbient.ambientOf(Done) == {}
+      mAmbient.accepts(Done) == {}
+      toModel(mAmbient).ambient[ord(Done)].members == @[ord(Cancel)]
+
+    # Local and ambient triggers on one final state are one finding with both.
+    let mBoth = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      triggers Idle, Go
+      triggers Done, Tick
+      ambient Done, {Cancel}
+    check:
+      mBoth.verify().kinds == @[FsmFindingKind.FinalTriggers]
+      mBoth.verify()[0].triggers == {Tick, Cancel}
+      verifyMismatch(mBoth) == ""
+
+    # A set of states with a final state in it: a finding for the final state only.
+    let mSet = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      Idle -- Cancel --> Done
+      triggers Idle, Go
+      ambient {Idle, Done}, {Cancel}
+    check:
+      mSet.verify().kinds == @[FsmFindingKind.FinalTriggers]
+      mSet.verify()[0].state == Done
+      mSet.ambientOf(Idle) == {Cancel}
+      verifyMismatch(mSet) == ""
+
+    # An empty override declares no trigger, and a machine-wide ambient does
+    # not reach a final state. Neither is a finding.
+    let mEmpty = M.build(initial = Idle, final = {Done}, ambient = {Cancel}):
+      Idle -- Go --> Done
+      Idle -- Cancel --> Done
+      triggers Idle, Go
+      ambient Done, {}
+    check:
+      mEmpty.verify().len == 0
+      verify(toModel(mEmpty)).len == 0
+      toModel(mEmpty).ambient[ord(Done)].isEmpty
+
+    # The declaration changes no behavior, so the machines stay equivalent.
+    let mPlain = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      triggers Idle, Go
+    check:
+      equivalent(mAmbient, mPlain)
+      equivalent(mAmbient, mPlain, strict = true)
+
+    # A model written by hand follows the same rule: `ambientDeclared` marks
+    # the declaration, as `declared` marks the one of local triggers.
+    var byHand = toModel(mPlain)
+    byHand.ambient[ord(Done)] = toBits([ord(Cancel)])
+    check verify(byHand).len == 0
+    byHand.ambientDeclared.incl(ord(Done))
+    check verify(byHand).mapIt(it.kind) == @[FsmFindingKind.FinalTriggers]
+
+  test "typed verify and verify(FsmModel) agree on 60 random machines":
+    # The two `verify` implementations are separate code. Random machines that
+    # break each rule must give the same findings in both, in the same order:
+    # kind, state, rank, triggers, facts, origins, path length and text.
+    var rng = initRand(20261220)
+    var seen: set[FsmFindingKind]
+    var clean, total = 0
+    for i in 0 ..< 60:
+      let m = randomMachine(rng)
+      let mismatch = verifyMismatch(m)
+      checkpoint("random machine " & $i)
+      check mismatch == ""
+      let findings = m.verify()
+      if findings.len == 0:
+        inc clean
+      total += findings.len
+      for finding in findings:
+        seen.incl(finding.kind)
+    # The generator reaches each rule, so the comparison is not empty.
+    check seen == {FsmFindingKind.low .. FsmFindingKind.high}
+    check total > 200
+    checkpoint("machines with no finding: " & $clean)
+
+  test "typed machines and their models give the same lines on 60 random machines":
+    # `lines` of a typed machine and of a model are separate code, too.
+    var rng = initRand(20261221)
+    var previous = randomMachine(rng)
+    for i in 0 ..< 60:
+      let m = randomMachine(rng)
+      let model = toModel(m)
+      checkpoint("random machine " & $i)
+      check:
+        m.lines(full = false) == model.lines(full = false)
+        diff(previous, m, full = false) == diff(toModel(previous), model, full = false)
+        diff(m, m).len == 0
+        diff(model, model).len == 0
+        # The short lines stay in the full ones, in the same order.
+        m.lines.filterIt(it in m.lines(full = false)) == m.lines(full = false)
+        model.lines.filterIt(it in model.lines(full = false)) == model.lines(full = false)
+      previous = m

@@ -1,9 +1,9 @@
 ## Tests selective imports from `fefsm`.
 
-import std/[os, osproc, strutils, unittest]
+import std/[options, os, osproc, strutils, unittest]
 from fefsm import
   FsmMachine, FsmNoGuard, FsmNoEffect, notation, build, step, verify, toMermaid, FsmCoverage,
-  init, add, record, missed, `$`, `-->`, `/`, `[]`, `!`, `not`, entry, path, isSome, machine, implement
+  init, add, record, missed, `$`, `-->`, path, machine, implement
 
 type
   A = enum X, Y, Z
@@ -48,12 +48,12 @@ suite "Selective import":
       {X, Y} -- Back --> X
       Y -- Go --> Z
       Y.entry / {Fx}
-    # Regression: direct UML `[]` with `!` / `not` outside `build`/`machine` must work
-    # under selective imports without needing any internal `fefsmGuardTerm` import.
+    # Direct arrows outside of `build` and `machine` take the operators that
+    # `notation` declared above, so the import names none of them.
     var mDirect = M.init(initial = X, final = {Z})
     mDirect.add(X -- Go[Fine] --> Z)
     mDirect.add(X -- Go[!Fine] --> Y)
-    mDirect.add(Y -- {Go, Back}[not Fine] --> Z)
+    mDirect.add(Y -- {Go, Back}[!Fine] --> Z)
     mDirect.add(Y -- {Go, Back}[Fine] --> Z)
     check mDirect.verify().len == 0
     let c = C()
@@ -144,7 +144,7 @@ machine job(retry: bool):
   initial Idle
   final Done
   if retry:
-    region active = {Work}
+    group active = {Work}
   Idle -- Go --> Work
   Work -- Finish --> Done
   if retry:
@@ -160,7 +160,7 @@ drive JobMachine(j: JobCtx):
   activity Work:
     await sleepAsync(1.milliseconds)
     return JobTrigger.Finish
-  after active, 100.milliseconds, Timeout
+  afterGroup active, 100.milliseconds, Timeout
 
 let d = newJobMachine(job(true), JobCtx())
 discard d
@@ -172,7 +172,7 @@ discard d
       checkpoint(dsOut)
       check dsCode == 0
 
-      # 4. `drive` resolves region metadata across `import nil` + dot, generic, and `typeof` state aliases!
+      # 4. `drive` names a group across `import nil` + dot, generic, and `typeof` state aliases!
       let regDefFile = dir / "reg_def.nim"
       writeFile(
         regDefFile,
@@ -181,7 +181,7 @@ import fefsm
 machine fetchReg:
   initial Idle
   final Done
-  region waiting = {Busy}
+  group waiting = {Busy}
   Idle -- Go --> Busy
   Busy -- Timeout --> Done
   triggers Idle, Go
@@ -206,11 +206,11 @@ type
   MTof = fefsm.FsmMachine[TypeofAlias, reg_def.FetchRegTrigger, fefsm.FsmNoGuard, fefsm.FsmNoEffect]
 
 drive MDot(c: reg_def.FetchCtx):
-  after waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
+  afterGroup waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
 drive MGen(c: reg_def.FetchCtx):
-  after waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
+  afterGroup waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
 drive MTof(c: reg_def.FetchCtx):
-  after waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
+  afterGroup waiting, 10.milliseconds, reg_def.FetchRegTrigger.Timeout
 """,
       )
       let (okOut, okCode) = execCmdEx(
@@ -219,31 +219,7 @@ drive MTof(c: reg_def.FetchCtx):
       checkpoint(okOut)
       check okCode == 0
 
-      let regBadFile = dir / "reg_bad.nim"
-      writeFile(
-        regBadFile,
-        """
-from ./reg_def import nil
-from fefsm import nil
-import fefsm/fsm_driver
-
-type
-  DotAlias = reg_def.FetchRegState
-  MDot = fefsm.FsmMachine[DotAlias, reg_def.FetchRegTrigger, fefsm.FsmNoGuard, fefsm.FsmNoEffect]
-
-drive MDot(c: reg_def.FetchCtx):
-  after "bogus", 10.milliseconds, reg_def.FetchRegTrigger.Timeout
-""",
-      )
-      let (badOut, badCode) = execCmdEx(
-        "nim check --hints:off --colors:off " & quoteShell(regBadFile), workingDir = root
-      )
-      checkpoint(badOut)
-      check:
-        badCode != 0
-        "unknown region `bogus`" in badOut
-
-  test "selective import supports drive macro hygiene, pure fsm_scheduler, and hides internal helpers":
+  test "selective import supports drive macro hygiene, the scheduler handle, and hides internal helpers":
     let root = currentSourcePath().parentDir().parentDir()
     let dir = root / "build" / "selective_minimal"
     createDir(dir)
@@ -251,21 +227,21 @@ drive MDot(c: reg_def.FetchCtx):
     when not defined(fefsmNoChronos):
       # 1. Regression: `drive` previously emitted unqualified identifiers for
       #    `FsmScheduler`, `FsmHandoffMode`, `newFsmDriver`, `newFsmSharedMachine`,
-      #    `after`, `at`, `afterRegion`, `atRegion`, and `Moment`, breaking callers
+      #    `after`, `at`, `afterGroup`, `atGroup`, and `Moment`, breaking callers
       #    using selective `from fefsm/fsm_driver import drive`.
       let selDriveFile = dir / "sel_drive.nim"
       writeFile(
         selDriveFile,
         """
 from fefsm import FsmMachine, machine
-from fefsm/fsm_driver import drive, start, stop, state
+from fefsm/fsm_driver import drive, start, resume, pause, close, state
 import chronos/asyncloop
 from chronos/timer import milliseconds, Moment
 
 machine ping:
   initial Idle
   final Done
-  region busy = {Wait}
+  group busy = {Wait}
   Idle -- Go --> Wait
   Wait -- Tick --> Done
   Wait -- Timeout --> Done
@@ -273,28 +249,31 @@ machine ping:
   triggers Wait, {Tick, Timeout}
 
 type PingCtx = ref object
-  stoppedIn: seq[PingState]
+  pausedIn: seq[PingState]
   resumedIn: seq[PingState]
+  closedIn: seq[PingState]
 
 drive ping(c: PingCtx):
   activity Wait:
     await Future[void].Raising([CancelledError]).init("wait")
     return PingTrigger.Tick
   after Wait, 5.seconds, Timeout
-  at busy, Moment.high, Timeout
-  onStop st = c.stoppedIn.add(st)
+  atGroup busy, Moment.high, Timeout
+  onPause st = c.pausedIn.add(st)
   onResume st = c.resumedIn.add(st)
+  onClose st = c.closedIn.add(st)
 
 let ctx = PingCtx()
 let d: PingDriver = newPing(ctx)
 var f: PingFired
 discard f
 d.start(PingTrigger.Go)
-waitFor d.stop()
-doAssert ctx.stoppedIn == @[PingState.Wait]
-d.start()
+waitFor d.pause()
+doAssert ctx.pausedIn == @[PingState.Wait]
+d.resume()
 doAssert ctx.resumedIn == @[PingState.Wait]
-waitFor d.stop()
+waitFor d.close()
+doAssert ctx.closedIn == @[PingState.Wait]
 """,
       )
       let (sdOut, sdCode) = execCmdEx(
@@ -351,37 +330,80 @@ static:
       checkpoint(alOut)
       check alCode == 0
 
-    # 2. Pure-Nim `fefsm/fsm_scheduler` has zero Chronos dependency and runs `cascade` hygienically.
-    let schedFile = dir / "sel_sched.nim"
-    writeFile(
-      schedFile,
-      """
-from fefsm/fsm_scheduler import FsmScheduler, new, cascade
+      # 2. `fefsm/fsm_driver` gives the scheduler, so a selective import of its names
+      #    is enough. It does not compile the product search of `compose`.
+      let schedFile = dir / "sel_sched.nim"
+      writeFile(
+        schedFile,
+        """
+from fefsm/fsm_driver import FsmScheduler, new, cascade, limit, `limit=`, livelocks
 
-let s = FsmScheduler.new()
+let s = FsmScheduler.new(limit = 8)
 var ran = 0
 s.cascade:
   inc ran
-doAssert ran == 1
+s.limit = 9
+doAssert ran == 1 and s.limit == 9 and s.livelocks == 0
+""",
+      )
+      let (scOut, scCode) = execCmdEx(
+        "nim c -r --hint:all:off --hint:Processing:on --processing:filenames --colors:off --outdir:" &
+          quoteShell(dir / "bin") & " --nimcache:" & quoteShell(dir / "cache_sel_sched") &
+          " " & quoteShell(schedFile),
+        workingDir = root,
+      )
+      checkpoint(scOut)
+      check:
+        scCode == 0
+        "circuit.nim" in scOut # The names of the modules are in the output.
+        "fsm_composition" notin scOut
+
+    # 3. `import fefsm` gives the model types, and none of the rest of `fsm_erasure`,
+    #    no symbol of `std/options`, no internal macro helper and no operator for
+    #    the enums of other code.
+    let rootFile = dir / "sel_root.nim"
+    writeFile(
+      rootFile,
+      """
+import fefsm
+
+machine leakCheck:
+  initial A
+  final B
+  group r = {A}
+  A -- Go --> B
+  triggers A, Go
+
+static:
+  doAssert declared(FsmModel) and declared(FsmModelTransition) and declared(FsmModelGroup)
+  doAssert declared(toModel) and declared(validateModel) and declared(checkModel)
+  doAssert declared(guardLimitProblem) and declared(FsmMachine) and declared(verify)
+  doAssert toModel(leakCheck).groups.len == 1 and checkModel(toModel(leakCheck)).len == 0
+  doAssert not declared(FsmBits) and not declared(toBits) and not declared(members)
+  doAssert not declared(isEmpty) and not declared(stepEffects)
+  doAssert not declared(startEffectsOf) and not declared(isSatisfiable)
+  doAssert not declared(isTransitionSatisfiable) and not declared(allValidFactsCovered)
+  doAssert not declared(effectIndex) and not declared(triggerIndex)
+  doAssert not compiles(toModel(leakCheck).final + toModel(leakCheck).final)
+  doAssert not declared(Option) and not declared(isSome) and not declared(some)
+  doAssert not declared(entry) and not declared(exit) and not declared(`!`)
+  doAssert not declared(lineDiff) and not compiles(diff(@["a"], @["b"]))
+  doAssert not declared(fefsmCheckBinding) and not declared(fefsmGroups)
+  doAssert not declared(FsmRegion) and not declared(addRegion)
 """,
     )
-    let (scOut, scCode) = execCmdEx(
-      "nim c -r --hints:off --colors:off --outdir:" & quoteShell(dir / "bin") &
-        " --nimcache:" & quoteShell(dir / "cache_sel_sched") & " " & quoteShell(schedFile),
-      workingDir = root,
+    let (rootOut, rootCode) = execCmdEx(
+      "nim check --hints:off --colors:off " & quoteShell(rootFile), workingDir = root
     )
-    checkpoint(scOut)
-    check scCode == 0
+    checkpoint(rootOut)
+    check rootCode == 0
 
-    # 3. Regression: internal macro helpers (`fefsmRegions`, `fefsmRefuse`,
-    #    `fefsmNoValue`, `fefsmGuardTerm`, `fefsmGuardLabel`, `fefsmEffectSet`,
-    #    `FsmLiveBox`, `fefsmHasDeclaredRegion`) previously leaked into public modules,
-    #    and `fefsm/fsm_driver` previously re-exported all of `chronos` (including
-    #    transport/socket types like `StreamServer` and `TransportAddress`).
+    # 4. No module gives an internal macro helper, and `fefsm/fsm_driver` gives no
+    #    transport or socket type of `chronos`.
     let leakFile = dir / "sel_noleak.nim"
     let leakImports =
       when defined(fefsmNoChronos):
-        "import fefsm, fefsm/fsm_scheduler"
+        "import fefsm, fefsm/fsm_composition"
       else:
         "import fefsm, fefsm/fsm_driver"
     let leakExtra =
@@ -391,7 +413,14 @@ doAssert ran == 1
         "  doAssert not compiles(FsmLiveBox[int])\n" &
           "  doAssert not compiles(fefsmLiveCtxBox)\n" &
           "  doAssert not compiles(StreamServer)\n" &
-          "  doAssert not compiles(TransportAddress)\n"
+          "  doAssert not compiles(TransportAddress)\n" &
+          "  doAssert declared(FsmLivelock) and declared(FsmDriverPhase)\n" &
+          "  doAssert not declared(FsmSchedulerJob) and not declared(newFsmScheduler)\n" &
+          "  doAssert not declared(drain) and not declared(abortGen)\n" &
+          "  doAssert not declared(hold) and not declared(release)\n" &
+          "  doAssert not declared(FsmCircuit) and not declared(compose)\n" &
+          "  doAssert not declared(beginPause) and not declared(pruneEnding)\n" &
+          "  doAssert not declared(stop) and not declared(afterRegion)\n"
     writeFile(
       leakFile,
       leakImports &
@@ -400,18 +429,16 @@ doAssert ran == 1
 machine leakCheck:
   initial A
   final B
-  region r = {A}
+  group r = {A}
   A -- Go --> B
   triggers A, Go
 
 static:
-  doAssert not compiles(fefsmRegions)
   doAssert not compiles(fefsmRefuse)
   doAssert not compiles(fefsmNoValue)
   doAssert not compiles(fefsmGuardTerm)
   doAssert not compiles(fefsmGuardLabel)
   doAssert not compiles(fefsmEffectSet)
-  doAssert not compiles(fefsmHasDeclaredRegion(LeakCheckState, "r"))
 """ & leakExtra,
     )
     let (lkOut, lkCode) = execCmdEx(

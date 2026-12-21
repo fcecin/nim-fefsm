@@ -1,9 +1,15 @@
 ## Type-erased machine model (`FsmModel`).
 ##
 ## `toModel` converts any typed `FsmMachine[S, T, G, E]` into an integer-indexed
-## `FsmModel` retaining names, transitions, regions, and guard constraints.
+## `FsmModel` retaining names, transitions, groups, and guard constraints.
 ## Algorithms that operate across heterogeneous machines—such as rendering,
 ## behavioral equivalence, and multi-machine composition—work on `FsmModel`.
+##
+## `import fefsm` gives the types of a model, `toModel`, `validateModel` and
+## `checkModel`. Import this module to read or build a model by hand: it has the
+## bitset `FsmBits` with its operators, the ordinals (`triggerIndex`,
+## `effectIndex`), the constraint solver (`isSatisfiable`) and the order of the
+## effects of a step (`stepEffects`, `startEffectsOf`).
 
 {.push raises: [].}
 
@@ -28,15 +34,15 @@ type
       ## Optional composed-product provenance: part indices that stepped during
       ## this cascade (empty for single uncomposed machines).
 
-  FsmModelRegion* = object
-    ## Type-erased region using integer ordinals.
+  FsmModelGroup* = object
+    ## Type-erased group using integer ordinals.
     name*: string
     states*: FsmBits
     entries*: seq[int]
     exits*: seq[int]
 
   FsmModel* = object
-    ## Type-erased machine table with names, transitions, regions, and guard
+    ## Type-erased machine table with names, transitions, groups, and guard
     ## constraints.
     states*, triggers*, guards*, effects*: seq[string]
     initial*: int
@@ -45,7 +51,7 @@ type
     expectFinal*: bool
       ## True when the machine or composed circuit declares final states
       ## (even if no final state is reachable in `final`).
-    regions*: seq[FsmModelRegion]
+    groups*: seq[FsmModelGroup]
       ## Laminar containment forest ordered parent-before-child (outer-to-inner).
     exclusives*: seq[FsmBits]
     exhaustives*: seq[FsmBits]
@@ -58,6 +64,15 @@ type
     triggerPart*, guardPart*: seq[int]
       ## Optional composed-product provenance mapping each product trigger/guard
       ## id to its owning part index (empty for single uncomposed machines).
+
+func trimmedLen(b: FsmBits): int {.inline.} =
+  ## The count of words of `b` without its trailing zero words.
+  result = b.words.len
+  while result > 0 and b.words[result - 1] == 0'u64:
+    dec result
+
+func trim(b: var FsmBits) {.inline.} =
+  b.words.setLen(b.trimmedLen)
 
 func incl*(b: var FsmBits, i: int) =
   ## Inserts non-negative `i` into `b`.
@@ -75,10 +90,7 @@ func excl*(b: var FsmBits, i: int) =
   let w = i shr 6
   if w < b.words.len:
     b.words[w] = b.words[w] and not (1'u64 shl (i and 63))
-    var n = b.words.len
-    while n > 0 and b.words[n - 1] == 0'u64:
-      dec n
-    b.words.setLen(n)
+    b.trim()
 
 func contains*(b: FsmBits, i: int): bool =
   ## True when `i` is in `b` (always false for negative values).
@@ -122,12 +134,6 @@ func `+`*(a, b: FsmBits): FsmBits =
     let bw = if w < b.words.len: b.words[w] else: 0'u64
     result.words[w] = aw or bw
 
-func trim(b: var FsmBits) {.inline.} =
-  var n = b.words.len
-  while n > 0 and b.words[n - 1] == 0'u64:
-    dec n
-  b.words.setLen(n)
-
 func `-`*(a, b: FsmBits): FsmBits =
   result.words.setLen(a.words.len)
   for w in 0 ..< a.words.len:
@@ -160,11 +166,8 @@ func `==`*(a, b: FsmBits): bool =
 
 func hash*(a: FsmBits): Hash =
   ## Hashes `a` ignoring trailing zero words so `a == b` always implies `hash(a) == hash(b)`.
-  var last = a.words.len
-  while last > 0 and a.words[last - 1] == 0'u64:
-    dec last
   var h: Hash = 0
-  for w in 0 ..< last:
+  for w in 0 ..< a.trimmedLen:
     h = h !& hash(a.words[w])
   !$h
 
@@ -195,7 +198,7 @@ func effectIndex*[S, T, G, E, V](
     {.error: "value is not an effect of this machine".}
 
 func effectIndex*[S, T, G, E, V](m: FsmMachine[S, T, G, E], effect: V): int =
-  effectIndex(FsmMachine[S, T, G, E], effect)
+  fsm_erasure.effectIndex(FsmMachine[S, T, G, E], effect)
 
 func triggerIndex*[S, T, G, E, V](
     M: typedesc[FsmMachine[S, T, G, E]], trigger: V
@@ -207,15 +210,25 @@ func triggerIndex*[S, T, G, E, V](
     {.error: "value is not a trigger of this machine".}
 
 func triggerIndex*[S, T, G, E, V](m: FsmMachine[S, T, G, E], trigger: V): int =
-  triggerIndex(FsmMachine[S, T, G, E], trigger)
+  fsm_erasure.triggerIndex(FsmMachine[S, T, G, E], trigger)
 
 func namesOf(T: typedesc[enum]): seq[string] =
   for value in T:
     result.add($value)
 
+func idsOf[T](values: set[T]): seq[int] =
+  for value in values:
+    result.add(ord(value))
+
+func bitsOf[T](values: set[T]): FsmBits =
+  for value in values:
+    result.incl(ord(value))
+
 func toModel*[S, T, G, E](m: FsmMachine[S, T, G, E]): FsmModel =
   ## Converts `m` into a type-erased `FsmModel`.
   let stateCount = countOf(S)
+  # `countOf` also checks that the values of an enum are 0, 1, 2, ..., so that
+  # an ordinal is an index into the tables of names below.
   discard countOf(T)
   discard guardCountOf(G)
   discard effectCountOf(E)
@@ -227,32 +240,20 @@ func toModel*[S, T, G, E](m: FsmMachine[S, T, G, E]): FsmModel =
     result.effects = namesOf(E)
   result.initial = ord(m.initial)
   when E isnot FsmNoEffect:
-    for effect in m.startEffects:
-      result.startEffects.add(ord(effect))
-  for state in m.final:
-    result.final.incl(ord(state))
+    result.startEffects = idsOf(m.startEffects)
+  result.final = bitsOf(m.final)
   result.expectFinal = m.final != {}
-  for region in m.regions:
-    var mr = FsmModelRegion(name: region.name)
-    for s in region.states:
-      mr.states.incl(ord(s))
+  for group in m.groups:
+    var modelGroup = FsmModelGroup(name: group.name, states: bitsOf(group.states))
     when E isnot FsmNoEffect:
-      for e in region.entries:
-        mr.entries.add(ord(e))
-      for e in region.exits:
-        mr.exits.add(ord(e))
-    result.regions.add(mr)
+      modelGroup.entries = idsOf(group.entries)
+      modelGroup.exits = idsOf(group.exits)
+    result.groups.add(modelGroup)
   when G isnot FsmNoGuard:
-    for group in m.exclusives:
-      var bits: FsmBits
-      for g in group:
-        bits.incl(ord(g))
-      result.exclusives.add(bits)
-    for group in m.exhaustives:
-      var bits: FsmBits
-      for g in group:
-        bits.incl(ord(g))
-      result.exhaustives.add(bits)
+    for clause in m.exclusives:
+      result.exclusives.add(bitsOf(clause))
+    for clause in m.exhaustives:
+      result.exhaustives.add(bitsOf(clause))
     for (a, b) in m.implications:
       result.implications.add((ord(a), ord(b)))
   result.transitions.setLen(stateCount)
@@ -263,33 +264,30 @@ func toModel*[S, T, G, E](m: FsmMachine[S, T, G, E]): FsmModel =
   let usedStates = m.states
   for state in S:
     let s = ord(state)
-    for rank, arrow in m.transitions(state):
+    for rank, arrow in fsm_core.transitions(m, state):
       var tr = FsmModelTransition(
+        triggers: bitsOf(arrow.triggers),
         target: ord(arrow.target),
         internal: arrow.internal,
         origin: m.origin(state, rank),
       )
-      for trigger in arrow.triggers:
-        tr.triggers.incl(ord(trigger))
       when G isnot FsmNoGuard:
-        for guard in arrow.guards:
-          tr.guards.add(ord(guard))
-        for guard in arrow.negated:
-          tr.negated.add(ord(guard))
+        tr.guards = idsOf(arrow.guards)
+        tr.negated = idsOf(arrow.negated)
       when E isnot FsmNoEffect:
-        for effect in arrow.effects:
-          tr.effects.add(ord(effect))
+        tr.effects = idsOf(arrow.effects)
       result.transitions[s].add(tr)
     when E isnot FsmNoEffect:
-      for effect in m.entryEffects(state):
-        result.entries[s].add(ord(effect))
-      for effect in m.exitEffects(state):
-        result.exits[s].add(ord(effect))
-    for trigger in m.triggers(state):
-      result.stateTriggers[s].incl(ord(trigger))
+      result.entries[s] = idsOf(m.entryEffects(state))
+      result.exits[s] = idsOf(m.exitEffects(state))
+    result.stateTriggers[s] = bitsOf(m.triggers(state))
     if state in usedStates:
-      for trigger in m.ambientOf(state):
-        result.ambient[s].incl(ord(trigger))
+      # A final state accepts no event. The model keeps the ambient triggers
+      # that the machine declares on it, as it keeps the declared local ones,
+      # so that `verify` can report them.
+      let ambient =
+        if m.isFinal(state): m.declaredAmbient(state) else: m.ambientOf(state)
+      result.ambient[s] = bitsOf(ambient)
     if m.isDeclared(state):
       result.declared.incl(s)
     if m.isAmbientDeclared(state):
@@ -305,13 +303,31 @@ func isSatisfiable*(m: FsmModel, mustTrue, mustFalse: FsmBits): bool =
     m.exclusives, m.exhaustives, m.implications, mustTrue, mustFalse
   )
 
-func isValidFacts*(m: FsmModel, candidate, facts: FsmBits): bool =
-  ## True when `facts` (a subset of `candidate`) can be extended to a full
-  ## truth assignment satisfying all guard constraints of `m`.
-  ## Matches `FsmMachine.isValidFacts(candidate, facts)` parameter order.
-  solveGuardConstraints(
-    m.exclusives, m.exhaustives, m.implications, facts, candidate - facts
-  )
+func hasUncoveredAssignment(
+    m: FsmModel,
+    earlier: openArray[tuple[guards, negated: FsmBits]],
+    extra: openArray[int],
+    mustTrue, mustFalse: FsmBits,
+): bool =
+  ## Tries the remaining guards in order, keeping the required facts fixed.
+  for mask in 0 ..< (1 shl extra.len):
+    var tBits = mustTrue
+    var fBits = mustFalse
+    for i, g in extra:
+      if (mask and (1 shl i)) != 0:
+        tBits.incl(g)
+      else:
+        fBits.incl(g)
+    if not m.isSatisfiable(tBits, fBits):
+      continue
+    var shadowed = false
+    for prev in earlier:
+      if prev.guards <= tBits and prev.negated <= fBits:
+        shadowed = true
+        break
+    if not shadowed:
+      return true
+  false
 
 func isTransitionSatisfiable*(
     m: FsmModel,
@@ -337,24 +353,7 @@ func isTransitionSatisfiable*(
   if extra.len > FsmMaxCandidateGuards:
     raiseAssert "transition guard satisfiability check has " & $extra.len &
       " extra guards, exceeding limit of " & $FsmMaxCandidateGuards
-  for mask in 0 ..< (1 shl extra.len):
-    var tBits = mustTrue
-    var fBits = mustFalse
-    for i, g in extra:
-      if (mask and (1 shl i)) != 0:
-        tBits.incl(g)
-      else:
-        fBits.incl(g)
-    if not m.isSatisfiable(tBits, fBits):
-      continue
-    var shadowed = false
-    for prev in earlier:
-      if prev.guards <= tBits and prev.negated <= fBits:
-        shadowed = true
-        break
-    if not shadowed:
-      return true
-  false
+  m.hasUncoveredAssignment(earlier, extra, mustTrue, mustFalse)
 
 func allValidFactsCovered*(
     m: FsmModel, earlier: openArray[tuple[guards, negated: FsmBits]]
@@ -373,138 +372,159 @@ func allValidFactsCovered*(
   if cand.len > FsmMaxCandidateGuards:
     raiseAssert "guard coverage check has " & $cand.len &
       " distinct guards, exceeding limit of " & $FsmMaxCandidateGuards
-  for mask in 0 ..< (1 shl cand.len):
-    var tBits, fBits: FsmBits
-    for i, g in cand:
-      if (mask and (1 shl i)) != 0:
-        tBits.incl(g)
-      else:
-        fBits.incl(g)
-    if not m.isSatisfiable(tBits, fBits):
-      continue
-    var matched = false
-    for prev in earlier:
-      if prev.guards <= tBits and prev.negated <= fBits:
-        matched = true
-        break
-    if not matched:
-      return false
-  true
+  not m.hasUncoveredAssignment(earlier, cand, FsmBits(), FsmBits())
 
 func stepEffects*(m: FsmModel, state: int, tr: FsmModelTransition): seq[int] =
   ## Effect ids executed when stepping along `tr` out of `state`, in exact
-  ## runtime order: state exits, left region exits (reverse order), transition
-  ## effects, entered region entries (forward order), target state entries.
+  ## runtime order: state exits, left group exits (reverse order), transition
+  ## effects, entered group entries (forward order), target state entries.
   if tr.internal:
     return tr.effects
   result = m.exits[state]
-  for i in countdown(m.regions.high, 0):
-    if state in m.regions[i].states and tr.target notin m.regions[i].states:
-      result.add(m.regions[i].exits)
+  for i in countdown(m.groups.high, 0):
+    if state in m.groups[i].states and tr.target notin m.groups[i].states:
+      result.add(m.groups[i].exits)
   result.add(tr.effects)
-  for i in 0 .. m.regions.high:
-    if state notin m.regions[i].states and tr.target in m.regions[i].states:
-      result.add(m.regions[i].entries)
+  for i in 0 .. m.groups.high:
+    if state notin m.groups[i].states and tr.target in m.groups[i].states:
+      result.add(m.groups[i].entries)
   result.add(m.entries[tr.target])
 
 func startEffectsOf*(m: FsmModel): seq[int] =
   ## Effect ids executed on `start(m)` in exact runtime order: start effects,
-  ## entered region entries containing `initial`, then `initial` state entries.
+  ## entered group entries containing `initial`, then `initial` state entries.
   result = m.startEffects
-  for i in 0 .. m.regions.high:
-    if m.initial in m.regions[i].states:
-      result.add(m.regions[i].entries)
+  for i in 0 .. m.groups.high:
+    if m.initial in m.groups[i].states:
+      result.add(m.groups[i].entries)
   result.add(m.entries[m.initial])
+
+const maxPartIndex = 65535
+  ## The highest part index that provenance data can name.
+
+# The checks of `checkModel` run in a fixed order, because the first error is the
+# message of `validateModel`. A state id, an id of another table and a part
+# index each have a message shape of their own.
+
+func needState(errors: var seq[string], m: FsmModel, what: string, state: int) =
+  if state notin 0 ..< m.states.len:
+    errors.add(
+      "FsmModel " & what & " " & $state & " is out of range (0 ..< " & $m.states.len & ")"
+    )
+
+func needId(errors: var seq[string], what: string, id, count: int) =
+  if id notin 0 ..< count:
+    errors.add("FsmModel " & what & " " & $id & " is out of range")
+
+func needPart(errors: var seq[string], what: string, part: int) =
+  if part notin 0 .. maxPartIndex:
+    errors.add(
+      "FsmModel " & what & " " & $part & " is out of range (0 .. " & $maxPartIndex & ")"
+    )
+
+func checkMachineTables(errors: var seq[string], m: FsmModel) =
+  ## The state sets, the start effects, the groups and the guard constraints.
+  for state in m.final:
+    errors.needState(m, "final state", state)
+  for state in m.declared:
+    errors.needState(m, "declared state", state)
+  for state in m.ambientDeclared:
+    errors.needState(m, "ambientDeclared state", state)
+  for effect in m.startEffects:
+    errors.needId("start effect", effect, m.effects.len)
+  for group in m.groups:
+    for state in group.states:
+      errors.needState(m, "group state", state)
+    for effect in group.entries:
+      errors.needId("group entry effect", effect, m.effects.len)
+    for effect in group.exits:
+      errors.needId("group exit effect", effect, m.effects.len)
+  for clause in m.exclusives:
+    for guard in clause:
+      errors.needId("exclusive guard", guard, m.guards.len)
+  for clause in m.exhaustives:
+    for guard in clause:
+      errors.needId("exhaustive guard", guard, m.guards.len)
+  for (antecedent, consequent) in m.implications:
+    if antecedent notin 0 ..< m.guards.len or consequent notin 0 ..< m.guards.len:
+      errors.add("FsmModel implication guard is out of range")
+
+func checkProvenance(errors: var seq[string], m: FsmModel) =
+  ## The part of each trigger and guard of a composed product.
+  if m.triggerPart.len != 0 and m.triggerPart.len != m.triggers.len:
+    errors.add("FsmModel triggerPart length must be 0 or " & $m.triggers.len)
+  for part in m.triggerPart:
+    errors.needPart("triggerPart entry", part)
+  if m.guardPart.len != 0 and m.guardPart.len != m.guards.len:
+    errors.add("FsmModel guardPart length must be 0 or " & $m.guards.len)
+  if m.triggerPart.len > 0 and m.guards.len > 0 and m.guardPart.len == 0:
+    errors.add(
+      "FsmModel has triggerPart provenance and guards, so guardPart must have length " &
+        $m.guards.len
+    )
+  for part in m.guardPart:
+    errors.needPart("guardPart entry", part)
+
+func checkTransition(
+    errors: var seq[string], m: FsmModel, state: int, tr: FsmModelTransition
+) =
+  errors.needState(m, "transition target", tr.target)
+  if tr.internal and tr.target != state:
+    errors.add(
+      "FsmModel internal transition in state " & $state & " must target " & $state &
+        ", got " & $tr.target
+    )
+  for trigger in tr.triggers:
+    errors.needId("trigger", trigger, m.triggers.len)
+  for guard in tr.guards:
+    errors.needId("guard", guard, m.guards.len)
+  for guard in tr.negated:
+    errors.needId("negated guard", guard, m.guards.len)
+  for effect in tr.effects:
+    errors.needId("effect", effect, m.effects.len)
+  for part in tr.partsStepped:
+    errors.needPart("transition partsStepped entry", part)
+
+func checkState(errors: var seq[string], m: FsmModel, state: int) =
+  ## The rows of `state` in the per-state tables.
+  for trigger in m.stateTriggers[state]:
+    errors.needId("state trigger", trigger, m.triggers.len)
+  for trigger in m.ambient[state]:
+    errors.needId("ambient trigger", trigger, m.triggers.len)
+  for effect in m.entries[state]:
+    errors.needId("entry effect", effect, m.effects.len)
+  for effect in m.exits[state]:
+    errors.needId("exit effect", effect, m.effects.len)
+  for tr in m.transitions[state]:
+    errors.checkTransition(m, state, tr)
+
+func checkModel*(m: FsmModel): seq[string] =
+  ## Returns every error in the structure of a manually constructed or erased
+  ## `FsmModel`: out-of-range indices and invalid table lengths. An empty
+  ## result means that each function of the library can read `m`.
+  ##
+  ## When the per-state tables differ in length, the check of their rows covers
+  ## the states that every table has.
+  let n = m.states.len
+  if n == 0:
+    result.add("FsmModel has no states")
+  else:
+    result.needState(m, "initial state", m.initial)
+  let rows = [
+    m.transitions.len, m.entries.len, m.exits.len, m.stateTriggers.len, m.ambient.len
+  ]
+  if min(rows) != n or max(rows) != n:
+    result.add("FsmModel per-state tables must have length " & $n)
+  result.checkMachineTables(m)
+  result.checkProvenance(m)
+  for state in 0 ..< min(rows):
+    result.checkState(m, state)
 
 func validateModel*(m: FsmModel) =
   ## Validates structural invariants of a manually constructed or erased
   ## `FsmModel`, raising `AssertionDefect` on out-of-range indices or invalid
-  ## table lengths instead of crashing later with `IndexDefect`.
-  let n = m.states.len
-  if n == 0:
-    raiseAssert "FsmModel has no states"
-  if m.initial notin 0 ..< n:
-    raiseAssert "FsmModel initial state " & $m.initial & " is out of range (0 ..< " & $n & ")"
-  if m.transitions.len != n or m.entries.len != n or m.exits.len != n or
-      m.stateTriggers.len != n or m.ambient.len != n:
-    raiseAssert "FsmModel per-state tables must have length " & $n
-  for st in m.final:
-    if st notin 0 ..< n:
-      raiseAssert "FsmModel final state " & $st & " is out of range (0 ..< " & $n & ")"
-  for st in m.declared:
-    if st notin 0 ..< n:
-      raiseAssert "FsmModel declared state " & $st & " is out of range (0 ..< " & $n & ")"
-  for st in m.ambientDeclared:
-    if st notin 0 ..< n:
-      raiseAssert "FsmModel ambientDeclared state " & $st & " is out of range (0 ..< " & $n & ")"
-  for e in m.startEffects:
-    if e notin 0 ..< m.effects.len:
-      raiseAssert "FsmModel start effect " & $e & " is out of range"
-  for region in m.regions:
-    for st in region.states:
-      if st notin 0 ..< n:
-        raiseAssert "FsmModel region state " & $st & " is out of range (0 ..< " & $n & ")"
-    for e in region.entries:
-      if e notin 0 ..< m.effects.len:
-        raiseAssert "FsmModel region entry effect " & $e & " is out of range"
-    for e in region.exits:
-      if e notin 0 ..< m.effects.len:
-        raiseAssert "FsmModel region exit effect " & $e & " is out of range"
-  for group in m.exclusives:
-    for g in group:
-      if g notin 0 ..< m.guards.len:
-        raiseAssert "FsmModel exclusive guard " & $g & " is out of range"
-  for group in m.exhaustives:
-    for g in group:
-      if g notin 0 ..< m.guards.len:
-        raiseAssert "FsmModel exhaustive guard " & $g & " is out of range"
-  for (ga, gb) in m.implications:
-    if ga notin 0 ..< m.guards.len or gb notin 0 ..< m.guards.len:
-      raiseAssert "FsmModel implication guard is out of range"
-  if m.triggerPart.len != 0 and m.triggerPart.len != m.triggers.len:
-    raiseAssert "FsmModel triggerPart length must be 0 or " & $m.triggers.len
-  for p in m.triggerPart:
-    if p notin 0 .. 65535:
-      raiseAssert "FsmModel triggerPart entry " & $p & " is out of range (0 .. 65535)"
-  if m.guardPart.len != 0 and m.guardPart.len != m.guards.len:
-    raiseAssert "FsmModel guardPart length must be 0 or " & $m.guards.len
-  if m.triggerPart.len > 0 and m.guards.len > 0 and m.guardPart.len == 0:
-    raiseAssert "FsmModel has triggerPart provenance and guards, so guardPart must have length " &
-      $m.guards.len
-  for p in m.guardPart:
-    if p notin 0 .. 65535:
-      raiseAssert "FsmModel guardPart entry " & $p & " is out of range (0 .. 65535)"
-  for st in 0 ..< n:
-    for t in m.stateTriggers[st]:
-      if t notin 0 ..< m.triggers.len:
-        raiseAssert "FsmModel state trigger " & $t & " is out of range"
-    for t in m.ambient[st]:
-      if t notin 0 ..< m.triggers.len:
-        raiseAssert "FsmModel ambient trigger " & $t & " is out of range"
-    for e in m.entries[st]:
-      if e notin 0 ..< m.effects.len:
-        raiseAssert "FsmModel entry effect " & $e & " is out of range"
-    for e in m.exits[st]:
-      if e notin 0 ..< m.effects.len:
-        raiseAssert "FsmModel exit effect " & $e & " is out of range"
-    for tr in m.transitions[st]:
-      if tr.target notin 0 ..< n:
-        raiseAssert "FsmModel transition target " & $tr.target & " is out of range (0 ..< " & $n & ")"
-      if tr.internal and tr.target != st:
-        raiseAssert "FsmModel internal transition in state " & $st & " must target " & $st & ", got " & $tr.target
-      for t in tr.triggers:
-        if t notin 0 ..< m.triggers.len:
-          raiseAssert "FsmModel trigger " & $t & " is out of range"
-      for g in tr.guards:
-        if g notin 0 ..< m.guards.len:
-          raiseAssert "FsmModel guard " & $g & " is out of range"
-      for g in tr.negated:
-        if g notin 0 ..< m.guards.len:
-          raiseAssert "FsmModel negated guard " & $g & " is out of range"
-      for e in tr.effects:
-        if e notin 0 ..< m.effects.len:
-          raiseAssert "FsmModel effect " & $e & " is out of range"
-      for p in tr.partsStepped:
-        if p notin 0 .. 65535:
-          raiseAssert "FsmModel transition partsStepped entry " & $p &
-            " is out of range (0 .. 65535)"
+  ## table lengths instead of crashing later with `IndexDefect`. The message is
+  ## the first error of `checkModel`.
+  let errors = checkModel(m)
+  if errors.len > 0:
+    raiseAssert errors[0]

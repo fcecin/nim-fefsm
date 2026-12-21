@@ -1,4 +1,11 @@
 -- machine with cache and retries
+initial Idle
+final {Done, Failed}
+ambient {Start}
+triggers Idle, {Start}
+triggers Cache, {Hit, Miss}
+triggers Fetch, {Got, Timeout, ServerError}
+triggers Backoff, {Tick}
 Idle -- Start --> Cache
 Cache -- Start --> Cache
 Cache -- Hit --> Done
@@ -10,8 +17,10 @@ Fetch -- {Timeout, ServerError} --> Failed
 Backoff -- Start --> Cache
 Backoff -- Tick --> Fetch
 -- diff from plain fetch
++ triggers Cache, {Hit, Miss}
 - Idle -- Start --> Fetch
 - Fetch -- Start --> Fetch
++ triggers Backoff, {Tick}
 + Idle -- Start --> Cache
 + Cache -- Start --> Cache
 + Cache -- Hit --> Done

@@ -1,9 +1,19 @@
 ## Compile-time checks and invocation helpers for context hooks
 ## (`holds`, `runEffect`, and optional `unhandled`).
+##
+## Invariants:
+## * A hook is found by overload resolution in the module of the user, so a
+##   hook that does not fit is not an error by itself: `step` would skip it, or
+##   the compiler would report a line of the library. Each `refuse*` here finds
+##   such a hook and stops with an error at the hook.
+## * A check first asks the compiler (`compiles`). It reads the declaration of a
+##   hook only to say what is wrong, so the rules for a match are the ones of Nim.
+## * This module does not import `fsm_core`, which imports it.
 
 import std/[macros, strutils]
+import ./nodes
 
-const unhandledResultText* =
+const unhandledResultText =
   "`unhandled` must have no return value; unhandled events observe only and never change the state"
 
 template refuseUnhandledResult*(ctx, state, event: typed) =
@@ -13,9 +23,19 @@ template refuseUnhandledResult*(ctx, state, event: typed) =
     when typeof(unhandled(ctx, state, event)) isnot void:
       {.error: unhandledResultText.}
 
+proc symChoices(n: NimNode): seq[NimNode] =
+  ## The routines that a hook name stands for: one symbol, or each symbol of
+  ## an overloaded name. Empty when `n` is not a symbol.
+  if n.kind == nnkSym:
+    result.add(n)
+  elif n.kind in {nnkClosedSymChoice, nnkOpenSymChoice}:
+    for choice in n:
+      result.add(choice)
+
 proc parameterTypes(routine: NimNode): seq[NimNode] =
+  ## The type of each parameter, or `nil` for one that no type can be read of.
   for defs in routine[3][1 ..^ 1]:
-    let ty =
+    let paramType =
       if defs[^2].kind != nnkEmpty:
         defs[^2]
       elif defs[^1].kind != nnkEmpty:
@@ -23,17 +43,14 @@ proc parameterTypes(routine: NimNode): seq[NimNode] =
       else:
         nil
     for _ in 0 ..< defs.len - 2:
-      result.add(ty)
+      result.add(paramType)
 
 macro refuseUnfit(
     hooks: typed, ctx, state, event: typed, mutableCtx: static bool
 ) =
-  var procs: seq[NimNode]
-  if hooks.kind == nnkSym:
-    procs.add(hooks)
-  elif hooks.kind in {nnkClosedSymChoice, nnkOpenSymChoice}:
-    for choice in hooks:
-      procs.add(choice)
+  ## Stops at an `unhandled` hook that takes the context and the state of the
+  ## call, but that the call cannot use. Another hook of the name is no error.
+  let procs = symChoices(hooks)
   let ctxType = ctx.getTypeInst
   let stateType = state.getTypeInst
   let eventType = event.getTypeInst
@@ -90,43 +107,36 @@ macro refuseUnfit(
     )
 
 proc unwrapTypeDesc(n: NimNode): NimNode =
-  if n.kind == nnkBracketExpr and n.len == 2 and n[0].eqIdent("typedesc"):
-    return n[1]
+  ## `T` for `typedesc[T]`, in the bracket form and in the call form that a
+  ## checked parameter type can have.
   if n.kind == nnkCall and n.len == 3 and n[1].eqIdent("typedesc"):
     return n[2]
-  n
+  n.skipTypeDesc
 
 macro refuseWrongEvent*(
     bindingSym: typed, ctxType, effectType, expected, got: typedesc
 ) =
-  var loc = bindingSym
+  var place = bindingSym
   let wantCtx = ctxType.getTypeInst.unwrapTypeDesc
-  let wantEff = effectType.getTypeInst.unwrapTypeDesc
-  var syms: seq[NimNode]
-  if bindingSym.kind == nnkSym:
-    syms.add(bindingSym)
-  elif bindingSym.kind in {nnkClosedSymChoice, nnkOpenSymChoice}:
-    for ch in bindingSym:
-      syms.add(ch)
-  for sym in syms:
+  let wantEffect = effectType.getTypeInst.unwrapTypeDesc
+  for sym in symChoices(bindingSym):
     let impl = sym.getImpl
     if impl.kind == nnkNilLit:
       continue
     let params = parameterTypes(impl)
     if params.len == 2 and not params[0].isNil and not params[1].isNil:
-      let p0 = params[0].unwrapTypeDesc
-      let p1 = params[1].unwrapTypeDesc
-      if sameType(p0, wantCtx) and sameType(p1, wantEff):
-        loc = impl
+      if sameType(params[0].unwrapTypeDesc, wantCtx) and
+          sameType(params[1].unwrapTypeDesc, wantEffect):
+        place = impl
         break
-    if loc == bindingSym:
-      loc = impl
-  let expName = expected.getTypeInst.unwrapTypeDesc.repr.strip()
+    if place == bindingSym:
+      place = impl
+  let expectedName = expected.getTypeInst.unwrapTypeDesc.repr.strip()
   let gotName = got.getTypeInst.unwrapTypeDesc.repr.strip()
   error(
-    "transition effect hook expects bound event type `" & expName &
+    "transition effect hook expects bound event type `" & expectedName &
       "`, got `" & gotName & "`",
-    loc,
+    place,
   )
 
 proc isOpenParamType(t: NimNode): bool =
@@ -137,13 +147,13 @@ proc isOpenParamType(t: NimNode): bool =
 proc mentionsAnyIdent(n: NimNode, names: openArray[string]): bool =
   case n.kind
   of nnkIdent, nnkSym:
-    for nm in names:
-      if eqIdent($n, nm):
+    for name in names:
+      if eqIdent($n, name):
         return true
     false
   else:
-    for ch in n:
-      if mentionsAnyIdent(ch, names):
+    for child in n:
+      if mentionsAnyIdent(child, names):
         return true
     false
 
@@ -154,12 +164,7 @@ macro refuseMissingLifecycleEffect*(hooks: typed, ctx, effect: typed): untyped =
   ## Delegates overload matching to Nim's own `compiles(...)` so subtypes,
   ## generic aliases, `ref`/`ptr`/tuple/typeclass parameters, `auto`, and
   ## templates follow exact Nim 2.2 semantics.
-  var procs: seq[NimNode]
-  if hooks.kind == nnkSym:
-    procs.add(hooks)
-  elif hooks.kind in {nnkClosedSymChoice, nnkOpenSymChoice}:
-    for choice in hooks:
-      procs.add(choice)
+  let procs = symChoices(hooks)
   var checks: seq[NimNode]
   for routine in procs:
     let impl = routine.getImpl
@@ -168,74 +173,74 @@ macro refuseMissingLifecycleEffect*(hooks: typed, ctx, effect: typed): untyped =
     let types = parameterTypes(impl)
     if types.len != 3 or types[0].isNil or types[1].isNil or types[2].isNil:
       continue
-    var genNames: seq[string]
+    var genericNames: seq[string]
     if impl[2].kind == nnkGenericParams:
       for def in impl[2]:
         for i in 0 ..< def.len - 2:
           if def[i].kind in {nnkIdent, nnkSym}:
-            genNames.add($def[i])
-    let t0 = if types[0].kind == nnkVarTy: types[0][0] else: types[0]
-    let t1 = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
-    let p0 = genSym(nskProc, "probeCtx")
-    let p1 = genSym(nskProc, "probeEff")
-    let check0 =
-      if isOpenParamType(t0) or mentionsAnyIdent(t0, genNames):
+            genericNames.add($def[i])
+    let hookCtx = if types[0].kind == nnkVarTy: types[0][0] else: types[0]
+    let hookEffect = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
+    let takeCtx = genSym(nskProc, "probeCtx")
+    let takeEffect = genSym(nskProc, "probeEff")
+    let ctxFits =
+      if isOpenParamType(hookCtx) or mentionsAnyIdent(hookCtx, genericNames):
         newLit(true)
       else:
         quote do:
           compiles(
             (
               block:
-                proc `p0`(x: `t0`) = discard
-                `p0`(`ctx`)
+                proc `takeCtx`(x: `hookCtx`) = discard
+                `takeCtx`(`ctx`)
             )
           )
-    let check1 =
-      if isOpenParamType(t1) or mentionsAnyIdent(t1, genNames):
+    let effectFits =
+      if isOpenParamType(hookEffect) or mentionsAnyIdent(hookEffect, genericNames):
         newLit(true)
       else:
         quote do:
           compiles(
             (
               block:
-                proc `p1`(x: `t1`) = discard
-                `p1`(`effect`)
+                proc `takeEffect`(x: `hookEffect`) = discard
+                `takeEffect`(`effect`)
             )
           )
-    let fallbackCheck = infix(check0, "and", check1)
-    let evTy = types[2]
-    if impl.kind != nnkTemplateDef and not isOpenParamType(evTy) and
-        not mentionsAnyIdent(evTy, genNames):
+    let argsFit = infix(ctxFits, "and", effectFits)
+    let hookEvent = types[2]
+    if impl.kind != nnkTemplateDef and not isOpenParamType(hookEvent) and
+        not mentionsAnyIdent(hookEvent, genericNames):
       checks.add quote do:
         (
-          compiles((proc(ev: `evTy`) = discard)) and (
+          compiles((proc(ev: `hookEvent`) = discard)) and (
             compiles(
               (
-                proc(c: typeof(`ctx`), e: typeof(`effect`), ev: `evTy`) {.raises: [Exception].} =
+                proc(c: typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`) {.raises: [Exception].} =
                   `routine`(c, e, ev)
               )
             ) or compiles(
               (
-                proc(c: var typeof(`ctx`), e: typeof(`effect`), ev: `evTy`) {.raises: [Exception].} =
+                proc(c: var typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`) {.raises: [Exception].} =
                   `routine`(c, e, ev)
               )
             )
           )
-        ) or (not compiles((proc(ev: `evTy`) = discard)) and (`fallbackCheck`))
+        ) or (not compiles((proc(ev: `hookEvent`) = discard)) and (`argsFit`))
     else:
-      checks.add fallbackCheck
-  let msg =
-    "missing `runEffect(ctx, effect)` hook for start/state/region effects; " &
+      checks.add argsFit
+  let message =
+    "missing `runEffect(ctx, effect)` hook for start/state/group effects; " &
     "bind the machine with `implement` or define `proc runEffect(ctx, effect)`"
   if checks.len == 0:
-    error(msg, ctx)
+    error(message, ctx)
   var anyMatch = checks[0]
   for i in 1 ..< checks.len:
     anyMatch = infix(anyMatch, "or", checks[i])
-  let errPragma = nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", newLit(msg)))
+  let stop = nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", newLit(message)))
   result = quote do:
     when not (`anyMatch`):
-      `errPragma`
+      `stop`
 
 template refuseUnfitUnhandled*(ctx, state, event: typed) =
   ## Fails compilation if an `unhandled` proc matches `(ctx, state, _)` with
@@ -253,31 +258,34 @@ template refuseUnfitUnhandled*(ctx, state, event: typed) =
       )
 
 macro refuseUnsafe(probe: typed, hook: static string, ctxType: typed) =
+  ## Stops at the hook that `probe`, a proc with one call of the hook, calls.
   var called = probe
   if called.kind in {nnkLambda, nnkProcDef, nnkFuncDef}:
     called = called.body
   while called.kind in {nnkStmtList, nnkStmtListExpr, nnkDiscardStmt} and called.len > 0:
     called = called[^1]
-  var loc = called
+  var place = called
   if called.kind in CallNodes and called.len >= 1 and called[0].kind == nnkSym:
     let impl = called[0].getImpl
     if impl.kind != nnkNilLit:
-      loc = impl
+      place = impl
   error(
     "hook `" & hook & "` for context `" & ctxType.repr &
       "` is not gcsafe (for example, it accesses a global variable). " &
       "Chronos drivers invoke hooks from the event loop, so driver hooks must be gcsafe.",
-    loc,
+    place,
   )
 
 template refuseUnsafeHook(
-    C, S, G, E, Ev: typedesc, hook: static string, call: untyped
+    Param, C, S, G, E, Ev: typedesc, hook: static string, call: untyped
 ) =
+  ## `Param` is the type of the parameter for the context: `C` for a guard, which
+  ## gets it immutable, and `var C` for each other hook.
   when compiles(
     (
       proc(
-          ctx {.inject.}: var C,
-          st {.inject.}: S,
+          ctx {.inject.}: Param,
+          state {.inject.}: S,
           g {.inject.}: G,
           e {.inject.}: E,
           ev {.inject.}: Ev,
@@ -288,8 +296,8 @@ template refuseUnsafeHook(
     when not compiles(
       (
         proc(
-            ctx {.inject.}: var C,
-            st {.inject.}: S,
+            ctx {.inject.}: Param,
+            state {.inject.}: S,
             g {.inject.}: G,
             e {.inject.}: E,
             ev {.inject.}: Ev,
@@ -300,50 +308,8 @@ template refuseUnsafeHook(
       refuseUnsafe(
         (
           proc(
-              ctx {.inject.}: var C,
-              st {.inject.}: S,
-              g {.inject.}: G,
-              e {.inject.}: E,
-              ev {.inject.}: Ev,
-          ) =
-            call
-        ),
-        hook,
-        C,
-      )
-
-template refuseUnsafeReadHook(
-    C, S, G, E, Ev: typedesc, hook: static string, call: untyped
-) =
-  when compiles(
-    (
-      proc(
-          ctx {.inject.}: C,
-          st {.inject.}: S,
-          g {.inject.}: G,
-          e {.inject.}: E,
-          ev {.inject.}: Ev,
-      ) =
-        call
-    )
-  ):
-    when not compiles(
-      (
-        proc(
-            ctx {.inject.}: C,
-            st {.inject.}: S,
-            g {.inject.}: G,
-            e {.inject.}: E,
-            ev {.inject.}: Ev,
-        ) {.gcsafe.} =
-          call
-      )
-    ):
-      refuseUnsafe(
-        (
-          proc(
-              ctx {.inject.}: C,
-              st {.inject.}: S,
+              ctx {.inject.}: Param,
+              state {.inject.}: S,
               g {.inject.}: G,
               e {.inject.}: E,
               ev {.inject.}: Ev,
@@ -361,18 +327,18 @@ template refuseUnsafeHooks*(
   mixin holds, runEffect, unhandled
   when hasGuards:
     when compiles((proc(ctx: C, g: G, ev: Ev) = discard holds(ctx, g, ev))):
-      refuseUnsafeReadHook(C, S, G, E, Ev, "holds"):
+      refuseUnsafeHook(C, C, S, G, E, Ev, "holds"):
         discard holds(ctx, g, ev)
     else:
-      refuseUnsafeReadHook(C, S, G, E, Ev, "holds"):
+      refuseUnsafeHook(C, C, S, G, E, Ev, "holds"):
         discard holds(ctx, g)
   when hasEffects:
-    refuseUnsafeHook(C, S, G, E, Ev, "runEffect"):
+    refuseUnsafeHook(var C, C, S, G, E, Ev, "runEffect"):
       runEffect(ctx, e, ev)
-    refuseUnsafeHook(C, S, G, E, Ev, "runEffect"):
+    refuseUnsafeHook(var C, C, S, G, E, Ev, "runEffect"):
       runEffect(ctx, e)
-  refuseUnsafeHook(C, S, G, E, Ev, "unhandled"):
-    unhandled(ctx, st, ev)
+  refuseUnsafeHook(var C, C, S, G, E, Ev, "unhandled"):
+    unhandled(ctx, state, ev)
 
 template callUnhandled*(ctx, state, event: typed) =
   ## Calls `unhandled(ctx, state, event)` if a void overload exists.

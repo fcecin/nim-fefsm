@@ -2,7 +2,7 @@
 ## negated guards, state entry/exit effects, unhandled events, shortest paths,
 ## and verification findings.
 
-import fefsm
+import std/options, fefsm
 
 type
   Door = enum

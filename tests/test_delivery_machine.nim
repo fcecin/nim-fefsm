@@ -1,6 +1,6 @@
 ## Verification and policy tests for all 26 configurations of `delivery_machine`.
 
-import std/unittest
+import std/[options, unittest]
 import fefsm
 import ./delivery/delivery_machine
 
@@ -64,7 +64,7 @@ suite "Delivery machine (all 26 configurations)":
       sizeFailures <= required.triggers(DeliveryState.Admission)
       DeliveryState.AwaitingStore notin required.reachable()
 
-  test "stepping through publish -> Store wait -> resend -> Stored runs StartStoreWait once via region":
+  test "stepping through publish -> Store wait -> resend -> Stored runs StartStoreWait once via group":
     let m = machineOf(AnonymityLevel.None, PlainTransports, resend = true)
     let sh = Shell(facts: {Guard.Reliable, Guard.CanResend})
     var st = m.initial
@@ -75,7 +75,7 @@ suite "Delivery machine (all 26 configurations)":
       st == DeliveryState.AwaitingStore
       sh.ran == @["ReportPropagated", "StartStoreWait"]
 
-    # Resend stays inside `region waiting`: StartStoreWait must NOT fire again!
+    # Resend stays inside `group waiting`: StartStoreWait must NOT fire again!
     sh.ran.setLen(0)
     discard m.step(sh, st, DeliveryEvent.init(Trigger.StoreMissed))
     check:

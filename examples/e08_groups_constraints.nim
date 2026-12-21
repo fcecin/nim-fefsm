@@ -1,4 +1,4 @@
-## Demonstrates laminar nested regions, guard constraints (`oneOf`, `implies`),
+## Demonstrates laminar nested groups, guard constraints (`oneOf`, `implies`),
 ## and a stack-allocated `var` value context with `implement`.
 
 import fefsm
@@ -13,8 +13,8 @@ machine checkout:
   oneOf {Standard, Express}
   implies Vip, Express
 
-  region session = {Auth, Active, Reauth}
-  region authFlow = {Auth, Reauth}
+  group session = {Auth, Active, Reauth}
+  group authFlow = {Auth, Reauth}
   session.entry / {OpenSession}
   session.exit / {CloseSession}
   authFlow.entry / {StartAuth}

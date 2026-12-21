@@ -1,6 +1,9 @@
-## Demonstrates multi-machine composition (`FsmCircuit`, `FsmWire`, `compose`),
-## verifying the composed `FsmProduct` directly with `verify(toModel(product))`,
-## and running the same wired machines live on a shared Chronos `FsmScheduler`.
+## One circuit, checked and then run. `initCircuit`, `addPart` and `addWire`
+## describe a client and a worker with the wires between them. `compose` explores
+## every state that the two can reach together, `verify(product)` checks the
+## result while the program compiles, and `bindCircuit` gives the wires of the
+## same constant to live Chronos drivers on one `FsmScheduler`. So what runs is
+## what was verified. `startCircuit` and `closeCircuit` take the same drivers.
 
 import fefsm, fefsm/fsm_composition, fefsm/fsm_driver
 
@@ -28,71 +31,57 @@ machine worker:
   triggers Ready, Req
   triggers Busy, Complete
 
-let circuit = FsmCircuit(
-  names: @["client", "worker"],
-  parts: @[toModel(client), toModel(worker)],
-  wires: @[
-    FsmWire(
-      fromPart: 0,
-      effect: effectIndex(client, ClientEffect.SendReq),
-      toPart: 1,
-      trigger: triggerIndex(worker, WorkerTrigger.Req),
-    ),
-    FsmWire(
-      fromPart: 1,
-      effect: effectIndex(worker, WorkerEffect.SendReply),
-      toPart: 0,
-      trigger: triggerIndex(client, ClientTrigger.Reply),
-    ),
-  ],
-)
+const circuit = block:
+  var net = initCircuit()
+  net.addPart("client", client)
+  net.addPart("worker", worker)
+  net.addWire("client", client, ClientEffect.SendReq, "worker", worker, WorkerTrigger.Req)
+  net.addWire("worker", worker, WorkerEffect.SendReply, "client", client, ClientTrigger.Reply)
+  net
+
+# A circuit with a deadlock, a lost message or an endless cascade does not compile.
+static:
+  let report = verify(compose(circuit))
+  doAssert report.ok, $report
 
 type
   System = ref object
     cached: bool
     log: seq[string]
-    sendToWorker: proc(t: WorkerTrigger) {.gcsafe, raises: [].}
-    sendToClient: proc(t: ClientTrigger) {.gcsafe, raises: [].}
 
 drive client(s: System):
-  effect SendReq:
-    s.log.add("client.SendReq")
-    s.sendToWorker(WorkerTrigger.Req)
+  effect SendReq = s.log.add("client.SendReq")
   effect RecordReply = s.log.add("client.RecordReply")
 
 drive worker(s: System):
   guard Cached = s.cached
   effect StartWork = s.log.add("worker.StartWork")
-  effect SendReply:
-    s.log.add("worker.SendReply")
-    s.sendToClient(ClientTrigger.Reply)
+  effect SendReply = s.log.add("worker.SendReply")
+  activity Busy:
+    await sleepAsync(1.milliseconds) # The work that a cached answer saves.
+    return Complete
 
-proc runLive(cached: bool): seq[string] =
+proc runLive(cached: bool): Future[seq[string]] {.async.} =
   let sched = FsmScheduler.new()
   let sys = System(cached: cached)
   let dc = newClient(sys, sched)
   let dw = newWorker(sys, sched)
-  sys.sendToWorker = proc(t: WorkerTrigger) {.gcsafe, raises: [].} = dw.post(t)
-  sys.sendToClient = proc(t: ClientTrigger) {.gcsafe, raises: [].} = dc.post(t)
+  # Adds the wires of the circuit, after it has checked that each driver runs the
+  # machine of its part.
+  let drivers = (client: dc, worker: dw)
+  circuit.bindCircuit(drivers)
+  startCircuit(drivers) # All starts in one cascade, as `compose` computes them.
 
-  sched.cascade:
-    dc.start()
-    dw.start()
-
-  dc.post(ClientTrigger.Submit)
-  if not cached:
-    doAssert dc.state == ClientState.Waiting and dw.state == WorkerState.Busy
-    dw.post(WorkerTrigger.Complete)
-  doAssert dc.isFinal and dw.isFinal
+  dc.post(Submit)
+  await dc.waitFinal()
+  doAssert dw.isFinal and sched.livelocks == 0
+  await closeCircuit(drivers) # Takes the wires off, so nothing holds a driver.
   sys.log
 
 when isMainModule:
-  let product = compose(circuit)
-  doAssert product.findings.len == 0
-  doAssert verify(toModel(product)).len == 0
   echo "-- composed product"
-  echo product
+  echo compose(circuit)
   echo "-- live cascade (cached = true)"
-  echo runLive(cached = true)
+  echo waitFor runLive(cached = true)
   echo "-- live cascade (cached = false)"
-  echo runLive(cached = false)
+  echo waitFor runLive(cached = false)
