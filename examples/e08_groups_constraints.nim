@@ -34,7 +34,7 @@ machine checkout:
   triggers Active, {Refresh, Pay}
   triggers Reauth, Verified
 
-type Checkout = object ## Stack-allocated value context (no heap allocation).
+type Checkout = object ## Value context on the stack (only `tier` and `log` use the heap).
   state: CheckoutState
   tier: string
   vip: bool

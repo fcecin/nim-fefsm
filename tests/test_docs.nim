@@ -47,8 +47,10 @@ proc codeBlocks(): seq[CodeBlock] =
     result.add((page[open .. tagEnd], unescaped(page[textStart ..< textEnd])))
     at = preEnd
 
-proc outputBlocks(): seq[CodeBlock] =
-  ## The tag and the text of each `<div class="output">` of the page.
+type OutputBlock = tuple[tag, caption, text: string]
+
+proc outputBlocks(): seq[OutputBlock] =
+  ## The tag, caption, and text of each `<div class="output">` of the page.
   var at = 0
   while true:
     let open = page.find("<div class=\"output\"", at)
@@ -61,7 +63,9 @@ proc outputBlocks(): seq[CodeBlock] =
     doAssert pre > tagEnd and stop > pre and stop < divEnd,
       "the output block at the character " & $open & " of the page has no <pre>"
     let start = pre + "<pre>".len
-    result.add((page[open .. tagEnd], unescaped(page[start ..< stop])))
+    result.add(
+      (page[open .. tagEnd], page[tagEnd + 1 ..< pre], unescaped(page[start ..< stop]))
+    )
     at = stop
 
 func holdsLines(source, text: string): bool =
@@ -161,7 +165,7 @@ suite "The site":
     check:
       blocks.len > 0
       blocks.len == page.count("<pre>")
-    for (tag, text) in blocks:
+    for (tag, caption, text) in blocks:
       let name = tag.attribute("data-output")
       checkpoint(name & ": " & text)
       let path = root / "examples" / "expected" / name & ".txt"
@@ -171,8 +175,6 @@ suite "The site":
       if fileExists(path):
         check readFile(path).holdsLines(text)
       # A caption that names a file names the example of the block.
-      let caption =
-        page[page.find(tag) + tag.len ..< page.find("<pre>", page.find(tag))]
       if "examples/" in caption:
         check ("examples/" & name & ".nim") in caption
 
@@ -225,6 +227,10 @@ suite "The site":
       false
     for (module, sym) in [
       ("fsm_driver", "FsmDriverPhase"),
+      ("fsm_driver", "FsmSharedMachine"),
+      ("fsm_driver", "newFsmSharedMachine"),
+      ("fsm_driver", "FsmVerifiedCircuit"),
+      ("fsm_driver", "FsmLiveCircuit"),
       ("fsm_driver", "start"),
       ("fsm_driver", "pause"),
       ("fsm_driver", "pauseAt"),
@@ -233,37 +239,196 @@ suite "The site":
       ("fsm_driver", "phase"),
       ("fsm_driver", "afterGroup"),
       ("fsm_driver", "bindCircuit"),
+      ("fsm_driver", "unhandledEvents"),
+      ("fsm_driver", "skippedActivities"),
       ("fsm_driver", "FsmScheduler"),
       ("fsm_driver", "cascade"),
       ("fsm_driver", "limit"),
       ("fsm_driver", "limit="),
       ("fsm_driver", "FsmLivelock"),
+      ("fsm_composition", "FsmMaxProductTransitions"),
       ("fsm_composition", "initCircuit"),
       ("fsm_composition", "compose"),
+      ("fsm_composition", "verified"),
+      ("fsm_composition", "verifyCircuit"),
       ("fsm_coverage", "initCoverage"),
       ("fsm_coverage", "totalTransitions"),
-      ("fsm_coverage", "hitCount"),
-      ("fsm_coverage", "missedCount"),
+      ("fsm_coverage", "FsmCoverageReport"),
+      ("fsm_coverage", "report"),
       ("fsm_coverage", "summary"),
+      ("fsm_core", "FsmMaxSatNodes"),
+      ("fsm_core", "`==`"),
       ("fsm_erasure", "validateModel"),
+      ("fsm_erasure", "SatOutcome"),
+      ("fsm_erasure", "`==`"),
+      ("fsm_verification", "FsmMaxReportHops"),
+      ("fsm_uml", "FsmArrowLabel"),
+      ("fsm_uml", "FsmArrowSource"),
       ("fsm_uml", "`/`"),
       ("fsm_uml", "groupEntry"),
       ("fsm_uml", "useNotation"),
     ]:
       checkpoint(module & "." & sym)
       check hasSym(module, sym)
-    # What the driver module uses inside, and the names before 2.0.0.
+    # What the driver module uses inside, and names removed in 2.0.0 / 3.0.0.
     check not api.hasKey("fsm_scheduler")
     for sym in ["stop", "stopAt", "beginStop", "pruneEnding", "setLimit", "afterRegion",
-        "atRegion", "drain", "postStart", "abortGen", "newFsmScheduler"]:
+        "atRegion", "drain", "postStart", "abortGen", "newFsmScheduler", "startCircuit",
+        "closeCircuit"]:
       checkpoint(sym)
       check not hasSym("fsm_driver", sym)
+    for (module, sym) in [
+      ("fsm_core", "FsmSharedMachine"),
+      ("fsm_core", "transition"),
+      ("fsm_uml", "buildVerified"),
+      ("fsm_verification", "targets"),
+      ("fsm_verification", "fixedTarget"),
+      ("fsm_coverage", "hitCount"),
+      ("fsm_coverage", "missedCount"),
+      ("fsm_composition", "traps"),
+      ("fsm_composition", "deadEnds"),
+      ("fsm_composition", "FsmProductLayout"),
+      ("fsm_composition", "makeVerifiedCircuit"),
+      ("fsm_erasure", "guardLimitProblem"),
+    ]:
+      checkpoint("removed " & module & "." & sym)
+      check not hasSym(module, sym)
+    check "proves strict equivalence against a 4-machine decomposition" notin page
     # Internal macro helpers and ARC/ORC hooks must never appear in API docs.
     for module, info in api:
       for entry in info["entries"]:
-        let nm = entry["name"].getStr()
+        let nm = entry["name"].getStr().strip(chars = {'`'})
         checkpoint(module & "." & nm)
         check:
           not nm.startsWith("fefsm")
-          not nm.startsWith("=")
-          not nm.startsWith("`=")
+          nm == "==" or not nm.startsWith("=")
+
+  test "the equivalence lab shows the bool that equivalent returns (C02-01)":
+    let site = readFile(root / "docs" / "assets" / "site.js")
+    check:
+      "equivalent(turnstile, ${activeVar}) -> none" notin site
+      "equivalent(turnstile, ${activeVar}) -> counterexample" notin site
+      "equivalent(turnstile, ${activeVar}) -> true" in site
+      "equivalent(turnstile, ${activeVar}) -> false" in site
+
+  test "the grouping lab opens on an arrow with a set of sources (C02-02)":
+    let picks = names("data-pick")
+    check picks.len == 1
+    let source = readFile(root / "docs" / "gen" / "gequiv.nim").splitLines()
+    check source[parseInt(picks[0]) - 1].strip().startsWith("{")
+
+  test "the handoff text says that only the activity waits, not the visit (L3C-01)":
+    check:
+      "await teardown before starting visit" notin page
+      "Visits ending while still waiting on handoff increment" notin page
+      "only the activity of <code>#N+1</code> waits for the teardown" in page
+
+  test "the page has accurate lifecycle-effect, bindCircuit, and notation text (L4C-03, L4C-04)":
+    check:
+      "inside a lifecycle effect is a compile-time error.</td>" notin page
+      "statically forbidden from reading event payloads" notin page
+      "in a <code>static:</code> block if you like, and <code>bindCircuit</code>" notin page
+      "Manual enum declaration with <code>notation</code>" notin page
+
+  test "the config diff excerpt, driver phase table, and Node.js 22 audit guard are accurate (L5C-01..03)":
+    let output =
+      readFile(root / "examples" / "expected" / "e03_config.txt").replace("\r\n", "\n")
+    const head = "-- diff from plain fetch\n"
+    let first = output.find(head) + head.len
+    let wanted = output[first ..< output.find("\n-- ", first)]
+    var count = 0
+    for (tag, _, text) in outputBlocks():
+      if tag.attribute("data-output") == "e03_config":
+        inc count
+        check text.replace("\r\n", "\n") == wanted
+    let audit = readFile(root / "docs" / "gen" / "widths.mjs")
+    let readme = readFile(root / "README.md")
+    check:
+      wanted.startsWith("+ triggers Cache, {Hit, Miss}\n")
+      count == 1
+      "changes nothing (its event goes to <code>onDrop</code>)" notin page
+      "<code>start(ev)</code> and <code>resume(ev)</code> deliver the event as <code>post</code> does" in page
+      "new WebSocket(" in audit
+      "typeof WebSocket === \"undefined\"" in audit
+      "Node.js 22 or later" in readme
+
+  test "the page has accurate benchmark subtraction, parity vs layout counts, and Pillar II link (L6C-03..05)":
+    check:
+      "with harness overhead subtracted" notin page
+      "common loop/closure overhead subtracted):" notin page
+      "<code>bench_step</code> subtracts the overhead of its harness" in page
+      "The first four rows have the common loop/closure overhead subtracted" in page
+      "empty body" notin readFile(root / "benchmarks" / "bench_driver.nim")
+      "6,700+ Nim↔JS simulator parity" notin page
+      "counts.layouts" in readFile(root / "docs" / "gen" / "check.mjs")
+      "Layer II" notin page
+      "Pillar II: Drivers &amp; Chronos Runtime" in page
+
+  test "the benchmark table names what each benchmark measures (L7C-01)":
+    check:
+      "compose+verify (" in readFile(root / "benchmarks" / "bench_analysis.nim")
+      "<code>compare</code> / <code>compose</code></td>" notin page
+      "<code>compare</code> / <code>compose</code> + <code>verify</code></td>" in page
+      "random (65,536 steps)" notin page
+      "random (65,536 inputs)" in page
+      "<td>6 allocs;" notin page
+      "<td>6 allocs with 0 timers;" in page
+
+  test "driver API docs state 3.0.0 cascade, open-visit timer, and guard-constraint rules (L8B-03, L8C-01, L8C-02)":
+    let readme = readFile(root / "README.md")
+    check "only on an unverified machine or runtime guard mismatch" in readme
+    for file in ["fefsm/fsm_driver.nim", "docs/assets/data.js"]:
+      checkpoint(file)
+      let text = readFile(root / file)
+      check:
+        "an exception leaves" notin text
+        "or an exception in" notin text
+        "possible only on a machine that" notin text
+        "guards break a constraint in a build that does not check it" in text
+        "a visit that is already open at the time of the call does not get it" in text
+
+  test "the page limits the runtime constraint check to evaluated guards (L10C-01)":
+    check:
+      "obeys every declared guard constraint" notin page
+      "a guard that the step does not ask is not checked" in page
+
+  test "the page states plain value driver contexts and the constraint-check allocation exception (L11C-01, L11C-03)":
+    check:
+      "a reference/handle context (not <code>var</code>)" notin page
+      "a <code>ref object</code>, or a plain value that the driver copies" in page
+      "zero heap allocations in release builds, and" notin page
+      "heap memory in release builds (verified" notin page
+      "in release builds.</li>" notin page
+      page.count("in release builds without <code>-d:fefsmCheckConstraints</code>") == 3
+
+  test "the audit filters the API reference by a signature present in 3.0.0 (L12C-01)":
+    let audit = readFile(root / "docs" / "gen" / "widths.mjs")
+    const key = "apiFilter.value = \""
+    let found = audit.find(key)
+    check found >= 0
+    let start = found + key.len
+    let query = audit[start ..< audit.find('"', start)].toLowerAscii()
+    var matches = 0
+    for _, info in data()["api"]:
+      for entry in info["entries"]:
+        let code = entry["code"].getStr().splitWhitespace().join(" ").replace("[ ", "[")
+        if query in code.toLowerAscii():
+          inc matches
+    check:
+      query.len > 0
+      matches > 0
+
+  test "the delivery page names the effect that the strict proof hides (L15C-01)":
+    check:
+      "strictly equivalent to the reference machine, and" notin page
+      "once a name view hides its own <code>MarkAdmitted</code> effect" in page
+
+  test "the page says that its Mermaid exports leave out ambient arrows (L16C-01)":
+    let full = data()["machines"]["fetch-full"]
+    const hidden = "  Backoff --> Cache : Start\n"
+    check:
+      "m.mermaidNoAmbient" in readFile(root / "docs" / "assets" / "site.js")
+      hidden in full["mermaid"].getStr()
+      hidden notin full["mermaidNoAmbient"].getStr()
+      "<code>toMermaid(showAmbient = false)</code>, which leaves out the ambient" in page
+      "export in Mermaid with <code>showAmbient = false</code>" in page

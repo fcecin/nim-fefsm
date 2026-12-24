@@ -137,3 +137,92 @@ suite "Package":
       "\\\\srv\\share\\b.nim(3, 1) Error: trailing failure\n"
     check firstError(uncOut) ==
       "\\\\srv\\share\\a.nim(2, 1) Error: unc failure"
+
+  test "the delivery benchmark takes its trigger from the precomputed random input":
+    let bench = readFile(root / "benchmarks" / "bench_step.nim")
+    check:
+      "ts[i mod ts.len]" notin bench
+      "delivTable[c.state][inp.pick and 63]" in bench
+      "timeDelivery(doStep: bool)" notin bench
+      "timeWide(trig: WideTrigger, doStep: bool)" notin bench
+
+  test "the driver benchmark does not claim to exercise settle deduplication (L12C-02)":
+    let bench = readFile(root / "benchmarks" / "bench_driver.nim")
+    check "demonstrating per-driver settle deduplication" notin bench
+
+  test "the 3.0.0 migration notes show silent runtime changes accurately (L3C-04, L4C-01, L4C-02, L4C-05)":
+    let log = readFile(root / "CHANGELOG.md")
+    let arch = readFile(root / "ARCHITECTURE.md").replace("\r\n", "\n").replace("\n", " ")
+    check:
+      "share a constrained guard name" notin log
+      "| **a bare `return` in a `cascade` block** |" in log
+      "| **`withoutParts()` with colliding used guards or same-step effects** |" in log
+      "| **`verify` / `compose` / `compare` hitting guard, SAT, or branch limits** |" in log
+      "`compose` still raises for a part whose guard constraints alone exceed" in log
+      "both engines enforce the same contiguous 0-based enum contract" notin arch
+
+  test "the 3.0.0 notes tell that a second module cannot bind the same types (L23C-02)":
+    let log = readFile(root / "CHANGELOG.md").replace("\r\n", "\n")
+    let notes = log[log.find("\n## 3.0.0 ") ..< log.find("\n## 2.0.0 ")]
+    check:
+      "reject cross-module duplicate bindings" in readFile(root / "README.md")
+      # One time in the breaking changes, and one time in the migration table.
+      notes.count("`hooks external` in `drive`") == 2
+
+  test "ARCHITECTURE names the reference cycles of one driver (L24C-01)":
+    let arch = readFile(root / "ARCHITECTURE.md").replace("\r\n", "\n").replace("\n", " ")
+    check:
+      "a single driver never forms" notin arch
+      "An open `pauseAt` or `waitFinal` is a reference cycle of one driver" in arch
+      "with an open `pauseAt` or `waitFinal`" in readFile(root / "README.md")
+
+  test "the 3.0.0 notes tell which fields and helpers are gone (L24C-02)":
+    let log = readFile(root / "CHANGELOG.md").replace("\r\n", "\n")
+    let notes = log[log.find("\n## 3.0.0 ") ..< log.find("\n## 2.0.0 ")]
+    let erasure = readFile(root / "fefsm" / "fsm_erasure.nim")
+    let comp = readFile(root / "fefsm" / "fsm_composition.nim")
+    let equiv = readFile(root / "fefsm" / "fsm_equivalence.nim")
+    for field in ["partsStepped", "triggerPart", "guardPart"]:
+      checkpoint(field)
+      check:
+        field notin erasure
+        field notin comp
+        notes.count("`" & field & "`") >= 2
+    check:
+      "sameNames" notin equiv
+      notes.count("`sameNames()`") == 2
+      "part provenance" notin readFile(root / "fefsm" / "fsm_render.nim")
+
+  test "each private module opens with its invariants (L6C-06)":
+    for kind, path in walkDir(root / "fefsm" / "private"):
+      if kind == pcFile and path.endsWith(".nim"):
+        checkpoint(path)
+        var head: seq[string]
+        for line in readFile(path).splitLines():
+          if not line.startsWith("##"):
+            break
+          head.add(line)
+        check "## Invariants:" in head
+
+  test "the lint job builds the API docs of each public module (L10C-02)":
+    let ci = readFile(root / ".github" / "workflows" / "ci.yml").replace("\r\n", "\n")
+    let start = ci.find("- name: Build the API docs with no broken link")
+    check start >= 0
+    let stop = ci.find("\n\n", start)
+    let step = if stop >= 0: ci[start ..< stop] else: ci[start ..^ 1]
+    for kind, path in walkDir(root / "fefsm"):
+      if kind == pcFile and path.endsWith(".nim"):
+        let module = "fefsm/" & path.extractFilename
+        checkpoint(module)
+        check "fefsm/*.nim" in step or module in step
+
+  test "the contributor texts state when a defect keeps a cascade batch (L11C-02)":
+    let arch = readFile(root / "ARCHITECTURE.md").replace("\r\n", "\n").replace("\n", " ")
+    let scheduler = readFile(root / "fefsm" / "private" / "scheduler.nim")
+      .replace("\r\n", "\n")
+      .replace("\n##   ", " ")
+    check:
+      "in which case the outermost `cancelHold` discards" notin arch
+      "Inside a running job (`busy`) it keeps the batch" in arch
+      "in which case `cancelHold` drops the batch" notin scheduler
+      "inside a running job it keeps the batch" in scheduler

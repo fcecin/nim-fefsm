@@ -6,6 +6,7 @@
 
 import std/[random, sequtils, sets, strutils, tables, unittest]
 import fefsm, fefsm/[fsm_composition, fsm_driver, fsm_erasure]
+import fefsm/private/layout
 
 type
   AS = enum a0, a1, a2, a3
@@ -225,13 +226,11 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
       # Spot-check that verify(toModel(product)) runs cleanly without crashing on
       # arbitrary composed products with constraints and nested groups.
       let pModel = toModel(product)
-      let mf = verify(pModel)
-      if product.finals.len > 0 and product.traps().len == 0:
-        for f in mf:
-          doAssert f.kind != FsmFindingKind.Trap
+      discard verify(pModel)
       inc result.modelVerified
 
     inc result.circuits
+    let prodLayout = layoutOf(circuit.parts, circuit.occurrences)
     let validFacts = @[
       validGuardAssignments(circuit.parts[0]),
       validGuardAssignments(circuit.parts[1]),
@@ -239,7 +238,7 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
     ]
     let sched = FsmScheduler.new()
     let oracle = Oracle(
-      layout: product.layout,
+      layout: prodLayout,
       facts: @[
         @[initHashSet[int](), initHashSet[int]()],
         @[initHashSet[int](), initHashSet[int]()],
@@ -249,7 +248,33 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
     let da = newFsmDriver(ma, CtxA(oracle: oracle), AT, sched)
     let db = newFsmDriver(mb, CtxB(oracle: oracle), BT, sched)
     let dc = newFsmDriver(mc, CtxC(oracle: oracle), CT, sched)
-    circuit.bindCircuit((a: da, b: db, c: dc))
+    let cleanCircuit = product.findings.len == 0 and verify(toModel(product)).len == 0
+    if cleanCircuit:
+      let verifiedNet = verifyCircuit(circuit)
+      let live = verifiedNet.bindCircuit((a: da, b: db, c: dc))
+      live.start()
+    else:
+      for w in circuit.wires:
+        case w.fromPart
+        of 0:
+          case w.toPart
+          of 0: da.wire(AE(w.effect), da, AT(w.trigger))
+          of 1: da.wire(AE(w.effect), db, BT(w.trigger))
+          of 2: da.wire(AE(w.effect), dc, CT(w.trigger))
+          else: discard
+        of 1:
+          case w.toPart
+          of 0: db.wire(BE(w.effect), da, AT(w.trigger))
+          of 1: db.wire(BE(w.effect), db, BT(w.trigger))
+          of 2: db.wire(BE(w.effect), dc, CT(w.trigger))
+          else: discard
+        of 2:
+          case w.toPart
+          of 0: dc.wire(CE(w.effect), da, AT(w.trigger))
+          of 1: dc.wire(CE(w.effect), db, BT(w.trigger))
+          of 2: dc.wire(CE(w.effect), dc, CT(w.trigger))
+          else: discard
+        else: discard
     defer:
       waitFor da.close()
       waitFor db.close()
@@ -268,10 +293,11 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
         inc oracle.counts[2]
         oracle.asked[2] = false
 
-    sched.cascade:
-      da.start()
-      db.start()
-      dc.start()
+    if not cleanCircuit:
+      sched.cascade do ():
+        da.start()
+        db.start()
+        dc.start()
 
     var pState = product.initial
     var expectedStart: HashSet[int]
@@ -287,7 +313,7 @@ proc runDifferential(): tuple[circuits, cascades, modelVerified: int] =
       if ext.len == 0:
         break
       let trigId = ext[rng.rand(ext.high)]
-      let (partIdx, localTrig) = product.layout.splitTrigger(trigId)
+      let (partIdx, localTrig) = prodLayout.splitTrigger(trigId)
       oracle.counts = [0, 0, 0]
       oracle.asked = [false, false, false]
       oracle.effects.clear()
@@ -372,6 +398,7 @@ suite "Live circuit binding":
   test "start and nested lifecycle effects keep multiplicity and FIFO fan-out":
     proc run() =
       let net = orderedNet()
+      let verifiedNet = verifyCircuit(net)
       let product = compose(net)
       check product.findings.len == 0
       let trace = Trace()
@@ -382,11 +409,8 @@ suite "Live circuit binding":
       c.onStep = proc(event: ListenerTrigger,
           fired: FsmFiredTransition[ListenerState, ListenerTrigger, FsmNoGuard, FsmNoEffect]) =
         trace.log.add($event)
-      net.bindCircuit((source: a, middle: b, sink: c))
-      s.cascade:
-        a.start()
-        b.start()
-        c.start()
+      let live = verifiedNet.bindCircuit((source: a, middle: b, sink: c))
+      live.start()
       check trace.log == @[
         "Pulse", "OuterIn", "InnerIn", "Pulse", "StateIn",
         "Forward", "Direct", "Forward", "Forward", "Forward", "Direct", "Forward",
@@ -401,106 +425,122 @@ suite "Live circuit binding":
         "Relayed", "Relayed"]
       let target = productStep(product, product.initial, ord(Skip), initHashSet[int]()).target
       check @[ord(a.state), ord(b.state), ord(c.state)] == product.partStates[target]
-      waitFor a.close()
-      waitFor b.close()
-      waitFor c.close()
+      waitFor live.close()
     run()
 
   test "each refused binding names the part and the reason":
-    let net = orderedNet()
-    let trace = Trace()
-    let s = FsmScheduler.new()
-    let a = newFsmDriver(sender, trace, SenderTrigger, s)
-    let b = newFsmDriver(relay, trace, RelayTrigger, s)
-    let c = newFsmDriver(listener, trace, ListenerTrigger, s)
-    let payload = newFsmDriver(listener, trace, Letter, s)
-    template refusal(body: untyped): string =
-      var message = ""
-      try:
-        body
-      except AssertionDefect as e:
-        message = e.msg
-      message
-    let absent: typeof(c) = nil
-    check:
-      "`relay` where the circuit has the part `middle`" in
-        refusal(net.bindCircuit((source: a, relay: b, sink: c)))
-      "`extra` where the circuit has no part" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: c, extra: c)))
-      "got 2 drivers for 3 parts" in refusal(net.bindCircuit((source: a, middle: b)))
-      "the part `sink` is nil" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: absent)))
-      "`sink` takes payload events" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: payload)))
-    var twins = initCircuit()
-    twins.addPart("one", relay)
-    twins.addPart("two", relay)
-    check "`two` is the driver of another part too" in
-      refusal(twins.bindCircuit((one: b, two: b)))
-    # A driver that cannot run the circuit from its beginning.
-    waitFor c.close()
-    let begun = newFsmDriver(listener, trace, ListenerTrigger, s)
-    begun.start()
-    let saved = newFsmDriver(listener, trace, ListenerTrigger, s).restore(Ready)
-    let queued = newFsmDriver(listener, trace, ListenerTrigger, s)
-    check:
-      "the part `sink` is closed" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: c)))
-      "the part `sink` has begun; bind the circuit before `start` and `restore`" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
-      "the part `sink` has begun" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: saved)))
-    s.cascade:
-      queued.start()
+    proc run() =
+      let net = verifyCircuit(orderedNet())
+      let trace = Trace()
+      let s = FsmScheduler.new()
+      let a = newFsmDriver(sender, trace, SenderTrigger, s)
+      let b = newFsmDriver(relay, trace, RelayTrigger, s)
+      let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+      let payload = newFsmDriver(listener, trace, Letter, s)
+      template refusal(body: untyped): string =
+        block:
+          var message = ""
+          try:
+            discard body
+          except AssertionDefect as e:
+            message.add(e.msg)
+          message
+      let absent: typeof(c) = nil
+      check:
+        "requires a verified circuit" in
+          refusal(FsmVerifiedCircuit().bindCircuit((source: a, middle: b, sink: c)))
+        "`relay` where the circuit has the part `middle`" in
+          refusal(net.bindCircuit((source: a, relay: b, sink: c)))
+        "`extra` where the circuit has no part" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: c, extra: c)))
+        "got 2 drivers for 3 parts" in refusal(net.bindCircuit((source: a, middle: b)))
+        "the part `sink` is nil" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: absent)))
+        "`sink` takes payload events" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: payload)))
+      var twins = initCircuit()
+      twins.addPart("one", relay)
+      twins.addPart("two", relay)
+      let verifiedTwins = verifyCircuit(twins)
+      check "`two` is the driver of another part too" in
+        refusal(verifiedTwins.bindCircuit((one: b, two: b)))
+      # A timer emitting a wired trigger on a closed circuit is refused at bind time.
+      let timedSink = newFsmDriver(listener, trace, ListenerTrigger, s)
+      timedSink.after(Ready, 1.seconds, Direct)
+      check "timer emitting wired trigger `Direct` on a closed circuit" in
+        refusal(net.bindCircuit((source: a, middle: b, sink: timedSink)))
+      waitFor timedSink.close()
+      # A driver that cannot run the circuit from its beginning.
+      waitFor c.close()
+      let begun = newFsmDriver(listener, trace, ListenerTrigger, s)
+      begun.start()
+      let saved = newFsmDriver(listener, trace, ListenerTrigger, s).restore(Ready)
+      let queued = newFsmDriver(listener, trace, ListenerTrigger, s)
+      check:
+        "the part `sink` is closed" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: c)))
+        "the part `sink` has begun; bind the circuit before `start` and `restore`" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
+        "the part `sink` has begun" in
+          refusal(net.bindCircuit((source: a, middle: b, sink: saved)))
+      var queuedErr = ""
+      s.cascade do ():
+        queued.start()
+        queuedErr = refusal(net.bindCircuit((source: a, middle: b, sink: queued)))
+      check "the part `sink` has begun" in queuedErr
+      waitFor begun.pause()
       check "the part `sink` has begun" in
-        refusal(net.bindCircuit((source: a, middle: b, sink: queued)))
-    waitFor begun.pause()
-    check "the part `sink` has begun" in
-      refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
-    # No refusal left a wire behind.
-    s.cascade:
-      a.start()
-      b.start()
-    check "Forward" notin trace.log
-    for d in [begun, saved, queued]:
-      waitFor d.close()
-    waitFor a.close()
-    waitFor b.close()
-    waitFor payload.close()
+        refusal(net.bindCircuit((source: a, middle: b, sink: begun)))
+      # No refusal left a wire behind.
+      s.cascade do ():
+        a.start()
+        b.start()
+      check "Forward" notin trace.log
+      for d in [begun, saved, queued]:
+        waitFor d.close()
+      waitFor a.close()
+      waitFor b.close()
+      waitFor payload.close()
+    run()
 
-  test "a driver is bound one time, and each wire is there one time":
-    let net = orderedNet()
+  test "a driver is bound one time, restore after bind resumes in live.start, and closed timers are rejected":
+    let net = verifyCircuit(orderedNet())
     let trace = Trace()
     let s = FsmScheduler.new()
     let a = newFsmDriver(sender, trace, SenderTrigger, s)
     let b = newFsmDriver(relay, trace, RelayTrigger, s)
     let c = newFsmDriver(listener, trace, ListenerTrigger, s)
     let fresh = newFsmDriver(sender, trace, SenderTrigger, s)
-    net.bindCircuit((source: a, middle: b, sink: c))
+    let live = net.bindCircuit((source: a, middle: b, sink: c))
     for source in [a, fresh]:
       var message = ""
       try:
-        net.bindCircuit((source: source, middle: b, sink: c))
+        discard net.bindCircuit((source: source, middle: b, sink: c))
       except AssertionDefect as e:
         message = e.msg
       let part = if source == a: "source" else: "middle"
       check ("the part `" & part & "` is bound to a circuit already") in message
-    # The refused bindings did not count for `fresh`, and `restore` comes after.
-    let single = block:
+    # Adding a timer for a wired trigger after binding a closed circuit raises.
+    expect AssertionDefect:
+      c.after(Ready, 1.seconds, Direct)
+    # The refused bindings did not count for `fresh`, and `restore` after bind resumes in `live.start()`.
+    let single = verifyCircuit(block:
       var net = initCircuit()
       net.addPart("source", sender)
       net
-    single.bindCircuit((source: fresh))
+    )
+    let singleLive = single.bindCircuit((source: fresh))
     discard fresh.restore(Middle)
-    s.cascade:
-      a.start()
-      b.start()
-      c.start()
+    singleLive.start()
+    check fresh.isRunning and fresh.state == Middle
+    waitFor singleLive.pause()
+    check fresh.isPaused
+    singleLive.resume()
+    check fresh.isRunning
+    live.start()
     check trace.log.count("Forward") == 5
-    for d in [a, fresh]:
-      waitFor d.close()
-    waitFor b.close()
-    waitFor c.close()
+    waitFor singleLive.close()
+    waitFor live.close()
 
   test "a machine that is declared on other lines is the same machine":
     # The same two rows as `relay`, in other places, and one with another row.
@@ -521,36 +561,34 @@ suite "Live circuit binding":
     let b = newFsmDriver(elsewhere, trace, RelayTrigger, s)
     let wrong = newFsmDriver(other, trace, RelayTrigger, s)
     let c = newFsmDriver(listener, trace, ListenerTrigger, s)
+    let net = verifyCircuit(orderedNet())
     expect AssertionDefect:
-      orderedNet().bindCircuit((source: a, middle: wrong, sink: c))
-    orderedNet().bindCircuit((source: a, middle: b, sink: c))
-    s.cascade:
-      a.start()
-      b.start()
-      c.start()
+      discard net.bindCircuit((source: a, middle: wrong, sink: c))
+    let live = net.bindCircuit((source: a, middle: b, sink: c))
+    live.start()
     check trace.log.count("Forward") == 5
-    waitFor a.close()
-    waitFor b.close()
-    waitFor c.close()
+    waitFor live.close()
     waitFor wrong.close()
 
   test "a mismatched machine or scheduler rejects the whole binding":
-    let net = orderedNet()
-    let trace = Trace()
-    let s = FsmScheduler.new()
-    let a = newFsmDriver(sender, trace, SenderTrigger, s)
-    let b = newFsmDriver(relay, trace, RelayTrigger, s)
-    var changed = listener
-    changed.final = {ListenerState.Ready}
-    let wrong = newFsmDriver(changed, trace, ListenerTrigger, s)
-    let separate = newFsmDriver(listener, trace, ListenerTrigger)
-    expect AssertionDefect:
-      net.bindCircuit((source: a, middle: b, sink: wrong))
-    expect AssertionDefect:
-      net.bindCircuit((source: a, middle: b, sink: separate))
-    s.cascade:
-      a.start()
-      b.start()
-    check "Forward" notin trace.log
-    waitFor a.close()
-    waitFor b.close()
+    proc run() =
+      let net = verifyCircuit(orderedNet())
+      let trace = Trace()
+      let s = FsmScheduler.new()
+      let a = newFsmDriver(sender, trace, SenderTrigger, s)
+      let b = newFsmDriver(relay, trace, RelayTrigger, s)
+      var changed = listener
+      changed.final = {ListenerState.Ready}
+      let wrong = newFsmDriver(changed, trace, ListenerTrigger, s)
+      let separate = newFsmDriver(listener, trace, ListenerTrigger)
+      expect AssertionDefect:
+        discard net.bindCircuit((source: a, middle: b, sink: wrong))
+      expect AssertionDefect:
+        discard net.bindCircuit((source: a, middle: b, sink: separate))
+      s.cascade do ():
+        a.start()
+        b.start()
+      check "Forward" notin trace.log
+      waitFor a.close()
+      waitFor b.close()
+    run()

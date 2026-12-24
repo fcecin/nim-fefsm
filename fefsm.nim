@@ -16,8 +16,8 @@
 ##   compute their product and cross-machine diagnostics.
 ## * Import `fefsm/fsm_driver` to run machines asynchronously with `chronos`: the
 ##   `drive` macro, activities, timers, the lifecycle of a driver, and the
-##   `FsmScheduler` that drivers share. `bindCircuit` runs a circuit that `compose`
-##   has verified.
+##   `FsmScheduler` that drivers share. `bindCircuit` runs a circuit that
+##   `verified(net)` or `verifyCircuit(net)` has checked.
 
 import
   fefsm/[

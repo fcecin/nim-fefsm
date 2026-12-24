@@ -225,8 +225,15 @@ const probe = `(async () => {
     }
     if (apiFilter) {
       hit.apiFilter++;
-      apiFilter.value = "Option[string]";
+      // The signature of path has a line break after "Option[", verifying
+      // line-break-insensitive signature filtering against a real 3.0.0 return type.
+      const total = active.querySelectorAll(".api-entry").length;
+      apiFilter.value = "Option[seq[FsmPathHop";
       apiFilter.dispatchEvent(new Event("input"));
+      const kept = active.querySelectorAll(".api-entry").length;
+      if (kept === 0 || kept >= total) {
+        problems.add("reference: the filter " + apiFilter.value + " kept " + kept + " of " + total + " symbols");
+      }
       runChecks("api-filter");
       apiFilter.value = "";
       apiFilter.dispatchEvent(new Event("input"));
@@ -268,6 +275,13 @@ const probe = `(async () => {
     problems.add("skip-link reset current page away from #drivers");
   }
 
+  // Each button of the top bar needs a name, also where the CSS hides its text.
+  for (const b of document.querySelectorAll(".topbar button")) {
+    if (!b.getAttribute("aria-label") && !b.innerText.trim()) {
+      problems.add("top bar button has no name: #" + b.id);
+    }
+  }
+
   document.getElementById("search-open")?.click();
   const cmdInput = document.getElementById("cmd-input");
   if (!cmdInput || document.getElementById("cmd-modal").hidden) {
@@ -286,6 +300,20 @@ const probe = `(async () => {
     }
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   }
+
+  // The rail button must announce what the page shows, at each audited width.
+  const railShown = () => getComputedStyle(document.querySelector(".rail")).display !== "none";
+  const checkRailState = (when) => {
+    const said = document.getElementById("rail-toggle").getAttribute("aria-expanded");
+    if (said !== String(railShown())) {
+      problems.add("rail toggle has aria-expanded=" + said + " " + when + ", and the rail is " + (railShown() ? "visible" : "hidden"));
+    }
+  };
+  checkRailState("before a click");
+  document.getElementById("rail-toggle").click();
+  checkRailState("after one click");
+  document.getElementById("rail-toggle").click();
+  checkRailState("after two clicks");
 
   if (window.innerWidth > 900) {
     const wsBeforeCollapse = Math.round(document.querySelector(".workspace").getBoundingClientRect().width);
@@ -460,6 +488,12 @@ if (!chrome) {
   }
   console.log("no Chrome or Chromium, skipping browser audit");
   process.exit(0);
+}
+
+// The audit talks to Chrome via global `WebSocket` (built into Node.js 22+).
+if (typeof WebSocket === "undefined") {
+  console.log(`the browser audit needs Node.js 22 or later, and this is ${process.version}`);
+  process.exit(1);
 }
 
 const { server, url: pageUrl } = await startServer();

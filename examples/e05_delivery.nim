@@ -75,6 +75,10 @@ machine send:
   triggers AwaitingStore, {StoreReported, StoreMissed, StoreWindowElapsed}
   triggers StoreResend, pushReplies + {AttemptTimedOut, StoreReported, StoreWindowElapsed}
 
+static:
+  # Effects in one set run in the order of the `effects` line; Finish must stay last.
+  doAssert SendEffect.high == SendEffect.Finish
+
 type Task = ref object
   peer: TransportAddress
   id: string
@@ -127,6 +131,9 @@ drive send(t: Task):
     return await t.ask("resend", StoreResend)
 
   after NextRoundRetry, 5.milliseconds, RetryTick
+  # Admission does not take WindowElapsed; bound a silent peer here so
+  # NextRoundRetry's deadlines still finish the task.
+  after Admission, 1.seconds, StepRaised
   at {Relay, Lightpush, NextRoundRetry}, t.deliverBy, WindowElapsed
   at NextRoundRetry, t.parkedBy, ParkedTooLong
   after StoreResend, 1.seconds, AttemptTimedOut

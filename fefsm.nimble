@@ -1,7 +1,7 @@
 import std/[algorithm, strutils]
 
 # Package
-version = "2.0.0"
+version = "3.0.0"
 author = "Fabiana Cecin"
 description =
   "Extended finite state machines in Nim using UML arrow notation. Machines are pure values that verify at compile time, support nested groups and guard constraints, compose into circuits, and run asynchronously on chronos."
@@ -19,6 +19,7 @@ requires "nim >= 2.2.0"
 taskRequires "test", "chronos >= 4.4.0"
 taskRequires "examples", "chronos >= 4.4.0"
 taskRequires "docs", "chronos >= 4.4.0"
+taskRequires "bench", "chronos >= 4.4.0"
 
 proc namesOf(dir, prefix: string): seq[string] =
   ## Sorted basenames (without `.nim`) of `prefix*.nim` files in `dir`.
@@ -62,5 +63,7 @@ task docs, "Generate site data in docs/ and verify simulators and layout widths"
   exec "node docs/gen/check.mjs"
   exec "node docs/gen/widths.mjs"
 
-task bench, "Run the step performance benchmark (release build)":
+task bench, "Run the step, driver, and analysis benchmarks (release build)":
   exec "nim c -r -d:release --outdir:build --hints:off benchmarks/bench_step.nim"
+  exec "nim c -r -d:release --outdir:build --hints:off benchmarks/bench_driver.nim"
+  exec "nim c -r -d:release --outdir:build --hints:off benchmarks/bench_analysis.nim"

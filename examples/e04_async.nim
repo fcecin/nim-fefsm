@@ -43,7 +43,7 @@ proc runActivity(job: Job): Future[FetchTrigger] {.async.} =
   of Idle, Done, Failed:
     raiseAssert "no activity in " & $job.state
 
-var cover = FsmCoverage[FetchState, FetchTrigger].init(fetch)
+var cover = initCoverage(fetch)
 
 proc run(job: Job, limit = high(int)) {.async.} =
   cover.record(fetch.step(job, job.state, Start))

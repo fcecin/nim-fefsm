@@ -26,7 +26,7 @@
         </button>
         <a class="brand" href="#overview">
           <span class="brand-name">nim-fefsm</span><span class="brand-arrow">--&gt;</span>
-          <span class="brand-ver">2.0</span>
+          <span class="brand-ver">3.0</span>
         </a>
         <nav class="pillar-tabs" aria-label="Primary sections">
           <a href="#overview" data-group="overview">Overview</a>
@@ -37,7 +37,7 @@
         </nav>
       </div>
       <div class="topbar-right">
-        <button class="search-trigger" id="search-open" type="button">
+        <button class="search-trigger" id="search-open" type="button" title="Jump to topic or symbol" aria-label="Jump to topic or symbol">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
             <line x1="10.8" y1="10.8" x2="14.2" y2="14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
@@ -139,7 +139,7 @@
                 <div class="layer-num">LAYER 01</div>
                 <h3>Pure Machine</h3>
                 <p>
-                  An immutable <code>FsmMachine[S, T, G, E]</code> table: states, local &amp; ambient triggers, positive/negated guards, guard constraints, laminar nested groups, and named effects. Verified statically at compile time (<code>machine</code>, <code>verified</code>) and inspectable offline via <code>verify</code>, <code>equivalent</code>, and <code>compose</code>.
+                  An immutable <code>FsmMachine[S, T, G, E]</code> table: states, local &amp; ambient triggers, positive/negated guards, guard constraints, laminar nested groups, and named effects. SemVer-frozen at 3.x; verified statically at compile time (<code>machine</code>, <code>verified</code>) and inspectable offline via <code>verify</code>, <code>equivalent</code>, and <code>compose</code>.
                 </p>
                 <div class="layer-foot"><code>fefsm/fsm_core</code> · <code>fsm_uml</code> · <code>fsm_declaration</code></div>
               </a>
@@ -147,7 +147,7 @@
                 <div class="layer-num">LAYER 02</div>
                 <h3>Synchronous Context</h3>
                 <p>
-                  Your domain data — either a <code>ref object</code> or a stack-allocated <code>var</code> value — bound via <code>implement</code> or plain Nim hooks (<code>holds</code>, 2-arg lifecycle <code>runEffect</code>, 3-arg transition <code>runEffect</code>, and observer <code>unhandled</code>). Strictly <code>{.raises: [].}</code> and ~6 ns/step in release builds.
+                  Your domain data — either a <code>ref object</code> or a stack-allocated <code>var</code> value — bound via <code>implement</code> or plain Nim hooks (<code>holds</code>, 2-arg lifecycle <code>runEffect</code>, 3-arg transition <code>runEffect</code>, and observer <code>unhandled</code>). Strictly <code>{.raises: [].}</code>, zero heap allocations in release builds without <code>-d:fefsmCheckConstraints</code>, and 7–16 ns/step net across 4- to 50-state machines.
                 </p>
                 <div class="layer-foot"><code>fefsm/fsm_implementation</code> · <code>step</code> · <code>start</code></div>
               </a>
@@ -155,7 +155,7 @@
                 <div class="layer-num">LAYER 03</div>
                 <h3>Driver Layer</h3>
                 <p>
-                  A <code>FsmMachine</code> has no clock, event loop, or thread — a <strong>driver</strong> feeds it events. Drive it yourself in a synchronous or <code>std/asyncdispatch</code> loop, or import optional <code>fefsm/fsm_driver</code> for Chronos visits, async activities, state &amp; group timers, <code>Sequential</code> handoff, <code>start</code>/<code>pause</code>/<code>resume</code>/<code>close</code>, and multi-driver <code>FsmScheduler</code> cascades.
+                  A <code>FsmMachine</code> has no clock, event loop, or thread — a <strong>driver</strong> feeds it events. Drive it yourself in a synchronous or <code>std/asyncdispatch</code> loop, or import optional <code>fefsm/fsm_driver</code> <em>(experimental)</em> for Chronos visits, async activities, state &amp; group timers, <code>Sequential</code> handoff, <code>start</code>/<code>pause</code>/<code>resume</code>/<code>close</code>, and multi-driver <code>FsmScheduler</code> cascades.
                 </p>
                 <div class="layer-foot"><code>fefsm/fsm_driver</code> · <code>FsmDriver</code> · <code>drive</code> · <code>FsmScheduler</code></div>
               </a>
@@ -172,7 +172,7 @@
               <output-snippet example="e01_turnstile" from="  alarm" to="Locked with 3 coins" />
             </div>
             <p>
-              When events arrive concurrently from network I/O and timeouts rather than a synchronous loop, wrap the same machine in a Chronos driver with <code>drive</code> — see <a href="#drivers">Layer II: Drivers &amp; Chronos Runtime</a>.
+              When events arrive concurrently from network I/O and timeouts rather than a synchronous loop, wrap the same machine in a Chronos driver with <code>drive</code> — see <a href="#drivers">Pillar II: Drivers &amp; Chronos Runtime</a>.
             </p>
           </section>
 
@@ -228,10 +228,10 @@
                 <tr><th>Command</th><th>What it runs</th></tr>
               </thead>
               <tbody>
-                <tr><td><code>nimble test</code></td><td>All 24 unit, differential fuzz, adversarial Chronos schedule, ORC memory soak, multi-thread <code>FsmSharedMachine</code>, macro diagnostic, and documentation integrity suites.</td></tr>
+                <tr><td><code>nimble test</code></td><td>All 25 unit, differential fuzz, adversarial Chronos schedule, ORC memory soak, multi-thread <code>FsmSharedMachine</code>, macro diagnostic, and documentation integrity suites.</td></tr>
                 <tr><td><code>nimble examples</code></td><td>Compiles and runs all 9 standalone examples in <code>examples/</code> and checks stdout against <code>examples/expected/</code>.</td></tr>
-                <tr><td><code>nimble docs</code></td><td>Regenerates <code>docs/assets/data.js</code>, assembles <code>docs/index.html</code> from <code>docs/src/index.html</code>, checks 6,700+ Nim↔JS simulator parity cases, and audits layout, links, IDs, and labs in headless Chrome.</td></tr>
-                <tr><td><code>nimble bench</code></td><td>Release-mode 20M-step throughput benchmark comparing <code>fefsm.step</code> (~6 ns/step) against a hand-written <code>case</code> statement.</td></tr>
+                <tr><td><code>nimble docs</code></td><td>Regenerates <code>docs/assets/data.js</code>, assembles <code>docs/index.html</code> from <code>docs/src/index.html</code>, runs 5,700+ Nim↔JS simulator parity checks and 1,000+ diagram layout checks, and audits layout, links, IDs, and labs in headless Chrome.</td></tr>
+                <tr><td><code>nimble bench</code></td><td>Release-mode step, Chronos driver, and offline analysis benchmarks (<code>bench_step</code>, <code>bench_driver</code>, <code>bench_analysis</code>). <code>bench_step</code> subtracts the overhead of its harness.</td></tr>
               </tbody>
             </table>
           </section>
@@ -263,7 +263,7 @@
                 <div data-part="dash"><dt><code>--</code></dt><dd>Starts the transition label (same precedence as <code>+</code> and <code>-</code>; parenthesize trigger unions like <code>(a + b)</code>).</dd></div>
                 <div data-part="trigger"><dt><span class="pill pill-trigger">Lock</span></dt><dd>Single trigger or braced set of triggers that activate this transition.</dd></div>
                 <div data-part="guard"><dt><span class="pill pill-guard">[HasKey]</span></dt><dd>Optional guard conjunction supporting positive (<code>HasKey</code>) and negated (<code>!HasKey</code>) terms.</dd></div>
-                <div data-part="effect"><dt><span class="pill pill-effect">/ {Beep}</span></dt><dd>Optional set of transition effects run in enum declaration order. Single effects also accept bare shorthand <code>/ Beep</code> (and chained <code>/ A / B</code>).</dd></div>
+                <div data-part="effect"><dt><span class="pill pill-effect">/ {Beep}</span></dt><dd>Optional set of transition effects run in enum declaration order. Single effects also accept bare shorthand <code>/ Beep</code> (chained <code>/</code> is rejected; write <code>/ {A, B}</code>).</dd></div>
                 <div data-part="arrow"><dt><code>--&gt;</code></dt><dd>Ends the label (lowest operator precedence, so no outer parentheses are needed).</dd></div>
                 <div data-part="target"><dt><span class="pill pill-state">Locked</span></dt><dd>Destination state. Omit <code>--&gt; Target</code> to declare an internal transition that keeps the current visit open.</dd></div>
               </dl>
@@ -278,7 +278,7 @@
             <p>
               When several states share the same arrow, pass a source set or group name on the left of <code>--</code>. Click any line below to inspect the concrete table rows it expands into:
             </p>
-            <section class="workbench" data-lab="rows" data-machine="merged" data-pick="22">
+            <section class="workbench" data-lab="rows" data-machine="merged" data-pick="21">
               <div class="wb-bar">
                 <div class="wb-title">
                   <span class="wb-tag">EXPANSION</span>
@@ -348,15 +348,15 @@
           </section>
 
           <section class="section">
-            <h2 id="declaration-forms"><code>machine</code> blocks vs manual <code>notation</code> &amp; <code>build</code></h2>
+            <h2 id="declaration-forms"><code>machine</code> blocks vs manual <code>build</code> &amp; <code>notation</code></h2>
             <p>
-              A <code>machine name:</code> block generates pure enums (<code>NameState</code>, <code>NameTrigger</code>, optional <code>NameGuard</code>, optional <code>NameEffect</code>), the alias <code>NameMachine</code>, and a compile-time verified constant <code>name</code>. Add parameters (<code>machine fetch(cache, retry: bool):</code>) to emit a builder func instead. When you want to share explicit enum types across modules or assemble tables dynamically with Nim control flow, use <code>notation(S, T, G, E)</code> (or <code>notation(MachineType)</code>) and <code>FsmMachine.build(...)</code> (or <code>buildVerified(...)</code>, which lets the compiler refuse a machine with a finding). A module that imports the types of a machine calls <code>useNotation(MachineType)</code>, <code>useNotation(machine)</code>, or <code>useNotation(S, T, G, E)</code> to write arrows of its own:
+              A <code>machine name:</code> block generates pure enums (<code>NameState</code>, <code>NameTrigger</code>, optional <code>NameGuard</code>, optional <code>NameEffect</code>), the alias <code>NameMachine</code>, and a compile-time verified constant <code>name</code>. Add parameters (<code>machine fetch(cache, retry: bool):</code>) to emit a builder func instead. When you want to share explicit enum types across modules or assemble tables dynamically with Nim control flow, use <code>FsmMachine.build(...)</code> directly (no <code>notation(...)</code> call needed) and wrap constants in <code>verified(...)</code>. A module that writes standalone arrow expressions outside of <code>machine</code>, <code>build</code>, and <code>addText</code> calls <code>useNotation(MachineType)</code>, <code>useNotation(machine)</code>, or <code>useNotation(S, T, G, E)</code>:
             </p>
             <p>
-              Use <code>machine private name:</code> to keep the machine, enums and operators in scope without exporting them. Private machines work inside a procedure or test. A builder verifies each machine that it gives in a debug build: a finding raises <code>AssertionDefect</code>, or fails compilation for a constant. Add <code>unchecked</code> (<code>machine unchecked name(params):</code>) to leave the check to your own <code>verify()</code>. <code>-d:fefsmNoVerifyBuilders</code> turns the check off, and <code>-d:fefsmVerifyBuilders</code> keeps it in release and danger builds.
+              Use <code>machine private name:</code> to keep the machine and its enums in scope without exporting them. Private machines work inside a procedure or test. A builder verifies each machine that it gives in a debug build: a finding raises <code>AssertionDefect</code>, or fails compilation for a constant. Add <code>unchecked</code> (<code>machine unchecked name(params):</code>) to leave the check to your own <code>verify()</code>. <code>-d:fefsmNoVerifyBuilders</code> turns the check off, and <code>-d:fefsmVerifyBuilders</code> keeps it in release and danger builds.
             </p>
             <details class="fold">
-              <summary>Manual enum declaration with <code>notation</code>, <code>build</code>, and <code>verified</code></summary>
+              <summary>Manual enum declaration with <code>build</code> and <code>verified</code></summary>
               <snippet file="examples/e02_door.nim" from="type" to="const door = verified(doorMachine())" machine="door" />
             </details>
             <details class="fold" data-expansion="turnstile-machine" data-machine="turnstile">
@@ -422,7 +422,7 @@
                 </tr>
                 <tr>
                   <td><code>runEffect</code> (3-arg)</td>
-                  <td>Optional <code>runEffect(ctx, e, ev)</code> for transition effects reading payload fields. In <code>implement</code> and <code>drive</code>, reading <code>ev</code> inside a lifecycle effect is a compile-time error.</td>
+                  <td>Optional <code>runEffect(ctx, e, ev)</code> for transition effects reading payload fields. In <code>implement</code> and <code>drive</code>, reading <code>ev</code> inside a lifecycle effect is a compile-time error for a constant machine. For a machine type, <code>drive</code> raises <code>AssertionDefect</code> in the constructor, and <code>implement</code> raises it when the effect runs.</td>
                 </tr>
                 <tr>
                   <td><code>unhandled</code></td>
@@ -512,7 +512,7 @@
             </section>
             <div class="code-pair">
               <snippet file="examples/e03_config.nim" from="# Verify every configuration up front." to="doAssert fetch(cache, retry).verify().len == 0" machine="fetch-full" />
-              <output-snippet example="e03_config" from="- Idle -- Start --> Fetch" to="+ Backoff -- Tick --> Fetch" />
+              <output-snippet example="e03_config" from="+ triggers Cache, {Hit, Miss}" to="+ Backoff -- Tick --> Fetch" />
             </div>
             <p>
               Bind hooks or async activities once to the generated machine type (<code>implement FetchMachine(j: Job):</code> or <code>drive FetchMachine(j: Job):</code>); drivers automatically skip activities and timers attached to states omitted from a configuration.
@@ -545,10 +545,10 @@
                 <snippet file="examples/e04_async.nim" from="proc run(job: Job, limit = high(int)) {.async.} =" to="inc count" machine="fetch" />
               </div>
               <div class="info-card">
-                <div class="card-kicker">OPTION B · OPTIONAL CHRONOS RUNTIME</div>
+                <div class="card-kicker">OPTION B · OPTIONAL CHRONOS RUNTIME (EXPERIMENTAL)</div>
                 <h3>Chronos <code>FsmDriver</code> &amp; <code>drive</code> (<code>fefsm/fsm_driver</code>)</h3>
                 <p>
-                  When network activities, timeouts, cancellation races, pause/resume/restore, or coupled machines interact on Chronos, <code>fefsm/fsm_driver</code> eliminates ad-hoc boolean flags and race conditions with visit-scoped execution.
+                  When network activities, timeouts, cancellation races, pause/resume/restore, or coupled machines interact on Chronos, <code>fefsm/fsm_driver</code> <em>(marked experimental while runtime ergonomics settle)</em> eliminates ad-hoc boolean flags and race conditions with visit-scoped execution.
                 </p>
                 <snippet file="examples/e06_driver.nim" from="drive fetch(job: Job):" to="onResume st = job.note(&quot;driver resumes in &quot; &amp; $st)" machine="fetch-driver" />
               </div>
@@ -573,7 +573,7 @@
               <div class="lc-node">
                 <div class="lc-step">3. STEP &amp; HANDOFF</div>
                 <strong><code>step</code> → Cancel Old</strong>
-                <span>External transitions close visit <code>#N</code>, cancel its activity/timers, run <code>onStep</code>, and (under <code>Sequential</code>) await teardown before starting visit <code>#N+1</code>.</span>
+                <span>External transitions close visit <code>#N</code>, cancel its activity/timers, run <code>onStep</code>, and open visit <code>#N+1</code> with its timers. Under <code>Sequential</code>, only the activity of <code>#N+1</code> waits for the teardown.</span>
               </div>
               <div class="lc-arrow">→</div>
               <div class="lc-node lc-final">
@@ -585,7 +585,7 @@
 
             <h3 id="driver-phases">One phase, four calls</h3>
             <p>
-              <code>d.phase</code> is always one of six values of <code>FsmDriverPhase</code>. Each call has one job, and a call that does not fit the phase changes nothing (its event goes to <code>onDrop</code>):
+              <code>d.phase</code> is always one of six values of <code>FsmDriverPhase</code>. Each call has one job, and a call that does not fit the phase changes nothing. On a driver that starts or runs already, <code>start(ev)</code> and <code>resume(ev)</code> deliver the event as <code>post</code> does. In each other phase that does not fit, they drop it (<code>d.dropped</code>, and <code>onDrop</code> unless the driver is closed):
             </p>
             <table class="spec-table">
               <thead><tr><th>Call</th><th>Phases</th><th>What runs</th></tr></thead>
@@ -593,12 +593,12 @@
                 <tr><td><code>start()</code><br /><code>start(ev)</code></td><td><code>Fresh</code> → <code>Starting</code> → <code>Running</code></td><td>The start transition with its effects, then the visits open.</td></tr>
                 <tr><td><code>pause(grace)</code><br /><code>pauseAt(state)</code></td><td><code>Running</code> → <code>Paused</code></td><td>No exit effect. Cancels the visits, then <code>onPause(state)</code>. In <code>Starting</code>, <code>pause</code> takes the call back instead.</td></tr>
                 <tr><td><code>resume()</code><br /><code>resume(ev)</code></td><td><code>Paused</code> → <code>Starting</code> → <code>Running</code></td><td>No entry effect. <code>onResume(state)</code>, then the visits open.</td></tr>
-                <tr><td><code>close(grace)</code></td><td>any → <code>Closed</code></td><td><code>onClose(state)</code> (and not <code>onPause</code>), then everything is released. For good.</td></tr>
+                <tr><td><code>close(grace)</code></td><td>any → <code>Closed</code></td><td>No exit effect. <code>onClose(state)</code> (and not <code>onPause</code>), then everything is released. For good.</td></tr>
                 <tr><td>a step or a start</td><td><code>Running</code> → <code>Final</code></td><td>The machine entered a final state. No lifecycle hook runs, then or later.</td></tr>
               </tbody>
             </table>
             <p>
-              <code>Starting</code> is short: only a <code>cascade</code> block or a hook can see a start that the scheduler has not run yet. A <code>pause</code> takes such a call back with no hook, and the driver is where it was before. Without its <code>start</code> it is <code>Fresh</code> again: the start transition has not run, so <code>start()</code> runs it later, and not <code>resume()</code>. Without its <code>resume</code> it is <code>Paused</code> again, and the next <code>resume()</code> goes on.
+              <code>Starting</code> is short: only a <code>cascade</code> closure or a hook that a running cascade calls can see a start that the scheduler has not run yet. A <code>pause</code> takes such a call back with no hook, and the driver is where it was before. Without its <code>start</code> it is <code>Fresh</code> again: the start transition has not run, so <code>start()</code> runs it later, and not <code>resume()</code>. Without its <code>resume</code> it is <code>Paused</code> again, and the next <code>resume()</code> goes on.
             </p>
 
             <div class="concept-grid">
@@ -612,13 +612,13 @@
                 <h3><code>FsmHandoffMode.Sequential</code> vs <code>Concurrent</code></h3>
                 <p>
                   Under the default <code>Sequential</code> handoff, state transitions and cascades still happen synchronously, but the driver waits for the cancelled activity's <code>finally</code> cleanup to finish before launching the next state's activity — preventing overlapping context/socket access. Opt into <code>Concurrent</code> when immediate overlap is safe.
-                  Bind <code>onHandoffStall(state, endingCount)</code> to hear once about a handoff that takes longer than <code>d.handoffGrace</code> (30 seconds by default). The report leaves the wait in place, and with no hook no timer runs.
+                  Bind <code>onHandoffStall(state, endingCount)</code> to hear once per stuck activity when cleanup exceeds <code>d.handoffGrace</code> (30 seconds by default, measured from cancellation across visits). A visit that ends while its activity still waits for the handoff increments <code>d.skippedActivities</code>.
                 </p>
               </div>
               <div class="concept-box">
                 <h3>Contract-checked activities (zero spin)</h3>
                 <p>
-                  State activities may only return triggers in <code>m.triggers(state)</code> (never spoofing ambient interrupts). Returning an invalid trigger halts that visit's activity, increments <code>invalidEvents</code>, and calls <code>onInvalidEvent</code> instead of spinning. External cancellation increments <code>aborted</code> and calls <code>onAbort</code>.
+                  State activities may only return triggers in <code>m.triggers(state)</code> (never spoofing ambient interrupts). Returning an invalid trigger halts that visit's activity, increments <code>invalidEvents</code>, and calls <code>onInvalidEvent</code> instead of spinning. Steps that fire no transition (including steps on events from outside that the state does not accept) increment <code>unhandledEvents</code>, and an activity returning an unhandled trigger also halts for that visit. An invalid trigger takes no step and counts in <code>invalidEvents</code> only. An event for a driver that is not running takes no step and counts in <code>dropped</code> only. External cancellation increments <code>aborted</code> and calls <code>onAbort</code>.
                 </p>
               </div>
               <div class="concept-box">
@@ -646,9 +646,9 @@
                 </p>
               </div>
               <div class="concept-box">
-                <h3>A livelock ends without a crash</h3>
+                <h3>Livelock containment (pause-on-livelock)</h3>
                 <p>
-                  A cascade over <code>scheduler.limit</code> steps (or its bound of queued jobs) is a livelock. The scheduler ends it and raises nothing: it refuses the next step, drops the queued events (each driver counts them in <code>d.dropped</code> and calls <code>onDrop</code>), adds one to <code>scheduler.livelocks</code>, and calls <code>scheduler.onLivelock</code> with a <code>FsmLivelock</code> report. Then each driver recovers by itself: it keeps its state and opens the timers and the activity again, and a queued start still runs. An activity whose own event began the livelock halts for the visit when it would run again in the same state, or when it is the second one in a row, so a prompt activity cannot spin. Set the hook to log or to <code>pause</code> the driver at fault. A second livelock in the hook or in the recovery raises <code>AssertionDefect</code>.
+                  A cascade over <code>scheduler.limit</code> steps (or its bound of queued jobs) is a livelock. The scheduler ends it without raising: it refuses the next step, drops queued events (counting <code>d.dropped</code> and calling <code>onDrop</code>), cancels queued starts, <strong>pauses every running driver that stepped in the failed cascade</strong> (running <code>onPause</code> after all stepped drivers transition to <code>Paused</code>), increments <code>scheduler.livelocks</code>, and calls <code>scheduler.onLivelock</code> with a <code>FsmLivelock</code> report (including <code>refused</code> naming <code>"State -- Trigger"</code>). The owner decides whether to <code>resume</code> or <code>close</code> each driver (<code>restore</code> takes a fresh driver only). A second livelock inside <code>onPause</code> or <code>onLivelock</code> raises <code>AssertionDefect</code>.
                 </p>
               </div>
             </div>
@@ -657,7 +657,7 @@
           <section class="section">
             <h2 id="driver-timeline">Interactive driver timeline</h2>
             <p>
-              Step through real timestamped traces captured from <code>examples/e06_driver.nim</code>. Watch activity 0 get cancelled when the 60 ms timeout wins, <code>CountRetry</code> run on the transition into <span class="pill pill-state">Backoff</span>, and activity 1 open a clean second visit:
+              Step through real timestamped traces captured from <code>examples/e06_driver.nim</code>. Watch activity 0 get cancelled when the 60 ms timeout wins, transition into <span class="pill pill-state">Backoff</span> (counting attempts inside <code>ask()</code> so slow cleanups never burn retries), and open a clean second visit for activity 1:
             </p>
             <section class="workbench" data-lab="timeline" data-machine="fetch-driver">
               <div class="wb-bar">
@@ -679,7 +679,7 @@
             </section>
             <details class="fold">
               <summary>Inspect the full scripted activity and driver launch from <code>examples/e06_driver.nim</code></summary>
-              <snippet file="examples/e06_driver.nim" from="type" to="await d.waitFinal()" machine="fetch-driver" />
+              <snippet file="examples/e06_driver.nim" from="type" to-after="await d.waitFinal()" to="job" machine="fetch-driver" />
             </details>
           </section>
 
@@ -701,7 +701,7 @@
               <thead><tr><th>Clause</th><th>Behavior</th></tr></thead>
               <tbody>
                 <tr><td><code>guard G = expr</code></td><td>Evaluates guard <code>G</code> (immutable access to context and optional event).</td></tr>
-                <tr><td><code>effect E = body</code></td><td>Executes effect <code>E</code>. Lifecycle effects are statically forbidden from reading event payloads.</td></tr>
+                <tr><td><code>effect E = body</code></td><td>Executes effect <code>E</code>. A lifecycle effect cannot read the event payload: checked at compile time for a constant machine, and at run time before the first step for each other one.</td></tr>
                 <tr><td><code>activity S = fut</code></td><td>Per-visit async activity (or block form <code>activity S:</code>). Must raise only <code>CancelledError</code>.</td></tr>
                 <tr><td><code>after S, dur, T</code><br /><code>at S, mom, T</code></td><td>Relative or absolute timer on a state or a set of states. Validated against accepted triggers. The name of a group is an error that points at the next clause.</td></tr>
                 <tr><td><code>afterGroup g, dur, T</code><br /><code>atGroup g, mom, T</code></td><td>The same for one visit of a group. The name stands bare or in quotes, and it must be a group of the machine: checked at compile time for a constant machine, and in the constructor for each other one.</td></tr>
@@ -710,7 +710,7 @@
                 <tr><td><code>onStep [ev,] fired</code></td><td>Unified post-step observer (runs after old visit closes and finality flags update).</td></tr>
                 <tr><td><code>onPause [st]</code> / <code>onResume [st]</code> / <code>onClose [st]</code></td><td>Lifecycle callbacks, with the state or without it. None runs for a final state or while a <code>Defect</code> is in flight, and <code>onClose</code> runs one time. Neither form captures the driver, so there is no reference cycle under <code>--mm:arc</code>.</td></tr>
                 <tr><td><code>onDrop ev</code> / <code>onAbort s</code> / <code>onInvalidEvent s, ev</code></td><td>Observability hooks for dropped events, external cancellations, and invalid activity outputs.</td></tr>
-                <tr><td><code>onHandoffStall s, count</code></td><td>Called at most once in a visit when a <code>Sequential</code> handoff takes longer than <code>d.handoffGrace</code>, with the number of activities that still clean up. The driver goes on waiting.</td></tr>
+                <tr><td><code>onHandoffStall s, count</code></td><td>Called at most once per stuck cancelled activity when a <code>Sequential</code> handoff exceeds <code>d.handoffGrace</code> (measured from cancellation across visits). The driver goes on waiting.</td></tr>
                 <tr><td><code>unhandled = body</code></td><td><code>void</code> observer for unmatched events.</td></tr>
               </tbody>
             </table>
@@ -729,18 +729,18 @@
                 <tr><td><code>d.pauseAt(state, grace)</code> / <code>d.waitFinal()</code></td><td>Async futures pausing deterministically on state entry (with optional <code>grace</code>) or awaiting any final state.</td></tr>
                 <tr><td><code>d.after</code> / <code>d.at</code><br /><code>d.afterGroup</code> / <code>d.atGroup</code></td><td>Register a timer of a state, a state set or a named group on a driver, as the <code>drive</code> clauses do. An unknown group name raises <code>AssertionDefect</code>.</td></tr>
                 <tr><td><code>src.wire(effect, dst, event)</code></td><td>Posts a trigger, a payload event or the result of an event factory to <code>dst</code> each time <code>src</code> runs <code>effect</code>. Both drivers must share a scheduler.</td></tr>
-                <tr><td><code>net.bindCircuit((a: da, b: db))</code></td><td>Wires live drivers with the <code>FsmCircuit</code> that <code>compose</code> verified. Bind each driver one time, while it is <code>Fresh</code>: a closed, bound, started or restored driver raises <code>AssertionDefect</code>.</td></tr>
-                <tr><td><code>startCircuit((a: da, b: db))</code><br /><code>await closeCircuit((a: da, b: db), grace)</code></td><td>Start all drivers of the tuple in one cascade, and close them all with one bound for the whole wait. <code>closeCircuit</code> takes the wires off, which frees the drivers under <code>--mm:arc</code>.</td></tr>
-                <tr><td><code>d.handoffGrace</code> / <code>d.onHandoffStall</code></td><td>Reports a slow <code>Sequential</code> handoff without permitting overlap. The grace is 30 seconds by default, and no timer runs until you set the hook.</td></tr>
-                <tr><td><code>d.snapshot()</code></td><td>Log <code>$d.snapshot()</code> or inspect the fields of <code>FsmDriverSnapshot</code> for state, phase, visit, armed state and group timers, activity and handoff status, pending teardown and event counters.</td></tr>
-                <tr><td><code>await d.close(grace)</code></td><td>Ends the driver for good: calls <code>onClose</code> when the driver has begun and is not final, cancels pending <code>pauseAt</code> and <code>waitFinal</code> requests, and clears hooks, timers and outgoing wires. Close every part of a circuit under ARC. An activity that still cleans up when <code>grace</code> ends stays in <code>snapshot.endingActivities</code>, and a second call waits for it. A new <code>pauseAt</code> cancels, and a new <code>waitFinal</code> completes only on a final driver.</td></tr>
+                <tr><td><code>verifiedNet.bindCircuit((a: da, b: db))</code></td><td>Wires live drivers using an unforgeable <code>FsmVerifiedCircuit</code> from <code>verified(net)</code> or <code>verifyCircuit(net)</code>, returning a <code>FsmLiveCircuit[D]</code> handle. Validates machines, shared scheduler, <code>Fresh</code> phase, and (on closed circuits) that no timer emits a wired trigger.</td></tr>
+                <tr><td><code>live.start()</code> / <code>live.resume()</code><br /><code>await live.pause(grace)</code> / <code>await live.close(grace)</code></td><td>Start (or resume restored) parts together in exact circuit order inside one cascade, pause/resume them together, or close them all and remove wire cycles under <code>--mm:arc</code>.</td></tr>
+                <tr><td><code>d.handoffGrace</code> / <code>d.onHandoffStall</code></td><td>Reports a stuck <code>Sequential</code> handoff (measured from cancellation across visits, once per stuck activity) without permitting overlap. The grace is 30 seconds by default, and no timer runs until you set the hook.</td></tr>
+                <tr><td><code>d.snapshot()</code></td><td>Log <code>$d.snapshot()</code> or inspect the fields of <code>FsmDriverSnapshot</code> for state, phase, visit, armed state and group timers, activity and handoff status, pending teardown, and read-only counters.</td></tr>
+                <tr><td><code>await d.close(grace)</code></td><td>Ends the driver for good: calls <code>onClose</code> when the driver has begun and is not final, cancels pending <code>pauseAt</code> and <code>waitFinal</code> requests, and clears hooks, timers and outgoing wires. Close every part of a circuit under ARC (<code>await live.close()</code>). An activity that still cleans up when <code>grace</code> ends stays in <code>snapshot.endingActivities</code>, and a second call waits for it. A new <code>pauseAt</code> cancels, and a new <code>waitFinal</code> completes only on a final driver.</td></tr>
                 <tr><td><code>d.phase</code><br /><code>d.isRunning</code>, <code>d.isPaused</code><br /><code>d.isFinal</code>, <code>d.isClosed</code></td><td>The <code>FsmDriverPhase</code> of the driver, and a question for each phase that code often asks about. <code>isFinal</code> stays true after a <code>close</code>.</td></tr>
                 <tr><td><code>d.state</code>, <code>d.ctx</code>, <code>d.machineOf</code></td><td>Read-only inspection of current state, context, and shared machine (<code>lent</code>).</td></tr>
                 <tr><td><code>d.inGroup(name)</code></td><td>True when the current state is in the group. An unknown name raises <code>AssertionDefect</code>.</td></tr>
-                <tr><td><code>d.dropped</code>, <code>d.aborted</code>, <code>d.invalidEvents</code></td><td>Counters paired with <code>onDrop</code>, <code>onAbort</code>, and <code>onInvalidEvent</code>.</td></tr>
-                <tr><td><code>FsmScheduler.new(limit)</code> / <code>sched.cascade:</code></td><td>Coordinated multi-driver FIFO cascades with staged startup and livelock limit (default 512). An exception that leaves the block takes its starts and events back. A <code>return</code>, <code>break</code> or <code>continue</code> that you write in it runs them.</td></tr>
-                <tr><td><code>sched.limit</code> / <code>sched.limit = n</code></td><td>The bound of the counted steps in a cascade. A value that is not positive raises <code>AssertionDefect</code>, and the old bound stays.</td></tr>
-                <tr><td><code>sched.onLivelock</code> / <code>sched.livelocks</code></td><td>The hook gets a <code>FsmLivelock</code> report (<code>kind</code>, <code>limit</code>, <code>count</code>, <code>droppedJobs</code>) after an overrun, and before the drivers recover. <code>livelocks</code> counts every overrun, with a hook or without.</td></tr>
+                <tr><td><code>d.dropped</code>, <code>d.aborted</code>, <code>d.invalidEvents</code>,<br /><code>d.unhandledEvents</code>, <code>d.skippedActivities</code></td><td>Read-only diagnostic counters exposed on both <code>FsmDriver</code> and <code>FsmDriverSnapshot</code>.</td></tr>
+                <tr><td><code>FsmScheduler.new(limit)</code> / <code>sched.cascade do ():</code></td><td>Coordinated multi-driver FIFO cascades taking a synchronous <code>proc() {.gcsafe, raises: [].}</code> closure (rejecting exceptions, <code>await</code>, <code>break</code>/<code>continue</code>, and <code>?</code> at compile time).</td></tr>
+                <tr><td><code>sched.limit</code> / <code>sched.limit = n</code></td><td>The bound of the counted steps in a cascade (size above the largest valid fan-out across drivers sharing <code>sched</code>). A value that is not positive raises <code>AssertionDefect</code>.</td></tr>
+                <tr><td><code>sched.onLivelock</code> / <code>sched.livelocks</code></td><td>Pauses every running driver that stepped in the failed cascade, then passes a <code>FsmLivelock</code> report (<code>kind</code>, <code>limit</code>, <code>count</code>, <code>droppedJobs</code>, <code>refused</code>) to <code>onLivelock</code>. <code>livelocks</code> counts every overrun.</td></tr>
               </tbody>
             </table>
             <details class="fold" data-expansion="fetch-drive" data-machine="fetch-driver">
@@ -774,7 +774,7 @@
           </section>
 
           <section class="section">
-            <h2 id="finding-kinds">All 10 <code>FsmFindingKind</code> checks</h2>
+            <h2 id="finding-kinds">All 12 <code>FsmFindingKind</code> checks (total verifier)</h2>
             <table class="spec-table">
               <thead><tr><th><code>FsmFindingKind</code></th><th>What it catches</th></tr></thead>
               <tbody>
@@ -788,6 +788,8 @@
                 <tr><td><code>FinalTriggers</code></td><td>A final state declares local triggers, or ambient triggers of its own (<code>ambient Done, {...}</code>).</td></tr>
                 <tr><td><code>Trap</code></td><td>When <code>final != {}</code>, a reachable non-final state has no local-trigger path to any final state.</td></tr>
                 <tr><td><code>DeadEnd</code></td><td>When <code>final == {}</code>, a reachable non-final state has no outgoing local-trigger transition.</td></tr>
+                <tr><td><code>TooManyGuards</code></td><td>A <code>(state, trigger)</code> pair references more than <code>FsmMaxCandidateGuards</code> (16) distinct guards; omits <code>Unreachable</code>/<code>Trap</code>/<code>DeadEnd</code> rather than emitting false positives.</td></tr>
+                <tr><td><code>SatLimitExceeded</code></td><td>Guard constraint solving hit <code>FsmMaxSatNodes</code> (65,536) DPLL nodes; omits <code>Unreachable</code>/<code>Trap</code>/<code>DeadEnd</code> rather than raising.</td></tr>
               </tbody>
             </table>
           </section>
@@ -797,11 +799,11 @@
             <table class="spec-table">
               <thead><tr><th>Entry point</th><th>Scope</th></tr></thead>
               <tbody>
-                <tr><td><code>machine name:</code> / <code>M.buildVerified(...)</code> / <code>verified(m)</code></td><td>Compile-time verification on constant machines; any finding fails compilation with source line numbers and shortest paths.</td></tr>
+                <tr><td><code>machine name:</code> / <code>verified(m)</code></td><td>Compile-time verification on constant machines; any finding fails compilation with source line numbers and shortest paths.</td></tr>
                 <tr><td><code>m.verify()</code></td><td>Runtime verification on typed <code>FsmMachine[S, T, G, E]</code> (e.g., sweeping every parameter combination of a parameterized builder).</td></tr>
-                <tr><td><code>verify(model)</code> / <code>verify(toModel(product))</code></td><td>Runs all 10 checks directly on any type-erased <code>FsmModel</code> — including composed multi-machine <code>FsmProduct</code>s.</td></tr>
+                <tr><td><code>verify(model)</code> / <code>verify(toModel(product))</code></td><td>Runs all 12 verification checks directly on any type-erased <code>FsmModel</code> — including composed multi-machine <code>FsmProduct</code>s.</td></tr>
                 <tr><td><code>checkModel</code> / <code>checkCircuit</code></td><td>List structural input errors as strings before calling <code>validateModel</code> or <code>compose</code>, which raise on the first error.</td></tr>
-                <tr><td>Debug runtime check in <code>resolve</code>/<code>step</code></td><td>Verifies that your live <code>holds</code> hook obeys every declared guard constraint. Use <code>-d:fefsmNoConstraintCheck</code> to disable the debug check. <code>-d:fefsmCheckConstraints</code> takes precedence in every build.</td></tr>
+                <tr><td>Debug runtime check in <code>resolve</code>/<code>step</code></td><td>Compares the guards that a step evaluates against the declared guard constraints; a guard that the step does not ask is not checked. Use <code>-d:fefsmNoConstraintCheck</code> to disable the debug check. <code>-d:fefsmCheckConstraints</code> takes precedence in every build.</td></tr>
               </tbody>
             </table>
           </section>
@@ -820,7 +822,7 @@
           <section class="section">
             <h2 id="equiv-lab">Lockstep equivalence lab</h2>
             <p>
-              <code>equivalent(a, b)</code> answers yes or no: it returns a <code>bool</code>. Use <code>compare(a, b)</code> to learn why, with <code>equal</code>, <code>message</code> and the counterexample <code>trace</code>. Its <code>invalid</code> marks inputs that give no comparison, for which <code>equivalent</code> is false too: a name view that merges two names, or contradictory guard constraints. Both take the same name projections and <code>strict</code> option.
+              <code>equivalent(a, b)</code> answers yes or no: it returns a <code>bool</code>. Use <code>compare(a, b)</code> to learn why, with <code>equal</code>, <code>message</code> and the counterexample <code>trace</code>. Its <code>invalid</code> marks inputs that give no comparison, for which <code>equivalent</code> is false too: a name view that merges two used guards of one machine, two triggers of one state, or two distinct non-hidden effects of one step, contradictory guard constraints, or SAT/guard limits. Both take the same name projections and <code>strict</code> option.
             </p>
             <p>
               Compare seven refactored or subtly broken turnstiles against the original. <code>gate</code> (renamed states), <code>merged</code> (grouped arrows), and <code>paid</code> (extra internal state) are behaviorally identical; <code>silent</code>, <code>leaky</code>, <code>picky</code>, and <code>eager</code> are not, and <code>compare</code> returns the shortest diverging trace:
@@ -845,13 +847,13 @@
               <div class="concept-box">
                 <h3>Default vs <code>strict = true</code></h3>
                 <p>
-                  Default mode compares accepted trigger unions and unordered effect sets (ideal when proving a multi-machine <code>FsmProduct</code> matches a monolithic spec). Strict mode enforces exact ordered effect sequences with multiplicity, distinguishes internal transitions from self-loops, and separates local vs ambient triggers.
+                  Default mode compares guard constraints, finality, accepted trigger unions, and unordered effect sets (ideal when proving a multi-machine <code>FsmProduct</code> matches a monolithic spec). Strict mode enforces exact ordered effect sequences with multiplicity, distinguishes internal transitions from self-loops, and separates local vs ambient triggers.
                 </p>
               </div>
               <div class="concept-box">
                 <h3><code>FsmNameView</code> projections</h3>
                 <p>
-                  Use <code>withoutParts()</code> to strip component prefixes (<code>worker.SendReply → SendReply</code>) or <code>withoutParts(["logger"])</code> to hide auxiliary instrumentation effects. Views that collapse two distinct triggers in the same state or two guards on the same transition are rejected immediately.
+                  Use <code>withoutParts(hidden, rename)</code> to strip component prefixes (<code>worker.SendReply → SendReply</code>), hide instrumentation effects, or disambiguate colliding used guard, trigger, or same-step effect names with explicit <code>rename</code> pairs. Non-injective views that collapse distinct triggers, used guards, or same-step effects are rejected cleanly.
                 </p>
               </div>
             </div>
@@ -863,7 +865,7 @@
               Export <code>cover.toLcov(m, testName)</code> for a coverage viewer. Each line counts distinct transition–trigger pairs that fired at least once. Use <code>missed</code> to see uncovered triggers on a partially covered line. The records name the full source path. <code>-d:release</code> and <code>-d:danger</code> builds keep only the file name, unless you add <code>-d:fefsmFullPaths</code>.
             </p>
             <p>
-              Initialize a tracker with <code>initCoverage(m)</code>, pass every <code>FsmFiredTransition</code> returned by <code>step</code> into <code>cover.record(fired)</code>, merge tables across test cases with <code>cover.merge(other)</code>, and summarize with <code>cover.hitCount(m)</code>, <code>cover.missedCount(m)</code>, <code>m.totalTransitions()</code>, and <code>cover.summary(m)</code>. <code>cover.missed(m)</code> reports every individual trigger inside braced sets (such as <code>{Timeout, ServerError}</code>) that never executed:
+              Initialize a tracker with <code>initCoverage(m)</code>, pass every <code>FsmFiredTransition</code> returned by <code>step</code> into <code>cover.record(fired)</code>, merge tables across test cases with <code>cover.merge(other)</code>, and inspect structured metrics with <code>let rep = cover.report(m)</code> (<code>FsmCoverageReport</code>: <code>rep.rows</code>, <code>rep.rowsComplete</code>, <code>rep.rowsTouched</code>, <code>rep.missed</code>), <code>m.totalTransitions()</code>, and <code>cover.summary(m)</code>. <code>cover.missed(m)</code> reports every individual trigger inside braced sets (such as <code>{Timeout, ServerError}</code>) that never executed:
             </p>
             <section class="workbench" data-lab="coverage" data-machine="fetch">
               <div class="wb-bar">
@@ -889,7 +891,7 @@
             <div class="kicker">Pillar III · Static Proofs &amp; Tooling</div>
             <h1>Multi-machine composition and cascades</h1>
             <p class="lede">
-              Model orthogonal or coupled subsystems as small, independently verified machines wired together in a <code>FsmCircuit</code>. Build the circuit once with <code>initCircuit</code>, <code>addPart</code> and <code>addWire</code>. The typed <code>wire</code> function returns an edge without adding it. <code>verify(compose(circuit))</code> checks both the cascades and the reachable product, in a <code>static:</code> block if you like, and <code>bindCircuit</code> runs the same circuit on live drivers. <code>circuit.toMermaid()</code> and <code>circuit.toDot()</code> draw the parts and the wires with no product.
+              Model orthogonal or coupled subsystems as small, independently verified machines wired together in a <code>FsmCircuit</code>. Build the circuit once with <code>initCircuit</code>, <code>addPart</code> and <code>addWire</code>. The typed <code>wire</code> function returns an edge without adding it. <code>verify(compose(circuit))</code> checks both the cascades and the reachable product. <code>verified(circuit)</code> does this check at compile time and gives the <code>FsmVerifiedCircuit</code> that <code>bindCircuit</code> runs on live drivers. <code>circuit.toMermaid()</code> and <code>circuit.toDot()</code> draw the parts and the wires with no product.
             </p>
           </header>
 
@@ -908,13 +910,13 @@
               </div>
             </section>
             <div class="code-pair">
-              <snippet file="examples/e09_compose.nim" from="const circuit = block:" to="doAssert report.ok, $report" machine="compose-client compose-worker" />
+              <snippet file="examples/e09_compose.nim" from="# A circuit with a deadlock, a lost message or an endless cascade does not compile." to=")" to-after="net" machine="compose-client compose-worker" />
               <output-snippet example="e09_compose" from="-- composed product" to="@[&quot;client.SendReq&quot;, &quot;worker.StartWork&quot;, &quot;worker.SendReply&quot;, &quot;client.RecordReply&quot;]" />
             </div>
             <p>
-              Call <code>circuit.bindCircuit(drivers)</code> once, with a tuple that names the drivers in part order. The binding checks the machines and the shared scheduler before it installs the edges, and refuses a driver that is not <code>Fresh</code> or is bound already. <code>startCircuit(drivers)</code> starts all parts in one cascade, and <code>closeCircuit(drivers)</code> closes them and takes the wires off. Each start or step runs its effects first, then posts in effect order and in registration order for each effect. Repeated effects deliver repeatedly.
+              <code>verified(net)</code> composes and verifies the circuit at compile time and returns a <code>FsmVerifiedCircuit</code> token (use <code>verifyCircuit(net)</code> at runtime). Call <code>verifiedCircuit.bindCircuit(drivers)</code> once with a tuple naming drivers in part order to get a <code>FsmLiveCircuit[D]</code> handle. <code>live.start()</code> starts <code>Fresh</code> parts and resumes <code>Paused</code>/restored parts in one cascade; <code>await live.pause(grace)</code>, <code>live.resume()</code>, and <code>await live.close(grace)</code> manage the whole circuit and remove wire cycles under <code>--mm:arc</code>. Closed circuits (<code>open = false</code>) reject state or group timers emitting wired triggers.
             </p>
-            <snippet file="examples/e09_compose.nim" from="proc runLive(cached: bool): Future[seq[string]] {.async.} =" to="await closeCircuit(drivers)" machine="compose-client compose-worker" />
+            <snippet file="examples/e09_compose.nim" from="proc runLive(cached: bool): Future[seq[string]] {.async.} =" to-after="await live.close() # Takes the wires off, so nothing holds a driver." to="sys.log" machine="compose-client compose-worker" />
             <p>
               Importing <code>fefsm/fsm_driver</code> does not compile the product search: import <code>fefsm/fsm_composition</code> where you build and verify the circuit.
             </p>
@@ -937,10 +939,12 @@
                 <tr><td><code>TooManySteps</code></td><td>One part evaluates guards in more steps of a single cascade than <code>circuit.occurrences</code> allocates.</td></tr>
                 <tr><td><code>GuardedStart</code></td><td>A startup cascade hits a guarded transition (start arrows are unguarded).</td></tr>
                 <tr><td><code>TooManyStates</code></td><td>Reachable product states exceeded <code>circuit.maxStates</code> (default <code>FsmMaxProductStates = 65_536</code>).</td></tr>
-                <tr><td><code>verify(product)</code></td><td>Returns a report containing <code>composition</code> and <code>model</code> findings. Require <code>report.ok</code> because a halted cascade may leave the model incomplete. More than 16 distinct guards on one state and trigger of the product raise: look at <code>guardLimitProblem(toModel(product))</code> first for a large circuit.</td></tr>
-                <tr><td><code>checkCircuit(net)</code></td><td>Lists every error for which <code>compose</code> would refuse the circuit, such as a wrong wire or a duplicate part name.</td></tr>
-                <tr><td><code>verify(toModel(product))</code></td><td>Runs all 10 structural verification checks on the composed product model (catching product-level <code>Trap</code>, <code>DeadEnd</code>, or <code>Unhandled</code> bugs, including when <code>finalParts</code> is non-empty and zero final product states are reachable).</td></tr>
-                <tr><td><code>traps(product)</code> / <code>deadEnds(product)</code></td><td><code>traps</code> detects product states that cannot reach all final parts via local triggers (even when zero final product states are reachable; empty if no part has final states). <code>deadEnds</code> finds any reached non-final state with no local transition.</td></tr>
+                <tr><td><code>TooManyBranches</code></td><td>Guard-branch expansion in one cascade exceeded 65,536 outcomes (or 2,097,152 retained guard facts), or total product transitions exceeded <code>circuit.maxTransitions</code> (default <code>FsmMaxProductTransitions = 4_194_304</code>), preventing combinatorial OOM.</td></tr>
+                <tr><td><code>TooManyGuards</code></td><td>A part state-trigger pair referenced more than <code>FsmMaxCandidateGuards</code> (16) distinct guards, or guard constraint solving hit <code>FsmMaxSatNodes</code> (65,536) DPLL nodes during cascade expansion.</td></tr>
+                <tr><td><code>verify(product)</code></td><td>Total check returning both <code>composition</code> and <code>model</code> findings (including <code>TooManyGuards</code> and <code>SatLimitExceeded</code> without raising). Require <code>report.ok</code> because a halted cascade leaves the product model incomplete.</td></tr>
+                <tr><td><code>verified(net)</code> / <code>verifyCircuit(net)</code></td><td>Compile-time / runtime circuit verification producing an unforgeable <code>FsmVerifiedCircuit</code> token required by <code>bindCircuit</code>.</td></tr>
+                <tr><td><code>checkCircuit(net)</code></td><td>Lists every structural error for which <code>compose</code> would refuse the circuit, such as a wrong wire or a duplicate part name.</td></tr>
+                <tr><td><code>verify(toModel(product))</code></td><td>Runs all 12 verification checks on the composed product model (catching product-level <code>Trap</code>, <code>DeadEnd</code>, or <code>Unhandled</code> bugs, including when <code>finalParts</code> is non-empty and zero final product states are reachable).</td></tr>
               </tbody>
             </table>
           </section>
@@ -952,7 +956,7 @@
             <div class="kicker">Pillar III · Real-World Case Study</div>
             <h1>Case study: message delivery with a group</h1>
             <p class="lede">
-              Modeled after <a href="https://github.com/logos-messaging/logos-delivery/pull/4791"><code>logos-delivery</code> PR 4791</a>, <code>examples/e05_delivery.nim</code> publishes a message across transports, waits for Store confirmation inside <code>group waiting</code>, handles proof refreshes and resends with one deadline for the group, and proves strict equivalence against a 4-machine decomposition across 26 configurations.
+              Modeled after <a href="https://github.com/logos-messaging/logos-delivery/pull/4791"><code>logos-delivery</code> PR 4791</a>, <code>examples/e05_delivery.nim</code> publishes a message across transports, waits for Store confirmation inside <code>group waiting</code>, and handles proof refreshes and resends with one deadline for the group. <code>tests/test_send.nim</code> proves it strictly equivalent to the reference machine once a name view hides its own <code>MarkAdmitted</code> effect, and <code>tests/test_send_composition.nim</code> proves a 4-machine decomposition of that reference equivalent in the default mode across 26 configurations.
             </p>
           </header>
 
@@ -986,7 +990,7 @@
           <section class="section">
             <h2 id="delivery-proof">Catching a subtle policy regression via equivalence</h2>
             <p>
-              Changing <code>StoreResend -- ProofRejected</code> to abort into <code>NotPropagated</code> leaves the graph structurally valid (<code>verify</code> reports 0 findings), yet drops messages whose original copy still lands in Store. <code>compare(..., strict = true)</code> catches the exact 4-step counterexample with zero mocks:
+              Changing <code>StoreResend -- ProofRejected</code> to abort into <code>NotPropagated</code> leaves the graph structurally valid (<code>verify</code> reports 0 findings), yet drops messages whose original copy still lands in Store. <code>compare</code> catches the exact 4-step counterexample with zero mocks:
             </p>
             <snippet file="tests/test_send.nim" from="test &quot;policy change is caught by equivalence even when structure stays valid&quot;:" to="&quot;Finish&quot; in found.message" machine="send" />
           </section>
@@ -1012,9 +1016,9 @@
         <article class="page" id="page-rendering" data-group="proofs" data-title="Rendering, Diffs & Benchmarks">
           <header class="page-head">
             <div class="kicker">Pillar III · Tooling &amp; Performance</div>
-            <h1>Rendering, diffs, and step latency</h1>
+            <h1>Rendering, diffs, and benchmarks</h1>
             <p class="lede">
-              <code>$m</code>, <code>lines(m)</code> and <code>diff(a, b)</code> give the whole machine: groups, initial and final states, ambient triggers, per-state contracts and the arrows, and <code>addText</code> reads that text back. Pass <code>full = false</code> for the arrows alone. Export Mermaid <code>stateDiagram-v2</code> (with nested group containers) and Graphviz DOT — while executing at single-digit nanoseconds per step.
+              <code>$m</code>, <code>lines(m)</code> and <code>diff(a, b)</code> give the whole machine: groups, initial and final states, ambient triggers, per-state contracts and the arrows, and <code>addText</code> reads that text back. Pass <code>full = false</code> for groups, constraints, transitions, and start, entry and exit effects (leaving out <code>final</code>, trigger contracts, and an <code>initial</code> with no start effects). Export Mermaid <code>stateDiagram-v2</code> (with nested group containers) and Graphviz DOT.
             </p>
           </header>
 
@@ -1025,26 +1029,31 @@
                 <div class="wb-title">
                   <span class="wb-tag">EXPORT FORMATS</span>
                   <strong>fetch(cache = true, retry = true)</strong>
-                  <span class="wb-hint">Switch between the interactive SVG graph, canonical arrow text, Mermaid, and Graphviz DOT exports.</span>
+                  <span class="wb-hint">Switch between the interactive SVG graph, canonical arrow text, Mermaid, and Graphviz DOT exports. The Mermaid view shows <code>toMermaid(showAmbient = false)</code>, which leaves out the ambient <code>Start</code> arrows that the DOT view draws.</span>
                 </div>
               </div>
             </section>
             <details class="fold">
-              <summary>Nested laminar group export in Mermaid (<code>examples/e08_groups_constraints.nim</code>)</summary>
+              <summary>Nested laminar group export in Mermaid with <code>showAmbient = false</code> (<code>examples/e08_groups_constraints.nim</code>)</summary>
               <output-snippet example="e08_groups_constraints" from="stateDiagram-v2" to="Done --> [*]" />
             </details>
           </section>
 
           <section class="section">
-            <h2 id="benchmarks">Release step latency benchmark</h2>
+            <h2 id="benchmarks">Release step, driver, and analysis benchmarks</h2>
             <p>
-              <code>nimble bench</code> verifies identical behavior for every <code>(state, trigger, guard)</code> combination before timing 20 million steps in a <code>-d:release</code> build. <code>step</code> performs zero heap allocations, caches guards lazily, and omits constraint checks by default in release builds.
+              <code>nimble bench</code> runs three release-mode benchmarks (<code>bench_step</code>, <code>bench_driver</code>, <code>bench_analysis</code>). <code>start</code>, <code>step</code>, and <code>resolve</code> allocate zero heap memory in release builds without <code>-d:fefsmCheckConstraints</code> (verified with <code>-d:nimAllocStats</code>), with per-step cost <code>O(rows of the state + guards tested + effects fired + groups)</code> for enums up to 64 values. Measured quiescently (Nim 2.2.6, <code>-d:release</code>). The first four rows have the common loop/closure overhead subtracted, and the other three are as measured:
             </p>
             <table class="spec-table">
-              <thead><tr><th>Implementation</th><th>Latency (Nim 2.2.6, <code>-d:release</code>)</th><th>Heap allocations / step</th></tr></thead>
+              <thead><tr><th>Workload</th><th>Measured (<code>-d:release</code>)</th><th>Notes</th></tr></thead>
               <tbody>
-                <tr><td>Hand-written <code>case</code></td><td>~2.3 ns/step</td><td>0</td></tr>
-                <tr><td><code>fefsm.step</code></td><td>~6 ns/step</td><td>0</td></tr>
+                <tr><td><code>door</code> script (4s, 12 rows)</td><td>7.6 ns net (8.9 ns used)</td><td>vs 1.3 ns hand <code>case</code> (~6× loop)</td></tr>
+                <tr><td><code>door</code> random (65,536 inputs)</td><td>12.3 ns net</td><td>vs 5.9 ns hand <code>case</code> (2.1×)</td></tr>
+                <tr><td><code>delivery</code> Preferred (13s, 50r)</td><td>16.4 ns net</td><td>33 trig, 5 guard, 12 eff, 1 group</td></tr>
+                <tr><td><code>wide</code> (50s, 200r, 64 eff)</td><td>7.5–13.4 ns net</td><td>row 1 vs row 10; 2 nested groups</td></tr>
+                <tr><td><code>FsmDriver.post</code> (0/1/4 timers)</td><td>254 ns / 0.69 µs / 1.88 µs</td><td>6 allocs with 0 timers; 261–269 ns/step cascade</td></tr>
+                <tr><td>10k drivers (64 states)</td><td>6.49 MiB vs 79.0 MiB</td><td>680 B/driver shared vs copied</td></tr>
+                <tr><td><code>verify</code> / <code>compare</code> / <code>compose</code> + <code>verify</code></td><td>0.24 ms / 0.59 ms / 8.7 ms</td><td>100s verify; 255×256; 8-part <code>oneOf</code></td></tr>
               </tbody>
             </table>
           </section>
@@ -1066,17 +1075,17 @@
               <thead><tr><th>Module</th><th>Responsibility</th></tr></thead>
               <tbody>
                 <tr><td><code>fefsm</code></td><td>Umbrella re-export of the core modules below. Of <code>fsm_erasure</code> it gives the types of a model, <code>toModel</code>, <code>validateModel</code> and <code>checkModel</code>. Import <code>fefsm/fsm_erasure</code>, <code>fefsm/fsm_composition</code>, and <code>fefsm/fsm_driver</code> explicitly as needed.</td></tr>
-                <tr><td><code>fefsm/fsm_core</code></td><td><code>FsmMachine[S, T, G, E]</code>, <code>FsmSharedMachine</code>, laminar <code>FsmGroup</code>, guard constraints, <code>start</code>, <code>step</code>, <code>resolve</code> (ref &amp; <code>var</code> contexts).</td></tr>
-                <tr><td><code>fefsm/fsm_uml</code></td><td>Arrow notation (<code>--</code>, <code>--&gt;</code>, <code>/</code>, <code>!</code>, bare <code>/ Effect</code> shorthand), <code>notation</code>, <code>useNotation</code>, <code>build</code>, <code>buildVerified</code>, <code>addText</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_core</code></td><td><code>FsmMachine[S, T, G, E]</code>, laminar <code>FsmGroup</code>, guard constraints, <code>start</code>, <code>step</code>, <code>resolve</code> (ref &amp; <code>var</code> contexts, zero external deps, no <code>std/atomics</code>).</td></tr>
+                <tr><td><code>fefsm/fsm_uml</code></td><td>Arrow notation (<code>--</code>, <code>--&gt;</code>, <code>/</code>, <code>!</code>, bare <code>/ Effect</code> shorthand), <code>notation</code>, <code>useNotation</code>, <code>build</code>, <code>addText</code>.</td></tr>
                 <tr><td><code>fefsm/fsm_declaration</code></td><td><code>machine</code> macro for verified fixed machines and parameterized builders.</td></tr>
                 <tr><td><code>fefsm/fsm_implementation</code></td><td>Pure <code>implement</code> macro (supporting <code>ref</code> and <code>var</code> contexts) and compile-time binding validators.</td></tr>
-                <tr><td><code>fefsm/fsm_verification</code></td><td>Static verifier for both typed <code>FsmMachine</code> and type-erased <code>FsmModel</code>/<code>FsmProduct</code> (<code>verify</code>, <code>verified</code>, 10 finding kinds, <code>path</code>, <code>reachable</code>, <code>targets</code>).</td></tr>
-                <tr><td><code>fefsm/fsm_render</code></td><td>Canonical arrow text (<code>$</code>, <code>lines</code>), <code>diff</code>, all of the whole machine (<code>full = false</code> for the arrows alone), nested-group <code>toMermaid</code>, and <code>toDot</code>.</td></tr>
-                <tr><td><code>fefsm/fsm_coverage</code></td><td>Runtime transition–trigger coverage tracking (<code>FsmCoverage</code>, <code>initCoverage</code>, <code>record</code>, <code>merge</code>, <code>missed</code>, <code>hitCount</code>, <code>missedCount</code>, <code>totalTransitions</code>, <code>summary</code>, <code>toLcov</code>).</td></tr>
-                <tr><td><code>fefsm/fsm_equivalence</code></td><td>Behavioral equivalence checker (<code>equivalent</code> returns a <code>bool</code>, default &amp; <code>strict</code>; <code>compare</code> with a counterexample <code>trace</code>, <code>FsmNameView</code> projections).</td></tr>
-                <tr><td><code>fefsm/fsm_erasure</code></td><td><em>(Explicit import for all of it)</em> Type-erased <code>FsmModel</code>, word-level <code>FsmBits</code>, <code>toModel</code>, <code>checkModel</code>, <code>validateModel</code>, <code>stepEffects</code>, and constraint solver.</td></tr>
-                <tr><td><code>fefsm/fsm_composition</code></td><td><em>(Explicit import)</em> Multi-machine <code>FsmCircuit</code> (<code>initCircuit</code>, <code>addPart</code>, <code>wire</code>, <code>addWire</code>, <code>checkCircuit</code>, <code>toMermaid</code>, <code>toDot</code>), <code>FsmWire</code>, <code>FsmProduct</code>, <code>compose</code>, <code>verify(product)</code>, <code>toModel</code>, <code>traps</code>, <code>deadEnds</code>.</td></tr>
-                <tr><td><code>fefsm/fsm_driver</code></td><td><em>(Explicit import, requires Chronos)</em> Optional Chronos <code>FsmDriver</code> with its <code>FsmDriverPhase</code> (<code>start</code>, <code>pause</code>, <code>resume</code>, <code>close</code>, <code>restore</code>, <code>pauseAt</code>, <code>waitFinal</code>), <code>FsmHandoffMode</code>, state &amp; group timers, live circuits (<code>wire</code>, <code>bindCircuit</code>, <code>startCircuit</code>, <code>closeCircuit</code>), <code>snapshot</code>, <code>FsmScheduler</code> (<code>cascade</code>, <code>limit</code>, <code>livelocks</code>, <code>onLivelock</code>), and the <code>drive</code> macro.</td></tr>
+                <tr><td><code>fefsm/fsm_verification</code></td><td>Total static verifier for both typed <code>FsmMachine</code> and type-erased <code>FsmModel</code> (<code>verify</code>, <code>verified</code>, 12 finding kinds). The queries <code>outcomes</code>, <code>path</code> and <code>reachable</code> on a typed machine raise <code>AssertionDefect</code> at the guard and SAT limits.</td></tr>
+                <tr><td><code>fefsm/fsm_render</code></td><td>Canonical text (<code>$</code>, <code>lines</code>), 2-row bit-packed <code>diff</code> (<code>full = false</code> omits <code>final</code>, trigger contracts, and an <code>initial</code> with no start effects), nested-group <code>toMermaid</code>, and <code>toDot</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_coverage</code></td><td>Runtime transition–trigger coverage tracking (<code>FsmCoverage</code>, <code>initCoverage</code>, <code>record</code>, <code>merge</code>, <code>report</code>, <code>FsmCoverageReport</code>, <code>missed</code>, <code>totalTransitions</code>, <code>summary</code>, <code>toLcov</code>).</td></tr>
+                <tr><td><code>fefsm/fsm_equivalence</code></td><td>Hopcroft-Karp behavioral equivalence checker (<code>equivalent</code> returns a <code>bool</code>, default &amp; <code>strict</code>; <code>compare</code> with a counterexample <code>trace</code>, injective <code>withoutParts</code> / <code>FsmNameView</code>).</td></tr>
+                <tr><td><code>fefsm/fsm_erasure</code></td><td><em>(Explicit import for all of it)</em> Type-erased <code>FsmModel</code>, inline-word <code>FsmBits</code>, <code>toModel</code>, <code>checkModel</code>, <code>validateModel</code>, <code>stepEffects</code>, and iterative constraint solver.</td></tr>
+                <tr><td><code>fefsm/fsm_composition</code></td><td><em>(Explicit import)</em> Multi-machine <code>FsmCircuit</code> (<code>initCircuit</code>, <code>addPart</code>, <code>wire</code>, <code>addWire</code>, <code>checkCircuit</code>, <code>toMermaid</code>, <code>toDot</code>), <code>FsmWire</code>, <code>FsmProduct</code>, <code>compose</code>, <code>verify(product)</code>, <code>verified(net)</code>, <code>verifyCircuit(net)</code>, <code>FsmVerifiedCircuit</code>, <code>toModel</code>.</td></tr>
+                <tr><td><code>fefsm/fsm_driver</code></td><td><em>(Explicit import, <strong>experimental</strong>, requires Chronos)</em> Optional Chronos <code>FsmDriver</code>, <code>FsmSharedMachine</code>, <code>FsmDriverPhase</code> (<code>start</code>, <code>pause</code>, <code>resume</code>, <code>close</code>, <code>restore</code>, <code>pauseAt</code>, <code>waitFinal</code>), <code>FsmHandoffMode</code>, state &amp; group timers, <code>FsmLiveCircuit</code> (<code>bindCircuit</code>, <code>live.start/pause/resume/close</code>, <code>wire</code>), <code>snapshot</code>, read-only counters, <code>FsmScheduler</code> (<code>cascade</code>, <code>limit</code>, <code>livelocks</code>, <code>onLivelock</code>), and <code>drive</code>.</td></tr>
               </tbody>
             </table>
           </section>
@@ -1085,11 +1094,12 @@
             <h2 id="limits">Architectural limits</h2>
             <ul class="clean-list">
               <li>Enum parameters <code>S</code>, <code>T</code>, <code>G</code>, <code>E</code> must be contiguous 0-based enums fitting in Nim <code>set[T]</code> (up to 65,536 values). Verification enumerates valid subsets of up to <code>FsmMaxCandidateGuards = 16</code> distinct guards referenced on a single <code>(state, trigger)</code> pair, and guard-constraint SAT backtracking is capped at <code>FsmMaxSatNodes = 65_536</code> nodes.</li>
-              <li><code>compose</code> bounds single cascades at <code>FsmMaxCascadeSteps = 512</code> steps and reachable product states at <code>circuit.maxStates</code> (default <code>FsmMaxProductStates = 65_536</code>).</li>
+              <li><code>compose</code> bounds single cascades at <code>FsmMaxCascadeSteps = 512</code> steps, reachable product states at <code>circuit.maxStates</code> (default <code>FsmMaxProductStates = 65_536</code>), guard branches per cascade at 65,536 outcomes (or 2,097,152 retained guard facts), and total product transitions at <code>circuit.maxTransitions</code> (default <code>FsmMaxProductTransitions = 4_194_304</code>, <code>TooManyBranches</code>).</li>
               <li>Synchronous hooks (<code>holds</code>, <code>runEffect</code>, <code>unhandled</code>) must be <code>{.raises: [].}</code>. Perform async I/O inside Chronos activities or your own loop around <code>step</code>.</li>
               <li>Groups form a laminar containment forest (disjoint or strictly nested; partial overlaps rejected), normalized outer-to-inner on entry and inner-to-outer on exit. The orthogonal (parallel) regions of UML are modeled as independent machines wired via <code>compose</code> and <code>FsmScheduler</code>.</li>
               <li>Exported <code>machine</code> blocks, <code>implement</code> and <code>drive</code> must be declared at module top level so exported types and procs receive clean module scope. Use <code>machine private</code> for a machine inside a proc, block or test.</li>
-              <li><code>fefsm/fsm_driver</code> requires Chronos (<code>chronos &gt;= 4.4.0</code>), <code>{.gcsafe.}</code> callbacks, and a reference/handle context (not <code>var</code>); import the full module (or also <code>import chronos/asyncloop</code>). Under <code>--mm:arc</code> (without ORC's cycle collector), use the state that <code>onPause</code>, <code>onResume</code> and <code>onClose</code> get instead of a capture of the driver, call <code>close</code> on each driver that is part of a cycle (<code>closeCircuit</code> for a circuit), and clear an <code>onLivelock</code> hook that captures the scheduler or any of its drivers. Core <code>fefsm</code> has zero external dependencies and supports stack-allocated <code>var</code> value contexts.</li>
+              <li>Only one module in a program may bind hooks (<code>implement</code>, <code>drive</code>, or hand-written hooks) for a given <code>(machineType, contextType)</code> pair, declared above the first <code>step</code>/<code>start</code> call (or a <code>drive</code> that binds no hooks, including <code>hooks external</code>) for those types; a second binding needs its own nominal or <code>distinct</code> context type (two structurally equal tuple types are the same type in Nim) or <code>hooks external</code> in <code>drive</code>. Cross-module duplicate macro bindings—and a hooked <code>implement</code> or <code>drive</code> after a <code>drive</code> that binds no hooks for the same types—are rejected at compile time.</li>
+              <li><code>fefsm/fsm_driver</code> <em>(experimental)</em> requires Chronos (<code>chronos &gt;= 4.4.0</code>), <code>{.gcsafe.}</code> callbacks, and a context type without <code>var</code> (a <code>ref object</code>, or a plain value that the driver copies); import the full module (or also <code>import chronos/asyncloop</code>). Under <code>--mm:arc</code> (without ORC's cycle collector), use the state that <code>onPause</code>, <code>onResume</code> and <code>onClose</code> get instead of a capture of the driver, call <code>await live.close()</code> on circuits and <code>await d.close()</code> on drivers in cycles, and clear an <code>onLivelock</code> hook that captures the scheduler or any of its drivers. Core <code>fefsm</code> has zero external dependencies, supports stack-allocated <code>var</code> value contexts, and allocates zero heap memory in <code>start</code>, <code>step</code>, and <code>resolve</code> in release builds without <code>-d:fefsmCheckConstraints</code>.</li>
             </ul>
           </section>
 

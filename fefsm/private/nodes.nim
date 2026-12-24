@@ -10,8 +10,6 @@
 ## * No helper reports an error. The caller knows the message and its place.
 ## * A `Scope` is a value. A walker copies it at each block that opens a Nim
 ##   scope, so a name bound in the block is not known after the block.
-## * `withExitMarks` reads code before the compiler does. It knows the ways out that
-##   stand in the code, and not the ones that a template or a macro adds.
 
 import std/macros
 
@@ -53,11 +51,21 @@ proc patternNames(pattern: NimNode, into: var seq[string]) =
   case target.kind
   of nnkIdent:
     into.addName($target)
+  of nnkAccQuoted:
+    if target.len == 1 and target[0].kind == nnkIdent:
+      into.addName($target[0])
   of nnkVarTuple, nnkTupleConstr, nnkPar:
     for part in target:
       patternNames(part, into)
+  of nnkExprColonExpr:
+    if target.len >= 1:
+      patternNames(target[0], into)
   else:
     discard
+
+proc patternNames*(pattern: NimNode): seq[string] =
+  ## The names that `pattern` binds.
+  patternNames(pattern, result)
 
 proc bindingNames*(def: NimNode): seq[string] =
   ## The names that one definition of a `let`, `var` or `const` section binds.
@@ -78,8 +86,8 @@ proc bindingNames*(def: NimNode): seq[string] =
 
 proc sectionNames*(section: NimNode, constTuples = false): seq[string] =
   ## The names that a `let`, `var` or `const` section binds. A `const` section
-  ## that unpacks a tuple (`const (a, b) = ...`) binds its names only with
-  ## `constTuples`: `build` reads such a section, and `machine` does not.
+  ## that unpacks a tuple (`const (a, b) = ...`) binds its names when
+  ## `constTuples` is true.
   for def in section:
     let binds =
       if section.kind == nnkConstSection:
@@ -90,11 +98,139 @@ proc sectionNames*(section: NimNode, constTuples = false): seq[string] =
       for name in bindingNames(def):
         result.addName(name)
 
-proc loopNames*(loop: NimNode): seq[string] =
-  ## The loop variables of a `for` statement. Its last two children are the
-  ## iterated expression and the body.
+proc conditionNames*(condition: NimNode, guaranteedOnly = false): seq[string] =
+  ## Names bound inside a condition expression (e.g. `if (let x = f(); x != A):`
+  ## or `if (let x = f(); x).ord > 0:`). Walks through every subexpression that
+  ## does not open its own lexical scope. When `guaranteedOnly` is true, only
+  ## names bound on every compile-time path (ignoring untyped calls/templates
+  ## and partial `when` expressions) are reported.
+  case condition.kind
+  of nnkStmtList, nnkStmtListExpr:
+    for stmt in condition:
+      if stmt.kind in {nnkLetSection, nnkVarSection, nnkConstSection}:
+        for name in sectionNames(stmt, constTuples = true):
+          result.addName(name)
+        if stmt.kind != nnkConstSection:
+          for name in conditionNames(stmt, guaranteedOnly):
+            result.addName(name)
+      else:
+        for name in conditionNames(stmt, guaranteedOnly):
+          result.addName(name)
+  of nnkWhenStmt:
+    var hasElse = false
+    var branchLists: seq[seq[string]]
+    for branch in condition:
+      if branch.kind in {nnkElifBranch, nnkElse, nnkElifExpr, nnkElseExpr} and
+          branch.len > 0:
+        if branch.kind in {nnkElse, nnkElseExpr}:
+          hasElse = true
+        var names: seq[string]
+        if branch[^1].kind in {nnkStmtList, nnkStmtListExpr}:
+          for name in conditionNames(branch[^1], guaranteedOnly):
+            names.addName(name)
+        else:
+          let stmt = branch[^1]
+          if stmt.kind in {nnkLetSection, nnkVarSection, nnkConstSection}:
+            for name in sectionNames(stmt, constTuples = true):
+              names.addName(name)
+            if stmt.kind != nnkConstSection:
+              for name in conditionNames(stmt, guaranteedOnly):
+                names.addName(name)
+          else:
+            for name in conditionNames(stmt, guaranteedOnly):
+              names.addName(name)
+        branchLists.add(names)
+    if guaranteedOnly:
+      if hasElse and branchLists.len > 0:
+        for name in branchLists[0]:
+          var inAll = true
+          for i in 1 ..< branchLists.len:
+            if not branchLists[i].hasName(name):
+              inAll = false
+              break
+          if inAll:
+            result.addName(name)
+    else:
+      for names in branchLists:
+        for name in names:
+          result.addName(name)
+  of nnkBlockStmt, nnkBlockExpr, nnkIfStmt, nnkIfExpr,
+      nnkCaseStmt, nnkTryStmt, nnkForStmt, nnkWhileStmt, nnkDefer, nnkStaticStmt,
+      nnkProcDef, nnkFuncDef, nnkIteratorDef, nnkTemplateDef, nnkMethodDef,
+      nnkConverterDef, nnkMacroDef, nnkLambda, nnkDo:
+    discard
+  of nnkInfix:
+    if not (condition.len == 3 and condition[0].eqIdent("=>")):
+      for child in condition:
+        for name in conditionNames(child, guaranteedOnly):
+          result.addName(name)
+  of nnkCall, nnkCommand:
+    # A call in untyped AST may be a template/macro that scopes or drops args.
+    if guaranteedOnly:
+      return
+    if condition.len > 0 and condition[0].kind == nnkIdent and (
+        condition[0].eqIdent("assert") or condition[0].eqIdent("doAssert") or
+        condition[0].eqIdent("compiles") or condition[0].eqIdent("defined") or
+        condition[0].eqIdent("declared") or condition[0].eqIdent("declaredInScope") or
+        condition[0].eqIdent("typeof") or condition[0].eqIdent("sizeof")):
+      return
+    # A block that a call takes belongs to the called routine.
+    for child in condition:
+      if child.kind notin {
+        nnkStmtList, nnkOfBranch, nnkElifBranch, nnkElse, nnkExceptBranch, nnkFinally
+      }:
+        for name in conditionNames(child, guaranteedOnly):
+          result.addName(name)
+  else:
+    for child in condition:
+      for name in conditionNames(child, guaranteedOnly):
+        result.addName(name)
+
+proc statementNames*(stmt: NimNode, guaranteedOnly = false): seq[string] =
+  ## The names that a statement puts into the scope around it, besides the names
+  ## that its own section declares. These are the locals of a `(;)` expression,
+  ## which opens no scope (`let n = (let x = f(); x.ord)`), and the name of a
+  ## template with no parameter, which needs no parentheses. A walker goes into a
+  ## `when` statement and a pragma block itself.
+  case stmt.kind
+  of nnkTemplateDef:
+    if stmt.len >= 4 and stmt[2].kind == nnkEmpty and stmt[3].len <= 1:
+      result = patternNames(stmt[0])
+  of nnkStmtList, nnkConstSection, nnkTypeSection, nnkWhenStmt, nnkPragmaBlock:
+    discard
+  else:
+    result = conditionNames(stmt, guaranteedOnly)
+
+proc loopNames*(loop: NimNode, guaranteedOnly = false): seq[string] =
+  ## The names that the header of a `for` statement binds for its body. These are
+  ## the locals of the iterated expression (`for x in (let xs = f(); xs):`) and
+  ## the loop variables. The last two children of the statement are the iterated
+  ## expression and the body.
+  if loop.len >= 2:
+    result = conditionNames(loop[^2], guaranteedOnly)
   for i in 0 ..< loop.len - 2:
     patternNames(loop[i], result)
+
+proc lambdaNames*(params: NimNode): seq[string] =
+  ## The parameters of a `std/sugar` lambda, from the left side of its `=>`:
+  ## `x`, `(x, y: int)` or `(x: int) -> int`.
+  var list = patternTarget(params)
+  if list.kind == nnkInfix and list.len == 3 and list[0].eqIdent("->"):
+    list = list[1]
+  patternNames(list, result)
+
+proc exceptNames*(branch: NimNode): seq[string] =
+  ## The bound names of an `except` branch (e.g. `except E as e`).
+  for i in 0 ..< branch.len - 1:
+    let spec = branch[i]
+    if spec.kind == nnkInfix and spec.len >= 3 and spec[0].eqIdent("as"):
+      patternNames(spec[2], result)
+
+proc isAndOr*(n: NimNode): bool =
+  ## True for `a and b` and `a or b`. Nim reads the two operands in order in one
+  ## scope, so a local of the left one (`(let x = f(); x > 0) and x < 9`) is
+  ## known in the right one.
+  n.kind == nnkInfix and n.len == 3 and (n[0].eqIdent("and") or n[0].eqIdent("or"))
 
 # --- Scope --------------------------------------------------------------------
 
@@ -142,7 +278,8 @@ iterator branchStmts*(whenStmt: NimNode): NimNode =
   ## Each statement in the branches of a `when` statement. It opens no scope in
   ## Nim, so what a branch declares holds for the statements after the `when`.
   for branch in whenStmt:
-    if branch.kind in {nnkElifBranch, nnkElse} and branch.len > 0:
+    if branch.kind in {nnkElifBranch, nnkElse, nnkElifExpr, nnkElseExpr} and
+        branch.len > 0:
       if branch[^1].kind in {nnkStmtList, nnkStmtListExpr}:
         for stmt in branch[^1]:
           yield stmt
@@ -187,81 +324,3 @@ proc withPlace*(n, place: NimNode): NimNode =
     for child in node:
       stamp(child)
   stamp(result)
-
-# --- Ways out of a block --------------------------------------------------------
-
-type
-  ExitMarks* = object
-    ## The calls that `withExitMarks` puts into a block of code.
-    jump*: NimNode ## Before a `break` or a `continue` that leaves the block.
-    leave*: NimNode ## Before a `return`.
-    fail*: NimNode ## Before a `raise`.
-    cleanup*: NimNode
-      ## Takes the code of a `finally` or a `defer` as one more argument.
-
-  Enclosing = object
-    ## What stands around a statement inside of the block.
-    loop: bool ## A loop: a `continue` stays in the block.
-    breakable: bool ## A loop or a `block`: a `break` with no label stays in it too.
-    labels: seq[NimNode] ## The labels of these `block` statements.
-
-proc breaksOut(n: NimNode, around: Enclosing): bool =
-  ## True when the `break` or `continue` statement `n` leaves the block of code.
-  if n.kind == nnkContinueStmt:
-    return not around.loop
-  if n[0].kind == nnkEmpty:
-    return not around.breakable
-  for label in around.labels:
-    if label.eqIdent(n[0]):
-      return false
-  true
-
-proc markReturn(n: NimNode, marks: ExitMarks): NimNode =
-  ## The `return` statement `n` behind its mark. The value can raise, so it comes
-  ## before the mark. The compiler makes the same assignment of a `return` with a
-  ## value, so the value keeps its type. A name or a literal raises nothing.
-  result = newStmtList()
-  if n[0].kind notin AtomicNodes:
-    let value = n[0]
-    result.add(
-      if value.kind == nnkAsgn: value
-      else: newNimNode(nnkAsgn, n).add(ident"result", value)
-    )
-    n[0] = newEmptyNode()
-  result.add(marks.leave.withPlace(n), n)
-
-proc markAll(n: NimNode, marks: ExitMarks, around: Enclosing): NimNode =
-  ## The work of `withExitMarks`. It changes the children of `n` in place.
-  result = n
-  var inside = around
-  case n.kind
-  of RoutineNodes:
-    return # A `return` in it ends the routine and not the block.
-  of nnkForStmt, nnkWhileStmt:
-    inside.loop = true
-    inside.breakable = true
-  of nnkBlockStmt, nnkBlockExpr:
-    inside.breakable = true
-    inside.labels.add(n[0])
-  else:
-    discard
-  for i in 0 ..< n.len:
-    # The body of a loop or of a `block` is its last child.
-    n[i] = markAll(n[i], marks, if i == n.len - 1: inside else: around)
-  case n.kind
-  of nnkReturnStmt:
-    result = n.markReturn(marks)
-  of nnkBreakStmt, nnkContinueStmt:
-    if n.breaksOut(around):
-      result = newStmtList(marks.jump.withPlace(n), n)
-  of nnkRaiseStmt:
-    result = newStmtList(marks.fail.withPlace(n), n)
-  of nnkFinally, nnkDefer:
-    n[0] = newStmtList(marks.cleanup.withPlace(n).add(n[0]))
-  else:
-    discard
-
-proc withExitMarks*(body: NimNode, marks: ExitMarks): NimNode =
-  ## A copy of `body` with the calls of `marks` at each way out of `body`. A routine
-  ## inside of `body` stays as it is.
-  markAll(body.copyNimTree, marks, Enclosing())

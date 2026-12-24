@@ -133,14 +133,14 @@ suite "Operators of notation":
     m.add(Idle -- Go / {Log} --> Run)
     m.add(Idle -- {Go, Retry} / Log --> Run)
     m.add(Idle -- {Go, Retry} / {Log, Beep} --> Run)
-    m.add(Idle -- Go / Log / Beep --> Run)
+    m.add(Idle -- Go / {Log, Beep} --> Run)
     m.add(Idle -- Go[Ready] / Log --> Run)
-    m.add(Idle -- Go[!Ready, Fast] / {Log} / Beep --> Run)
+    m.add(Idle -- Go[!Ready, Fast] / {Log, Beep} --> Run)
     m.add(Idle -- {Go, Retry}[!Ready, !Fast] / {Log})
     m.add({Idle, Wait} -- Go / Log --> Run)
     m.add({Idle, Wait} -- Retry[Fast] / {Beep})
     m.add(entry(Idle) / Log)
-    m.add(Wait.entry / {Log} / Beep)
+    m.add(Wait.entry / {Log, Beep})
     m.add(entry({Wait, Run}) / {Beep})
     m.add(exit(Idle) / {Log})
     m.add(exit({Wait, Run}) / Beep)
@@ -157,14 +157,14 @@ suite "Operators of notation":
       Idle -- Go / {Log} --> Run
       Idle -- {Go, Retry} / Log --> Run
       Idle -- {Go, Retry} / {Log, Beep} --> Run
-      Idle -- Go / Log / Beep --> Run
+      Idle -- Go / {Log, Beep} --> Run
       Idle -- Go[Ready] / Log --> Run
-      Idle -- Go[!Ready, Fast] / {Log} / Beep --> Run
+      Idle -- Go[!Ready, Fast] / {Log, Beep} --> Run
       Idle -- {Go, Retry}[!Ready, !Fast] / {Log}
       {Idle, Wait} -- Go / Log --> Run
       {Idle, Wait} -- Retry[Fast] / {Beep}
       entry(Idle) / Log
-      Wait.entry / {Log} / Beep
+      Wait.entry / {Log, Beep}
       entry({Wait, Run}) / {Beep}
       exit(Idle) / {Log}
       exit({Wait, Run}) / Beep
@@ -217,23 +217,40 @@ machine plain:
 
   moduleCases: seq[Case] = @[
     (
-      "imported_plain", 0, "an arrow with no guard and no effect needs only the import",
+      "machine_declares_no_operators", 0, "a machine declares no operators in its own module (R02-04)",
       """
-import fefsm, doors
-var m = PlainMachine.init(initial = Up)
-m.add(Up -- Flip --> Down)
-m.add({Up, Down} -- {Flip} --> Up)
-doAssert m.transitions(Up).len == 2
+import fefsm
+machine lamp:
+  initial Off
+  Off -- Flip --> On
+  On -- Flip --> Off
+  triggers Off, Flip
+  triggers On, Flip
+doAssert not compiles(Off -- Flip --> On)
+useNotation(LampMachine)
+doAssert $(Off -- Flip --> On)[0] == "Off -- Flip --> On"
 """,
       "",
     ),
     (
-      "imported_no_operators", 2, "the operators of a machine stay in its module",
+      "imported_plain", 0, "machine does not export `--`, while build and addText work without notation",
+      """
+import fefsm, doors
+doAssert not compiles(Up -- Flip --> Down)
+let built = PlainMachine.build(initial = Up):
+  Up -- Flip --> Down
+  {Up, Down} -- {Flip} --> Up
+doAssert built.transitions(Up).len == 2
+""",
+      "",
+    ),
+    (
+      "imported_no_operators", 2, "the operators of a machine stay out of importers",
       """
 import fefsm, doors
 discard Closed -- Open / Creak --> Ajar
 """,
-      "type mismatch",
+      "undeclared identifier: '--'",
     ),
     (
       "imported_use", 0, "useNotation gives each operator to a module that imports the types",

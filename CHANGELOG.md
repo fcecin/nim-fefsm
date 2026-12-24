@@ -2,6 +2,194 @@
 
 All notable changes to `fefsm` are documented in this file.
 
+## 3.0.0 — 2026-12-24
+
+An architectural convergence release that simplifies the public surface, makes
+offline verification and composition total, hardens live circuits and Chronos
+SRE observability, and closes asymptotic and memory-density bottlenecks while
+separating core `fefsm` (SemVer-frozen at 3.x) from the optional, evolving
+`fefsm/fsm_driver` runtime.
+
+### Breaking changes
+
+**Scheduler & Livelock (`fefsm/fsm_driver`)**
+
+- `cascade` is now a proc taking a synchronous closure:
+  `proc cascade*(s: FsmScheduler, batch: proc() {.gcsafe, raises: [].})`.
+  Write `sched.cascade do ():` instead of `sched.cascade:`. Recoverable
+  exceptions, `await`, `break`, `continue`, and `?` early returns inside a
+  cascade batch are now rejected at compile time (removing 150+ lines of fragile
+  AST exit-rewriting). A bare `return` still compiles, but it ends only the
+  batch: the code after the `cascade` call still runs.
+- A livelock no longer auto-recovers half-executed drivers or auto-reopens their
+  visits/activities. Instead, the scheduler drops queued events (`onDrop`),
+  cancels queued starts, pauses every running driver that stepped in the failed
+  cascade (`onPause` runs after all stepped drivers transition to `Paused`), and
+  reports the incident to `onLivelock` with a new `FsmLivelock.refused: string`
+  field (`"State -- Trigger"` or `""` for `Jobs`). The owner decides whether to
+  `resume` or `close` each driver (`restore` takes a fresh driver only).
+
+**Verified Live Circuits (`fefsm/fsm_composition`, `fefsm/fsm_driver`)**
+
+- `bindCircuit` now requires a `FsmVerifiedCircuit` token produced by
+  `verified(net)` (compile-time) or `verifyCircuit(net)` (runtime, raising
+  `AssertionDefect` with all findings if verification fails; call
+  `verify(compose(net))` first to inspect findings as a `FsmProductReport`),
+  preventing accidental binding of unverified or defective circuits.
+- `bindCircuit` returns a `FsmLiveCircuit[D]` handle whose methods
+  `live.start()`, `await live.pause(grace)`, `live.resume()`, and
+  `await live.close(grace)` replace the free `startCircuit` and `closeCircuit`
+  helpers. `live.start()` starts `Fresh` parts and resumes `Paused`/restored
+  parts in exact circuit order inside one cascade.
+- Closed circuits (`open = false`) now reject state and group timers whose
+  triggers are wired internally by the circuit (both at `bindCircuit` time and
+  on subsequent `after`/`at`/`afterGroup`/`atGroup` calls).
+
+**Verification, Composition & Equivalence**
+
+- `verify` (typed and erased), `compose`, and `compare` are now **total** over
+  valid machines and circuits. A circuit is valid when `checkCircuit(net)` is
+  empty; a part whose guard constraints alone exceed `FsmMaxSatNodes` is an
+  error there, and `compose` still raises for it:
+  - Added `FsmFindingKind.TooManyGuards` and `FsmFindingKind.SatLimitExceeded`.
+    When either occurs, `Unreachable`, `Trap`, and `DeadEnd` findings are
+    omitted rather than emitting false positives.
+  - Added `FsmCompositionKind.TooManyBranches` (capping guard-branch expansion in
+    `compose` at 65,536 outcomes per cascade and total product transitions at
+    `circuit.maxTransitions`, default `FsmMaxProductTransitions = 4_194_304`, to
+    prevent combinatorial OOM blowups) and `FsmCompositionKind.TooManyGuards`.
+  - Witness paths across all findings of a single `verify` or `compose` report
+    share a `FsmMaxReportHops` (`1_048_576`) hop budget (`pathOmitted = true` in
+    `verify`), preventing `O(S^2)` memory blowups on long product chains.
+  - Removed `guardLimitProblem`, `targets`, `fixedTarget`, `traps(product)`, and
+    `deadEnds(product)` (use `verify(product)` / `verify(m)`).
+- `withoutParts(hidden, rename)` replaces the `PartScope` guard-name-collision
+  workarounds with strict injectivity over used guards, per-state accepted
+  triggers, and same-step non-hidden effects. Pass explicit `rename` entries
+  when two parts share a guard name both use (with a constraint or without one)
+  or emit two distinct same-named effects in one step; otherwise `compare`
+  returns `invalid = true` and `equivalent` is `false`.
+- `FsmProductLayout` and its ID-packing helpers moved to `fefsm/private/layout`.
+- Removed `partsStepped`, `triggerPart`, and `guardPart` from `FsmModel` /
+  `FsmModelTransition` and `FsmProduct` / `FsmProductTransition`. The names of a
+  composed product give the part of each trigger and guard (`compose` names them
+  `part.Name`, and part names cannot contain `.`); `partsStepped` has no
+  replacement.
+- Removed `sameNames()` from `fefsm/fsm_equivalence` (omit `view` or pass
+  `FsmNameView()`).
+
+**Core, Notation & Coverage**
+
+- `FsmSharedMachine` and `newFsmSharedMachine` moved out of `fefsm/fsm_core`
+  into `fefsm/fsm_driver` (removing `std/atomics` from core `fefsm`).
+- Removed `M.buildVerified(...)` (use `verified(M.build(...))`), `transition()`,
+  the three `accepted: set[T]` overloads of `resolve`/`step`, and `std/options`
+  from `fsm_core`.
+- Removed chained `/` effect syntax (`A -- T / E1 / E2 --> B`); write `/ {E1, E2}`
+  so unordered set semantics are unambiguous. Bare single-effect `/ E1` remains.
+- `machine` no longer declares arrow operators (`--`, `!`, `[]`, `/`, `entry`,
+  `exit`), including in its own module. Standalone raw arrows outside `machine`,
+  `build`, and `addText` require `useNotation(NameMachine)`.
+- `FsmDriver.dropped`, `aborted`, and `invalidEvents` are now read-only `func`
+  accessors (not mutable fields).
+- Replaced `FsmCoverage.init`, `hitCount`, and `missedCount` with
+  `initCoverage(m)` and `cover.report(m): FsmCoverageReport` (`rows`,
+  `rowsComplete`, `rowsTouched`, `missed`).
+- `implement` and `drive` now refuse, at compile time, a block whose machine type
+  and context type a block of another module binds already (as well as a hooked
+  `implement` or `drive` after a `drive` that binds no hooks—including
+  `hooks external`—for the same types). Nim keeps one instance of `step`,
+  `start`, and `newFsmDriver` for each set of types, so the second block ran the
+  hooks of the first one. Give one block a context type of its own (or a
+  `distinct` type), move the hooked block first, or write `hooks external` in `drive`.
+
+### Migrating from 2.x to 3.0.0
+
+Items in bold compile or behave differently at runtime; review them first.
+
+| 2.x | 3.0.0 |
+| --- | --- |
+| **a bare `return` in a `cascade` block** | ends only the batch, not the enclosing proc: queued work runs, then execution continues after `cascade` (re-check the condition after the call) |
+| **drivers continuing automatically after a livelock** | stepped drivers are `Paused` (`onPause` runs); inspect `FsmLivelock.refused` and call `resume` or `close` (`restore` takes a fresh driver only) |
+| **timers firing wired triggers on a closed circuit (`open = false`)** | rejected by `bindCircuit` and `after`/`at`/`afterGroup`/`atGroup`; set `open = true` or remove the timer |
+| **exhaustive `case finding.kind:` on `FsmFindingKind` or `FsmCompositionKind`** | handle `TooManyGuards` + `SatLimitExceeded` (`FsmFindingKind`) and `TooManyBranches` + `TooManyGuards` (`FsmCompositionKind`) |
+| **`verify` / `compose` / `compare` hitting guard, SAT, or branch limits** | returns structured findings (`TooManyGuards`, `SatLimitExceeded`, `TooManyBranches`) or `invalid = true` instead of raising `AssertionDefect`. `compose` still raises for a part whose guard constraints alone exceed `FsmMaxSatNodes`; `checkCircuit(net)` lists it first |
+| **`withoutParts()` with colliding used guards or same-step effects** | `compare` returns `invalid = true` and `equivalent` is `false`; pass `withoutParts(rename = @[("a.G", "AG"), ("b.G", "BG")])` |
+| `sched.cascade:` | `sched.cascade do ():` |
+| `net.bindCircuit(drivers); startCircuit(drivers); await closeCircuit(drivers)` | `const vc = verified(net); let live = vc.bindCircuit(drivers); live.start(); await live.close()` |
+| `M.buildVerified(...):` | `verified(M.build(...) do: ...)` (inside a call, the block needs `do:`) |
+| `A -- T / E1 / E2 --> B` | `A -- T / {E1, E2} --> B` |
+| raw arrows (`m.add(A -- T[!G] --> B)`) in the module of a `machine` block | call `useNotation(NameMachine)` first |
+| `m.transition(s, t, facts)` | `let rank = m.select(s, t, facts)`; read `m.transitions(s)[rank]` if `rank >= 0` |
+| `resolve` / `step` with `accepted = {...}` | check `trigger in accepted` before calling `resolve` / `step` |
+| `FsmProductLayout` from `fsm_composition` | read `product.partStates` and name tables on `FsmProduct` |
+| `partsStepped`, `triggerPart`, `guardPart` on `FsmModel` / `FsmProduct` | read the part from the name, as in `"client.Submit"` of `model.triggers` and `"worker.Cached"` of `model.guards` (`partsStepped` has no replacement) |
+| `sameNames()` from `fsm_equivalence` | omit `view` or pass `FsmNameView()` |
+| `import fefsm` for `FsmSharedMachine` | `import fefsm/fsm_driver` |
+| `FsmCoverage.init(m)`, `cover.hitCount(m)`, `cover.missedCount(m)` | `initCoverage(m)`, `let r = cover.report(m)` (`r.rowsComplete`, `r.rowsTouched`, `r.missed`) |
+| `guardLimitProblem(model)`, `traps(product)`, `deadEnds(product)` | `verify(model)` / `verify(product)` |
+| `m.targets(s, t)` / `m.fixedTarget(s, t)` | inspect `m.outcomes(s, t)` (unlike total `verify`, `outcomes`/`reachable`/`path` raise `AssertionDefect` at the guard and SAT limits) |
+| `d.dropped = 0` | counters are read-only (`d.dropped`, `d.aborted`, `d.invalidEvents`, `d.unhandledEvents`, `d.skippedActivities`) |
+| two modules that bind one machine type to one context type (or a hooked `implement`/`drive` after a `drive` that binds no hooks, including `hooks external`, for the same types) | refused at compile time; give one block a context type of its own (or a `distinct` type), place the hooked block first, or write `hooks external` in `drive` |
+
+### Added
+
+- **Driver SRE observability (`fefsm/fsm_driver`):** Read-only `d.unhandledEvents`
+  and `d.skippedActivities` counters (and matching fields on `FsmDriverSnapshot`
+  and `$snapshot`), plus `FsmLivelock.refused`.
+- **`build` and `addText` without `notation`:** `M.build(...)` and `m.addText(...)`
+  now work without calling `notation(...)` first.
+- **Expanded benchmark suite (`nimble bench`):** Added subtracted `empty body`
+  baseline, randomized `door`, real-world `delivery` (`Preferred`), and 50-state
+  200-row 64-effect `wide` workloads in `benchmarks/bench_step.nim`, plus new
+  `benchmarks/bench_driver.nim` and `benchmarks/bench_analysis.nim`.
+
+### Changed & Performance
+
+- **`O(S + E)` reverse-BFS** for `Trap` and `DeadEnd` in `verify` (was `O(S * E)`).
+- **Single-pass `(state, trigger)` verification** with connected-component
+  constraint filtering (`restrictedClauses`) and **prefix-pruned Gray-code**
+  enumeration, allowing two-state 16-guard `implies` chains to verify at compile
+  time within Nim's default 10M VM loop budget.
+- **Iterative heap-stack DPLL solver** (lazily allocating only when an
+  `exhaustive` clause branches, keeping zero heap allocations on unit-propagation
+  paths) instead of recursion.
+- **Bit-twiddling `setMembers`** (`countTrailingZeroBits`) in `fsm_core` and
+  `FsmBits` (`inline0: uint64` + overflow `extra`), giving `O(effects fired)`
+  effect dispatch on <=64-value enums and zero heap allocations for small bitsets.
+- **Hopcroft-Karp union-find** in `compare` / `equivalent` (255 vs 256 coprime
+  rings now complete in `< 1 ms` instead of exploring 65,280 pairs).
+- **Bounded 2-row bit-packed LCS** in `diff` (capped at `2^30` line pairs /
+  128 MiB with equal-suffix trimming and remove/add fallback), eliminating
+  unbounded `O(N * M)` integer matrix allocations.
+- **`sink` move in `toModel(product)` and `verify(product)`**, avoiding full
+  product table duplication on rvalue calls like `verify(compose(net))`.
+- **Flat `delays`/`deadlines` sequences** on `FsmDriver` (680 B/driver for 10k
+  64-state shared drivers) and **per-driver settle deduplication** across cascades.
+- **`handoffGrace` measured from activity cancellation** across rapid visits
+  (reporting each stuck activity at most once instead of resetting the timer on
+  every state transition).
+
+### Fixed
+
+- Compile-time rejection of hand-written 3-arg `runEffect`/`holds` whose event
+  type does not match the event passed to `step` (preventing silent fallback to
+  2-arg hooks).
+- Dynamic/local single-effect expressions in parameterized `machine` blocks.
+- `pauseFor` `try/finally` preserving unserved `pauseAt` requests if `onPause`
+  raises a `Defect`.
+- `withLiveCtx` reading `FsmLiveBox.value` for `ref` contexts inside `drive`.
+- `mermaidEscaped` escaping `&` and `<` and joining multi-line state boxes with
+  `\n`.
+- `verify(FsmModel)` checking `Undeclared` against accepted triggers even when a
+  hand-built model omits `declared`.
+- Unhandled `FsmFiredTransition.transition.internal` initialized to `false` and
+  self-aliasing safety in `addAt`.
+- `examples/e06_driver.nim` counting attempts inside `ask()` instead of a timeout
+  effect (so a slow `Sequential` handoff never consumes retry budget on skipped
+  visits) and `examples/e05_delivery.nim` bounding `Admission` with a timeout and
+  asserting `SendEffect.high == SendEffect.Finish`.
+
 ## 2.0.0 — 2026-12-21
 
 A major release that removes synonyms, implicit rules and overlapping flags while adding
@@ -94,7 +282,7 @@ so check them first.
 | **`d.start()` after a stop or a `restore`** | `d.resume()`, and `d.resume(event)` |
 | **`except AssertionDefect` around a livelock** | `s.onLivelock`, or read `s.livelocks` |
 | **code that reads `$m`, `lines(m)` or `diff(a, b)`** | pass `full = false` for the short form |
-| **`d.isRunning` right after `d.start()` in a `cascade` block or hook** | false until the scheduler runs the start; `d.phase` is `Starting` until then |
+| **`d.isRunning` right after `d.start()` in a `cascade` closure or a hook that a running cascade calls** | false until the scheduler runs the start; `d.phase` is `Starting` until then |
 | **a builder `machine f(params):` whose result has findings** | raises `AssertionDefect` in a debug build; `machine unchecked f(params):` opts out |
 | **an `FsmCoverage` that no machine initialized** | raises `AssertionDefect`; call `initCoverage(m)` first |
 | **an exception in a `cascade` block after a `start`** | the start does not run; call it again |

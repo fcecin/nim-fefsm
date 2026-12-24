@@ -31,7 +31,7 @@ jobs:
             mm: orc
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: ${{ matrix.nim }}
       - name: Run core suites without Chronos installed
@@ -45,6 +45,9 @@ jobs:
             echo "=== $t (${{ matrix.mm }}, zero-deps) ==="
             nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
+          echo "=== test_core (-d:nimAllocStats) ==="
+          nim c -r -d:fefsmNoChronos -d:nimAllocStats --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build tests/test_core.nim
+          nim c -r -d:fefsmNoChronos -d:release -d:nimAllocStats --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build tests/test_core.nim
           echo "=== core examples (no chronos) ==="
           for ex in e01_turnstile e02_door e03_config e04_async e08_groups_constraints; do
             nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
@@ -107,9 +110,10 @@ jobs:
             mm: orc
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: ${{ matrix.nim }}
+          packages-list: "true"
       - name: Run core suites without Chronos installed (macOS)
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -122,6 +126,9 @@ jobs:
             echo "=== $t (${{ matrix.mm }}, zero-deps) ==="
             nim c -r -d:fefsmNoChronos --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build "$t"
           done
+          echo "=== test_core (-d:nimAllocStats) ==="
+          nim c -r -d:fefsmNoChronos -d:nimAllocStats --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build tests/test_core.nim
+          nim c -r -d:fefsmNoChronos -d:release -d:nimAllocStats --mm:${{ matrix.mm }} --threads:on --hints:off --outdir:build tests/test_core.nim
           echo "=== core examples (no chronos) ==="
           for ex in e01_turnstile e02_door e03_config e04_async e08_groups_constraints; do
             nim c --mm:${{ matrix.mm }} --hints:off --outdir:build "examples/$ex.nim"
@@ -131,7 +138,7 @@ jobs:
           done
       - name: Install optional Chronos driver dependency
         shell: bash
-        run: nimble install -y "chronos@>=4.4.0"
+        run: nimble install -y --solver:legacy "chronos@>=4.4.0"
       - name: Run all tests
         shell: bash
         run: |
@@ -168,9 +175,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
+          packages-list: "true"
       - name: Check the package file
         shell: bash
         run: nimble check
@@ -221,12 +229,13 @@ jobs:
             defects: fatal
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
+          packages-list: "true"
       - name: Install optional Chronos driver dependency
         shell: bash
-        run: nimble install -y "chronos@>=4.4.0"
+        run: nimble install -y --solver:legacy "chronos@>=4.4.0"
       - name: Run all tests
         shell: bash
         run: |
@@ -240,7 +249,7 @@ jobs:
                 nim c --panics:on --threads:on --hints:off --outdir:build "$t"
                 # A filter that matches no test passes too, so each one runs
                 # alone and must show a test that passed.
-                for filter in 'Livelock recovery::*' 'wait and withTimeout*' 'Driver lifetime::*'; do
+                for filter in 'Livelock containment::*' 'wait and withTimeout*' 'Driver lifetime::*'; do
                   echo "=== $t (${{ matrix.flags }}, '$filter') ==="
                   build/test_driver "$filter" | tee build/filter.out
                   if ! grep -qF '[OK]' build/filter.out; then
@@ -275,12 +284,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
+          packages-list: "true"
       - name: Install optional Chronos driver dependency
         shell: bash
-        run: nimble install -y "chronos@>=4.4.0"
+        run: nimble install -y --solver:legacy "chronos@>=4.4.0"
       - name: Check each module for each system
         shell: bash
         run: |
@@ -296,7 +306,9 @@ jobs:
       - name: Build the API docs with no broken link
         shell: bash
         run: |
-          for m in fefsm.nim fefsm/fsm_composition.nim fefsm/fsm_driver.nim; do
+          # `nim doc` documents only the module it receives, not its imports,
+          # so check every public module explicitly.
+          for m in fefsm.nim fefsm/*.nim; do
             echo "=== nim doc $m ==="
             nim doc --hints:off --warningAsError:BrokenLink:on --outdir:build/apidocs "$m"
           done
@@ -309,9 +321,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: ./.github/actions/setup-nim
         with:
           nim-version: "2.2.6"
+          packages-list: "true"
       - name: Show the tools of the docs task
         shell: bash
         run: |

@@ -2,8 +2,9 @@
 ## positive & negated guards, guard constraints, groups, 2-arg/3-arg hooks,
 ## `ref object` events, and observer-only `unhandled`.
 
-import std/[options, sets, strutils, tables, unittest]
+import std/[sets, strutils, tables, unittest]
 import fefsm, fefsm/fsm_erasure
+import fefsm/private/shared
 
 type
   S = enum
@@ -92,6 +93,9 @@ proc holds(c: Ctx, g: G): bool =
   c.asked.add(g)
   g in c.facts
 
+proc holds(c: Ctx, g: G, trig: T): bool =
+  holds(c, g)
+
 proc runEffect(c: Ctx, e: E, ev: Ev) =
   if e == NotePayload:
     c.log.add("payload:" & ev.tag)
@@ -100,6 +104,123 @@ proc runEffect(c: Ctx, e: E, ev: Ev) =
 
 proc runEffect(c: Ctx, e: E) =
   c.log.add($e)
+
+proc runEffect(c: Ctx, e: E, trig: T) =
+  runEffect(c, e)
+
+type
+  PS = enum PIdle, PDone
+  PT = enum PGo
+  PG = enum PGuard
+  PE = enum PAct, PEntry
+  PEv = object
+    trigger: PT
+    tag: int
+  PCtx = ref object
+    seen: seq[int]
+
+  PBaseCtx = ref object of RootObj
+    seen: seq[int]
+    plain: int
+  PSubCtx = ref object of PBaseCtx
+  PBoxCtx[V] = ref object
+    value: V
+    seen: seq[int]
+    plain: int
+  PBaseUnhCtx = ref object of RootObj
+    seen: seq[int]
+  PSubUnhCtx = ref object of PBaseUnhCtx
+
+  PReqEv {.requiresInit.} = object
+    trigger: PT
+    tag: int
+  PReqCtx = ref object
+    seen: seq[int]
+
+  PGateCtx = object
+    tries, total: int
+  PBaseVarCtx = ref object of RootObj
+  PSubVarCtx = ref object of PBaseVarCtx
+
+  PMethodCtx = ref object of RootObj
+    seen: seq[int]
+  PTmplCtx = ref object
+    seen: seq[int]
+    plain: int
+  PVarEvCtx = ref object
+    seen: seq[int]
+    plain: int
+  POpenEvCtx = ref object
+    seen: seq[int]
+    plain: int
+  PGenEvCtx = ref object
+    seen: seq[int]
+    plain: int
+  PUnionEvCtx = ref object
+    seen: seq[int]
+    plain: int
+  PBadTmplCtx = ref object
+    plain: int
+  PBaseAutoUnhCtx = ref object of RootObj
+    seen: seq[int]
+  PSubAutoUnhCtx = ref object of PBaseAutoUnhCtx
+  POpenValCtx = object
+    seen: seq[int]
+    plain: int
+
+proc runEffect(c: PBaseCtx, e: PE) = inc c.plain
+proc runEffect(c: PBaseCtx, e: PE, ev: PEv) = c.seen.add(ev.tag)
+proc holds(c: PBaseCtx, g: PG): bool = true
+proc holds(c: PBaseCtx, g: PG, ev: PEv): bool = ev.tag > 0
+proc runEffect[V](c: PBoxCtx[V], e: PE) = inc c.plain
+proc runEffect[V](c: PBoxCtx[V], e: PE, ev: PEv) = c.seen.add(ev.tag)
+proc unhandled(c: PBaseUnhCtx, s: PS, ev: PEv) = c.seen.add(ev.tag)
+proc runEffect(c: PReqCtx, e: PE) = discard
+proc runEffect(c: PReqCtx, e: PE, ev: PReqEv) = c.seen.add(ev.tag)
+proc holds(c: PReqCtx, g: PG): bool = true
+proc holds(c: PReqCtx, g: PG, ev: PReqEv): bool = ev.tag > 0
+proc holds(c: PGateCtx, g: PG): bool = true
+proc holds(c: var PGateCtx, g: PG, ev: PEv): bool =
+  inc c.tries
+  ev.tag == 42
+proc runEffect(c: PGateCtx, e: PE) = discard
+proc runEffect(c: var PGateCtx, e: PE, ev: PEv) = c.total += ev.tag
+proc unhandled(c: PBaseVarCtx, s: var PS, ev: PT) = s = PDone
+method runEffect(c: PMethodCtx, e: PE, ev: PEv) {.base, raises: [].} =
+  c.seen.add(ev.tag)
+proc runEffect(c: PTmplCtx, e: PE) = inc c.plain
+template runEffect(c: PTmplCtx, e: PE, ev: PEv) = c.seen.add(ev.tag)
+proc holds(c: PTmplCtx, g: PG): bool = true
+template holds(c: PTmplCtx, g: PG, ev: PEv): bool = ev.tag > 0
+proc runEffect(c: PVarEvCtx, e: PE) = inc c.plain
+proc runEffect(c: PVarEvCtx, e: PE, ev: var PEv) = c.seen.add(ev.tag)
+proc holds(c: PVarEvCtx, g: PG): bool = true
+proc holds(c: PVarEvCtx, g: PG, ev: var PEv): bool = ev.tag > 0
+proc runEffect(c: POpenEvCtx, e: PE) = inc c.plain
+proc runEffect(c: POpenEvCtx, e: PE, ev: auto) = c.seen.add(ev.tag)
+proc holds(c: POpenEvCtx, g: PG): bool = true
+proc holds(c: POpenEvCtx, g: PG, ev: auto): bool = ev.tag > 0
+proc runEffect(c: PGenEvCtx, e: PE) = inc c.plain
+proc runEffect[Ev](c: PGenEvCtx, e: PE, ev: Ev) = c.seen.add(ev.tag)
+proc runEffect(c: PUnionEvCtx, e: PE) = inc c.plain
+proc runEffect(c: PUnionEvCtx, e: PE, ev: PEv | PReqEv) = c.seen.add(ev.tag)
+proc runEffect(c: PBadTmplCtx, e: PE) = inc c.plain
+template runEffect(c: PBadTmplCtx, e: PE, ev: PEv) = c.noSuchField.add(ev.tag)
+proc unhandled(c: PBaseAutoUnhCtx, s: PS, ev: auto) = c.seen.add(ev.tag)
+proc runEffect(c: var POpenValCtx, e: PE) = inc c.plain
+proc runEffect(c: var POpenValCtx, e: PE, ev: auto) = c.seen.add(ev.tag)
+
+proc runEffect(c: PCtx, e: PE) =
+  discard
+
+proc runEffect(c: PCtx, e: PE, ev: PEv) =
+  c.seen.add(ev.tag)
+
+proc holds(c: PCtx, g: PG): bool =
+  true
+
+proc holds(c: PCtx, g: PG, ev: PEv): bool =
+  ev.tag > 0
 
 proc unhandled(c: Ctx, state: S, ev: Ev) =
   c.unhandledLog.add((state, ev.trigger, ev.tag))
@@ -157,6 +278,12 @@ type
   TmplHookCtx = ref object
     hits: seq[string]
 
+  OpenEvCtx = ref object
+    hits: seq[string]
+  OpenBoxCtx[V] = ref object
+    val: V
+    hits: seq[string]
+
   OnlyTagged = concept x
     x.specialTag is int
 
@@ -189,6 +316,12 @@ proc runEffect(c: AutoHookCtx, e: auto, ev: SimpleEv) {.raises: [].} =
 
 template runEffect(c: TmplHookCtx, e, ev: untyped) =
   c.hits.add($e & ":" & ev.tag)
+
+proc runEffect[T](c: OpenEvCtx, e: SimpleEff, ev: T) {.raises: [].} =
+  c.hits.add("open:" & $e & ":" & ev.tag)
+
+proc runEffect[V, P](c: OpenBoxCtx[V], e: SimpleEff, ev: P) {.raises: [].} =
+  c.hits.add("openbox:" & $e & ":" & $c.val & ":" & ev.tag)
 
 const thisFile = currentSourcePath()
 
@@ -335,7 +468,7 @@ suite "Core":
     check:
       not u.handled
       u.rank == -1
-      u.transition.internal
+      not u.transition.internal
       c.unhandledLog.len == 0
 
   test "unhandled event leaves state unchanged, runs no effects, and notifies observer":
@@ -506,6 +639,16 @@ suite "Core":
         var sBad = Idle
         discard mImp.step(Ctx(facts: {Admin}), sBad, Go)
 
+      # Only guards evaluated on the step are checked (L10C-01): `{Admin}`
+      # alone extends to a valid assignment when `Ready` is never asked.
+      let mLazy = M.build(initial = Idle, final = {Done}):
+        implies Admin, Ready
+        Idle -- Go[Admin] --> Done
+        Idle -- Go[Ready] --> WorkA
+        Idle -- Go --> WorkB
+        {WorkA, WorkB} -- Finish --> Done
+      check mLazy.resolve(Ctx(facts: {Admin}), Idle, Go).target == Done
+
   test "release and danger builds do not check guard constraints at runtime":
     # Regression: a build with `danger` defined and `release` not defined kept
     # the check, and with it a constraint solve on each guarded step. The
@@ -572,13 +715,20 @@ suite "Core":
         inc total
     lap(script.len * 2) # The first laps may grow the heap for other reasons.
     let before = getOccupiedMem()
+    when defined(nimAllocStats):
+      let allocBefore = getAllocStats()
     c.peak = before
     c.unhandledCount = 0
     c.effects = 0
     handled = 0
     total = 0
+    m.start(c, st)
+    discard m.resolve(c, st, Go)
     lap(10_000)
     let after = getOccupiedMem()
+    when defined(nimAllocStats):
+      let allocAfter = getAllocStats()
+      check allocAfter == allocBefore
     check:
       after == before
       c.peak == before
@@ -589,6 +739,60 @@ suite "Core":
       handled + c.unhandledCount == total
       c.effects > 1_000
       st != Done
+
+  test "guarded step with oneOf unit-propagation allocates no heap memory even with runtime checks":
+    let m = M.build(initial = Idle, final = {Done}):
+      oneOf {Ready, Fast}
+      Idle -- Go[Ready] --> Idle
+      Idle -- Go[Fast] --> WorkA
+      WorkA -- Go --> Idle
+      Idle -- Finish --> Done
+      triggers Idle, {Go, Finish}
+      triggers WorkA, Go
+    var c = CountCtx(facts: {Ready})
+    var st: S
+    m.start(c, st)
+    discard m.step(c, st, Go)
+    let before = getOccupiedMem()
+    when defined(nimAllocStats):
+      let allocBefore = getAllocStats()
+    for i in 0 ..< 1_000:
+      c.facts = (if i mod 2 == 0: {Ready} else: {Fast})
+      discard m.step(c, st, Go)
+    let after = getOccupiedMem()
+    when defined(nimAllocStats):
+      let allocAfter = getAllocStats()
+      check allocAfter == allocBefore
+    check after == before and st in {Idle, WorkA}
+
+  test "guarded step with 3-way oneOf allocates no heap memory in release builds":
+    when defined(release) and not defined(fefsmCheckConstraints):
+      let m = M.build(initial = Idle, final = {Done}):
+        oneOf {Ready, Fast, Admin}
+        Idle -- Go[Ready] --> WorkA
+        Idle -- Go[Fast] --> WorkB
+        Idle -- Go[Admin] --> WorkB
+        {WorkA, WorkB} -- Switch --> Idle
+        {WorkA, WorkB} -- Finish --> Done
+        triggers Idle, Go
+        triggers WorkA, {Switch, Finish}
+        triggers WorkB, {Switch, Finish}
+      var c = CountCtx(facts: {Fast})
+      var st: S
+      m.start(c, st)
+      discard m.step(c, st, Go)
+      discard m.step(c, st, Switch)
+      let before = getOccupiedMem()
+      when defined(nimAllocStats):
+        let allocBefore = getAllocStats()
+      for _ in 0 ..< 1_000:
+        discard m.step(c, st, Go)
+        discard m.step(c, st, Switch)
+      let after = getOccupiedMem()
+      when defined(nimAllocStats):
+        let allocAfter = getAllocStats()
+        check allocAfter == allocBefore
+      check after == before and st == Idle
 
   test "step and start support stack-allocated var value contexts":
     let m = M.build(initial = Idle / {Setup}, final = {Done}):
@@ -643,10 +847,173 @@ suite "Core":
       s2.machineOf.initial == Idle
       m.transitions(Idle)[0].matches({Ready})
       not m.transitions(Idle)[0].matches({Ready, Fast})
-      m.transition(Idle, Go, {Ready}).isSome
-      m.transition(Idle, Go, {Ready}).get.target == Done
-      m.transition(Idle, Go, {}).get.target == WorkA
-      m.transition(Idle, Finish, {}).isNone
+      m.select(Idle, Go, {Ready}) == 0
+      m.transitions(Idle)[m.select(Idle, Go, {Ready})].target == Done
+      m.select(Idle, Go, {}) == 1
+      m.transitions(Idle)[m.select(Idle, Go, {})].target == WorkA
+      m.select(Idle, Finish, {}) == -1
+
+  test "unhandled FsmFiredTransition has internal == false and formats cleanly":
+    let m = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+    let c = Ctx()
+    var st = Idle
+    let fired = m.step(c, st, Finish)
+    check:
+      not fired.handled
+      not fired.transition.internal
+      $fired == "unhandled Idle -- Finish"
+
+  test "addAt handles self-aliasing when appending a state's own transitions":
+    var m = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> WorkA
+      Idle -- Finish --> Done
+    let before = m.transitions(Idle).len
+    m.addAt(m.transitions(Idle), FsmCodeOrigin(file: "self.nim", line: 1))
+    check m.transitions(Idle).len == before * 2
+
+  test "hand-written 3-arg runEffect or holds with wrong event type fails to compile (P01-09)":
+    let mEff = FsmMachine[PS, PT, FsmNoGuard, PE].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo / {PAct} --> PDone
+    let mGuard = FsmMachine[PS, PT, PG, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo[PGuard] --> PDone
+    let c = PCtx()
+    var st = PIdle
+    # Passing matching PEv compiles and runs 3-arg hooks.
+    discard mEff.step(c, st, PEv(trigger: PGo, tag: 7))
+    check st == PDone and c.seen == @[7]
+    st = PIdle
+    discard mGuard.step(c, st, PEv(trigger: PGo, tag: 1))
+    check st == PDone
+    # Passing bare PT must NOT silently fall back to 2-arg runEffect/holds!
+    check:
+      not compiles(mEff.step(c, st, PGo))
+      not compiles(mGuard.step(c, st, PGo))
+
+  test "3-arg hook on a base or generic context refuses mismatched event types too":
+    let mEff = FsmMachine[PS, PT, FsmNoGuard, PE].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo / {PAct} --> PDone
+    let mGuard = FsmMachine[PS, PT, PG, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo[PGuard] --> PDone
+    let mUnh = FsmMachine[PS, PT, FsmNoGuard, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo --> PDone
+    let sub = PSubCtx()
+    let box = PBoxCtx[int]()
+    let subUnh = PSubUnhCtx()
+    var st = PIdle
+    discard mEff.step(sub, st, PEv(trigger: PGo, tag: 7))
+    check st == PDone and sub.seen == @[7] and sub.plain == 0
+    st = PIdle
+    discard mEff.step(box, st, PEv(trigger: PGo, tag: 8))
+    check st == PDone and box.seen == @[8] and box.plain == 0
+    discard mUnh.step(subUnh, st, PEv(trigger: PGo, tag: 9))
+    check subUnh.seen == @[9]
+    st = PIdle
+    check:
+      not compiles(mEff.step(sub, st, PGo))
+      not compiles(mGuard.step(sub, st, PGo))
+      not compiles(mEff.step(box, st, PGo))
+      not compiles(mUnh.step(subUnh, st, PGo))
+
+  test "wrong event type is refused for requiresInit events, unfit var hooks, and 3-arg method starts (L4B-01..03)":
+    let mEff = FsmMachine[PS, PT, FsmNoGuard, PE].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo / {PAct} --> PDone
+    let mGuard = FsmMachine[PS, PT, PG, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo[PGuard] --> PDone
+    let mUnh = FsmMachine[PS, PT, FsmNoGuard, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo --> PDone
+
+    # L4B-01: requiresInit event type still refuses bare trigger fallback.
+    let rc = PReqCtx()
+    var st = PIdle
+    discard mEff.step(rc, st, PReqEv(trigger: PGo, tag: 7))
+    check st == PDone and rc.seen == @[7]
+    st = PIdle
+    check:
+      not compiles(mEff.step(rc, st, PGo))
+      not compiles(mGuard.step(rc, st, PGo))
+
+    # L4B-02: 3-arg hook with unfit `var` mutability is refused instead of falling back to 2-arg.
+    let ev = PEv(trigger: PGo, tag: 7)
+    let fixed = PGateCtx()
+    let subVar = PSubVarCtx()
+    var live = PGateCtx()
+    check:
+      not compiles(mGuard.step(live, st, ev))
+      not compiles(mEff.step(fixed, st, ev))
+      not compiles(mUnh.step(subVar, st, PGo))
+    discard mEff.step(live, st, ev)
+    check st == PDone and live.total == 7
+
+    # L4B-03: 3-arg-only payload `method runEffect` compiles `start` without a 2-arg hook.
+    let mc = PMethodCtx()
+    st = PDone
+    check compiles(mEff.start(mc, st))
+    mEff.start(mc, st)
+    check st == PIdle
+    discard mEff.step(mc, st, PEv(trigger: PGo, tag: 4))
+    check st == PDone and mc.seen == @[4]
+
+    # L7B-03: 3-arg typed template hooks refuse mismatched event types too.
+    let tc = PTmplCtx()
+    st = PIdle
+    discard mEff.step(tc, st, PEv(trigger: PGo, tag: 7))
+    check st == PDone and tc.seen == @[7] and tc.plain == 0
+    st = PIdle
+    check:
+      not compiles(mEff.step(tc, st, PGo))
+      not compiles(mGuard.step(tc, st, PGo))
+
+    # L11B-01: 3-arg hook taking event as `var` is refused instead of falling back to 2-arg.
+    let vc = PVarEvCtx()
+    st = PIdle
+    check:
+      not compiles(mEff.step(vc, st, ev))
+      not compiles(mGuard.step(vc, st, ev))
+      not compiles(mEff.step(vc, st, PGo))
+
+  test "a 3-arg hook that does not compile for the event is refused, also with an open event type (L29B-03)":
+    let mEff = FsmMachine[PS, PT, FsmNoGuard, PE].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo / {PAct} --> PDone
+    let mGuard = FsmMachine[PS, PT, PG, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo[PGuard] --> PDone
+    let mUnh = FsmMachine[PS, PT, FsmNoGuard, FsmNoEffect].build(initial = PIdle, final = {PDone}):
+      PIdle -- PGo --> PDone
+    let ev = PEv(trigger: PGo, tag: 7)
+    let openCtx = POpenEvCtx()
+    let genCtx = PGenEvCtx()
+    let unionCtx = PUnionEvCtx()
+    let badCtx = PBadTmplCtx()
+    let subAutoUnh = PSubAutoUnhCtx()
+    var openVal = POpenValCtx()
+    # An event that the hooks take runs them, and not the 2-argument ones.
+    var st = PIdle
+    discard mEff.step(openCtx, st, ev)
+    check st == PDone and openCtx.seen == @[7] and openCtx.plain == 0
+    st = PIdle
+    discard mEff.step(openVal, st, ev)
+    check st == PDone and openVal.seen == @[7] and openVal.plain == 0
+    st = PIdle
+    discard mEff.step(genCtx, st, ev)
+    check st == PDone and genCtx.seen == @[7] and genCtx.plain == 0
+    st = PIdle
+    discard mEff.step(unionCtx, st, ev)
+    check st == PDone and unionCtx.seen == @[7] and unionCtx.plain == 0
+    st = PIdle
+    discard mGuard.step(openCtx, st, PEv(trigger: PGo, tag: 0))
+    check st == PIdle
+    st = PDone
+    discard mUnh.step(subAutoUnh, st, ev)
+    check subAutoUnh.seen == @[7]
+    # A bare trigger has no `tag`, and the template has an error in its body.
+    check:
+      not compiles(mEff.step(openCtx, st, PGo))
+      not compiles(mEff.step(openVal, st, PGo))
+      not compiles(mGuard.step(openCtx, st, PGo))
+      not compiles(mEff.step(genCtx, st, PGo))
+      not compiles(mEff.step(unionCtx, st, PGo))
+      not compiles(mEff.step(badCtx, st, ev))
+      not compiles(mUnh.step(subAutoUnh, st, PGo))
 
   test "FsmBits.incl rejects negative indices and stepEffects/startEffectsOf match runtime nested groups":
     var bits: FsmBits
@@ -825,6 +1192,19 @@ suite "Core":
     discard sm.step(tc, s4, SimpleEv(trigger: Go, tag: "tmpl"))
     check s4 == Done and tc.hits == @["Hit:tmpl"]
 
+    # L11B-02: generic 3-arg hooks using type parameter `T` or generic context + event compile `start`.
+    let openEv = OpenEvCtx()
+    var s5 = Done
+    sm.start(openEv, s5)
+    discard sm.step(openEv, s5, SimpleEv(trigger: Go, tag: "ev"))
+    check s5 == Done and openEv.hits == @["open:Hit:ev"]
+
+    let openBox = OpenBoxCtx[int](val: 4)
+    var s6 = Done
+    sm.start(openBox, s6)
+    discard sm.step(openBox, s6, SimpleEv(trigger: Go, tag: "box"))
+    check s6 == Done and openBox.hits == @["openbox:Hit:4:box"]
+
   test "a transition origin has the file name, the line, the full path and the column":
     var m = M.init(initial = Idle, final = {Done})
     m.add(Idle -- Go --> WorkA)
@@ -898,3 +1278,57 @@ suite "Core":
       m.declaredAmbient(WorkB) == {}
       m.declaredAmbient(Done) == {Go, Ping}
       m.ambientOf(Done) == {}
+
+type
+  S2 = enum Idle2, Done2
+  T2 = enum Go2
+  E64 = enum
+    F0, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15,
+    F16, F17, F18, F19, F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31,
+    F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F42, F43, F44, F45, F46, F47,
+    F48, F49, F50, F51, F52, F53, F54, F55, F56, F57, F58, F59, F60, F61, F62, F63
+  E130 = enum
+    H0, H1, H2, H3, H4, H5, H6, H7, H8, H9, H10, H11, H12, H13, H14, H15,
+    H16, H17, H18, H19, H20, H21, H22, H23, H24, H25, H26, H27, H28, H29, H30, H31,
+    H32, H33, H34, H35, H36, H37, H38, H39, H40, H41, H42, H43, H44, H45, H46, H47,
+    H48, H49, H50, H51, H52, H53, H54, H55, H56, H57, H58, H59, H60, H61, H62, H63,
+    H64, H65, H66, H67, H68, H69, H70, H71, H72, H73, H74, H75, H76, H77, H78, H79,
+    H80, H81, H82, H83, H84, H85, H86, H87, H88, H89, H90, H91, H92, H93, H94, H95,
+    H96, H97, H98, H99, H100, H101, H102, H103, H104, H105, H106, H107, H108, H109,
+    H110, H111, H112, H113, H114, H115, H116, H117, H118, H119, H120, H121, H122,
+    H123, H124, H125, H126, H127, H128, H129
+  Log64 = ref object
+    ran: seq[int]
+
+proc runEffect(c: Log64, e: E64) = c.ran.add(ord(e))
+proc runEffect(c: Log64, e: E130) = c.ran.add(ord(e))
+
+suite "Core wide enums":
+  test "bit-twiddling setMembers executes multi-word (64 and 130 value) effect sets in enum order (P03-02)":
+    var m64 = FsmMachine[S2, T2, FsmNoGuard, E64].init(initial = Idle2, final = {Done2})
+    m64.addAt(
+      [
+        FsmTransition[S2, T2, FsmNoGuard, E64](
+          source: Idle2, triggers: {Go2}, target: Done2, effects: {F0, F31, F32, F63}
+        )
+      ],
+      FsmCodeOrigin(file: "e64", line: 1),
+    )
+    let c64 = Log64()
+    var s64 = Idle2
+    discard m64.step(c64, s64, Go2)
+    check c64.ran == @[0, 31, 32, 63]
+
+    var m130 = FsmMachine[S2, T2, FsmNoGuard, E130].init(initial = Idle2, final = {Done2})
+    m130.addAt(
+      [
+        FsmTransition[S2, T2, FsmNoGuard, E130](
+          source: Idle2, triggers: {Go2}, target: Done2, effects: {H0, H63, H64, H127, H129}
+        )
+      ],
+      FsmCodeOrigin(file: "e130", line: 1),
+    )
+    let c130 = Log64()
+    var s130 = Idle2
+    discard m130.step(c130, s130, Go2)
+    check c130.ran == @[0, 63, 64, 127, 129]

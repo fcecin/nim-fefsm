@@ -14,14 +14,20 @@
 ## * `GuardedStart` — the initial start cascade reaches a guarded transition.
 ## * `TooManyStates` — reachable product states exceeded `circuit.maxStates`
 ##   (default `FsmMaxProductStates`).
+## * `TooManyBranches` — a single cascade exceeded `2^FsmMaxCandidateGuards`
+##   (65,536) guard-branch outcomes, or total product transitions exceeded
+##   `circuit.maxTransitions` (default `FsmMaxProductTransitions`). Each stored
+##   `Incompatible` finding counts toward both bounds. A cascade also stops here
+##   when its outcomes and findings keep more than 2,097,152 guard facts (32 per
+##   allowed outcome).
+## * `TooManyGuards` — a part transition exceeded `FsmMaxCandidateGuards` (16)
+##   distinct guards or `FsmMaxSatNodes` during cascade expansion.
 ##
-## `traps` and `deadEnds` detect product-level deadlocks. `verify(product)`
-## gives the composition findings and the findings on the product model in one
-## report.
+## `verify(product)` gives the composition findings and the findings on the
+## product model in one report.
 ##
 ## Build a circuit from typed machines with `initCircuit`, `addPart` and
-## `addWire`. `checkCircuit` lists what is wrong with a circuit that `compose`
-## would refuse:
+## `addWire`. `checkCircuit` lists structural errors of a circuit:
 ##
 ## ```nim
 ## var net = initCircuit()
@@ -34,32 +40,42 @@
 ##
 ## `net.toMermaid()` and `net.toDot()` draw the parts and the wires, with no product.
 ##
-## With `fefsm/fsm_driver`, bind the same circuit to live drivers using
-## `net.bindCircuit((client: dc, server: ds))`, and start them together with
-## `startCircuit`, which takes the same tuple. The named tuple follows the part
-## order of `net`.
+## With `fefsm/fsm_driver`, verify `net` via `verified(net)` or `verifyCircuit(net)`,
+## bind it to live drivers using `verifiedNet.bindCircuit((client: dc, server: ds))`,
+## and start them together with `live.start()`.
 
 {.push raises: [].}
 
-import std/[algorithm, hashes, sets, strutils, tables]
+import std/[algorithm, hashes, macros, sets, strutils, tables]
 import ./[fsm_core, fsm_erasure, fsm_verification]
-import ./private/[circuit, modelops, texts]
+import ./private/[circuit, layout, modelops, texts]
 
-export circuit
+# Export each symbol explicitly rather than `export circuit except makeVerifiedCircuit`,
+# which also re-exports the module symbol `circuit` and exposes `circuit.makeVerifiedCircuit`.
+export
+  circuit.FsmMaxProductStates, circuit.FsmMaxProductTransitions, circuit.FsmWire,
+  circuit.FsmCircuit, circuit.FsmVerifiedCircuit, circuit.isVerified, circuit.circuitOf,
+  circuit.initCircuit, circuit.addPart, circuit.partIndex, circuit.wire, circuit.addWire,
+  circuit.checkCircuit, circuit.validateCircuit, circuit.toMermaid, circuit.toDot
 export fsm_erasure.FsmModel, fsm_erasure.FsmModelTransition,
   fsm_erasure.FsmModelGroup, fsm_erasure.toModel, fsm_erasure.validateModel,
   fsm_erasure.checkModel
 export fsm_verification.FsmFindingKind, fsm_verification.FsmModelFinding,
-  fsm_verification.FsmModelPathHop
+  fsm_verification.FsmModelPathHop, fsm_verification.`$`
+# The transitions and the findings above have origins. Without these routines, an
+# importer of this module alone gets the generic ones of Nim, which read each field.
+export fsm_core.FsmCodeOrigin, fsm_core.`==`, fsm_core.hash, fsm_core.`$`
 
 type
   FsmCompositionKind* {.pure.} = enum
-    ## Class of cross-machine defect detected by `compose`.
+    ## Class of cross-machine defect or analysis bound reported by `compose`.
     Incompatible
     Livelock
     TooManySteps
     GuardedStart
     TooManyStates
+    TooManyBranches
+    TooManyGuards
 
   FsmGuardFail* = object
     ## Guards of an earlier transition skipped in a move (at least one term
@@ -85,19 +101,11 @@ type
     target*: int
     effects*: seq[int]
     origin*: FsmCodeOrigin
-    partsStepped*: FsmBits
-      ## Part indices that took a step during this cascade.
-
-  FsmProductLayout* = object
-    ## Index mapping between per-part trigger/guard/effect ordinals and flat product IDs.
-    triggerOffsets*, guardOffsets*, guardCounts*, effectOffsets*: seq[int]
-    occurrences*: int
-    triggers*, guards*, effects*: int
 
   FsmProduct* = object
     ## Reachable product machine produced by `compose(circuit)`. Convert via
     ## `toModel(product)` for `verify`, `equivalent`, `toMermaid`, or `toDot`.
-    layout*: FsmProductLayout
+    layout: FsmProductLayout
     stateNames*, triggerNames*, guardNames*, effectNames*: seq[string]
     partStates*: seq[seq[int]]
     initial*: int
@@ -109,102 +117,15 @@ type
     stateTriggers*, ambient*: Table[int, FsmBits]
     exclusives*, exhaustives*: seq[FsmBits]
     implications*: seq[(int, int)]
-    triggerPart*, guardPart*: seq[int]
-      ## Flattened part provenance mapping each product trigger/guard id to its
-      ## atomic part index (preserving inner parts across nested `compose`).
+    laterGuards*: FsmBits
+      ## Guards of the second and later occurrences (`occurrences > 1`), including
+      ## those inherited from an inner composed product.
     findings*: seq[FsmCompositionFinding]
 
   FsmProductReport* = object
     ## Every finding on a composed product, as `verify(product)` returns it.
     composition*: seq[FsmCompositionFinding] ## What `compose` found.
     model*: seq[FsmModelFinding] ## What `verify` finds on `toModel(product)`.
-
-func layoutOf*(
-    triggerCounts, guardCounts, effectCounts: openArray[int], occurrences: int
-): FsmProductLayout =
-  ## Computes a `FsmProductLayout` from per-part counts and guard `occurrences`.
-  if occurrences < 1:
-    raiseAssert "circuit requires occurrences >= 1"
-  if occurrences > FsmMaxCascadeSteps:
-    raiseAssert "circuit occurrences (" & $occurrences &
-      ") exceeds FsmMaxCascadeSteps (" & $FsmMaxCascadeSteps & ")"
-  if guardCounts.len != triggerCounts.len or effectCounts.len != triggerCounts.len:
-    raiseAssert "layout counts mismatch: " & $triggerCounts.len & ", " &
-      $guardCounts.len & ", " & $effectCounts.len
-  result.occurrences = occurrences
-  for i in 0 ..< triggerCounts.len:
-    if triggerCounts[i] < 0 or guardCounts[i] < 0 or effectCounts[i] < 0:
-      raiseAssert "layout counts must be non-negative"
-    result.triggerOffsets.add(result.triggers)
-    result.triggers += triggerCounts[i]
-    result.guardOffsets.add(result.guards)
-    result.guardCounts.add(guardCounts[i])
-    result.guards += guardCounts[i] * occurrences
-    result.effectOffsets.add(result.effects)
-    result.effects += effectCounts[i]
-
-func layoutOf*(parts: openArray[FsmModel], occurrences: int): FsmProductLayout =
-  ## Computes a `FsmProductLayout` directly from `parts` and guard `occurrences`.
-  var triggers, guards, effects: seq[int]
-  for part in parts:
-    triggers.add(part.triggers.len)
-    guards.add(part.guards.len)
-    effects.add(part.effects.len)
-  layoutOf(triggers, guards, effects, occurrences)
-
-func partCount(offsets: openArray[int], total, part: int): int =
-  (if part < offsets.high: offsets[part + 1] else: total) - offsets[part]
-
-func inRange(what: string, value, count: int) =
-  if value notin 0 ..< count:
-    raiseAssert what & " " & $value & " is out of range (0 ..< " & $count & ")"
-
-func triggerId*(l: FsmProductLayout, part, trigger: int): int =
-  ## Maps `(part, trigger)` ordinal to its flat product trigger ID.
-  inRange("part", part, l.triggerOffsets.len)
-  inRange("trigger", trigger, partCount(l.triggerOffsets, l.triggers, part))
-  l.triggerOffsets[part] + trigger
-
-func guardId*(l: FsmProductLayout, part, guard, occurrence: int): int =
-  ## Maps `(part, guard, occurrence)` (1-based) to its flat product guard ID.
-  inRange("part", part, l.guardOffsets.len)
-  inRange("guard", guard, l.guardCounts[part])
-  if occurrence notin 1 .. l.occurrences:
-    raiseAssert "occurrence " & $occurrence & " is out of range (1 .. " &
-      $l.occurrences & ")"
-  l.guardOffsets[part] + (occurrence - 1) * l.guardCounts[part] + guard
-
-func effectId*(l: FsmProductLayout, part, effect: int): int =
-  ## Maps `(part, effect)` ordinal to its flat product effect ID.
-  inRange("part", part, l.effectOffsets.len)
-  inRange("effect", effect, partCount(l.effectOffsets, l.effects, part))
-  l.effectOffsets[part] + effect
-
-func partOf(offsets: openArray[int], id: int): int =
-  result = offsets.high
-  while result > 0 and offsets[result] > id:
-    dec result
-
-func splitTrigger*(l: FsmProductLayout, id: int): tuple[part, trigger: int] =
-  ## Splits a flat product trigger `id` back into `(part, trigger)`.
-  inRange("trigger id", id, l.triggers)
-  let part = partOf(l.triggerOffsets, id)
-  (part, id - l.triggerOffsets[part])
-
-func splitGuard*(l: FsmProductLayout, id: int): tuple[part, guard, occurrence: int] =
-  ## Splits a flat product guard `id` back into `(part, guard, occurrence)`.
-  inRange("guard id", id, l.guards)
-  let part = partOf(l.guardOffsets, id)
-  if part notin 0 ..< l.guardCounts.len or l.guardCounts[part] <= 0:
-    raiseAssert "FsmProductLayout has invalid guard count for part " & $part
-  let rest = id - l.guardOffsets[part]
-  (part, rest mod l.guardCounts[part], rest div l.guardCounts[part] + 1)
-
-func splitEffect*(l: FsmProductLayout, id: int): tuple[part, effect: int] =
-  ## Splits a flat product effect `id` back into `(part, effect)`.
-  inRange("effect id", id, l.effects)
-  let part = partOf(l.effectOffsets, id)
-  (part, id - l.effectOffsets[part])
 
 func productNames(
     l: FsmProductLayout,
@@ -244,7 +165,6 @@ type
     head: int ## The next trigger of the queue. The ones before it are delivered.
     guards: seq[int] ## Product ids of the guards that hold, sorted.
     negated: seq[int] ## Product ids of the guards that do not hold, sorted.
-    fails: seq[FsmGuardFail]
     effects: FsmBits
     totalSteps: int
     guardSteps: seq[int] ## For each part, its steps that evaluated a guard.
@@ -257,7 +177,6 @@ type
     partStates: seq[int]
     effects: FsmBits
     origin: FsmCodeOrigin
-    partsStepped: FsmBits
 
   Point = object
     ## Where a cascade is: the part states, and the triggers that wait
@@ -275,9 +194,14 @@ type
   Expander = object
     ## The state of the search for one circuit.
     layout: FsmProductLayout
-    partBase: seq[int] ## The first atomic part index of each part.
     wiresFrom: seq[seq[seq[FsmWire]]] ## By source part, then by its effect.
     outcomes: seq[Outcome] ## Of the last call of `expand`.
+    ended: int
+      ## Branches of the current cascade that ended (outcome or terminal finding),
+      ## plus each newly stored `Incompatible` finding.
+    facts: int
+      ## Weight of the guard facts that the outcomes and the stored findings of the
+      ## current cascade keep. A finding weighs `factWeight`.
     findings: seq[FsmCompositionFinding]
     seen: HashSet[
       (FsmCompositionKind, int, int, int, seq[int], seq[int], seq[FsmGuardFail])
@@ -289,6 +213,12 @@ type
     names: seq[string]
     parents: seq[int]
     labels: seq[string]
+    depths: seq[int]
+      ## Budget weight on `hopsLeft` for the path from `initial` to each product
+      ## state: cumulative `hopWeight` of each step's transition label and state name.
+    hopsLeft: int
+      ## Shared remaining hop budget (`FsmMaxReportHops`) across finding texts of
+      ## one `compose` call.
     current: int ## The product state that is expanded, or `atCircuitStart`.
 
     # The trigger queue of the cascade. The branches of the search share it: a
@@ -303,6 +233,10 @@ type
     points: seq[Point]
     history: Table[PointKey, seq[int]] ## The indexes in `points` with a key.
     trail: seq[TrailStep]
+    fails: seq[FsmGuardFail]
+      ## The transitions that did not fire on the active search path. Branches
+      ## on the stack share this list like `queue` and `trail`, avoiding O(rows *
+      ## steps) copies across deep cascades.
 
 const
   atCircuitStart = -1
@@ -405,9 +339,14 @@ func trailText(net: FsmCircuit, trail: openArray[TrailStep]): string =
       )
   texts.join("; ")
 
-func pathText(x: Expander, id: int): string =
+func takePathText(x: var Expander, id: int): string =
+  ## Witness path to product state `id`, or `omittedPathText` when the report's
+  ## shared `FsmMaxReportHops` budget has no room for `x.depths[id]`.
   if id == atCircuitStart:
     return "circuit start"
+  if x.depths[id] > x.hopsLeft:
+    return omittedPathText
+  x.hopsLeft -= x.depths[id]
   var hops: seq[int]
   var at = id
   while x.parents[at] >= 0:
@@ -417,13 +356,57 @@ func pathText(x: Expander, id: int): string =
   for i in countdown(hops.high, 0):
     result &= " -- " & x.labels[hops[i]] & " --> " & x.names[hops[i]]
 
+func takeTrailText(x: var Expander, net: FsmCircuit): string =
+  ## Steps of the running cascade, or `omittedPathText` when the report's shared
+  ## `FsmMaxReportHops` budget has no room for them.
+  var weight = 0
+  for step in x.trail:
+    let part = net.parts[step.part]
+    let targetLen =
+      if step.rank >= 0:
+        let tr = part.transitions[step.state][step.rank]
+        if tr.internal: 0 else: part.states[tr.target].len
+      else:
+        0
+    weight += hopWeight(
+      net.names[step.part].len + part.states[step.state].len +
+      part.triggers[step.trigger].len + targetLen
+    )
+    if weight > x.hopsLeft:
+      return omittedPathText
+  x.hopsLeft -= weight
+  trailText(net, x.trail)
+
+const
+  factsPerBranch = 2 * FsmMaxCandidateGuards
+    ## Guard facts a branch may retain while still counting as one against
+    ## `maxCascadeBranches` and `maxTransitions`.
+  failedRowFacts = 8
+    ## Guard facts that one failed row weighs besides its guards. Its two lists take
+    ## 32 bytes in the finding and 32 in `Expander.seen`, and one fact takes 8.
+
+func nameWeight(x: Expander, ids: openArray[int]): int =
+  ## 1 for each guard of `ids`, plus 1 per 8 characters of its name in the text.
+  for g in ids:
+    result += 1 + x.guardNames[g].len div 8
+
+func factWeight(x: Expander, b: Branch, whatLen: int): int =
+  ## What a finding on `b` charges against `Expander.facts` for the guard facts,
+  ## failed rows, guard names, and any oversized part-state header that it stores.
+  result = x.nameWeight(b.guards) + x.nameWeight(b.negated)
+  for fail in x.fails:
+    result += failedRowFacts + x.nameWeight(fail.guards) + x.nameWeight(fail.negated)
+  let header = b.partStates.len + whatLen div 8
+  if header > factsPerBranch:
+    result += header - factsPerBranch
+
 func factsText(x: Expander, b: Branch): string =
   var facts: seq[string]
   for g in b.guards:
     facts.add(x.guardNames[g] & " holds")
   for g in b.negated:
     facts.add("!" & x.guardNames[g])
-  for fail in b.fails:
+  for fail in x.fails:
     var terms: seq[string]
     for g in fail.guards:
       terms.add(x.guardNames[g])
@@ -448,9 +431,16 @@ proc report(
     boundLimit = 0,
     boundUnit = "steps",
 ) =
-  let key = (kind, part, state, trigger, b.guards, b.negated, b.fails)
+  let key = (kind, part, state, trigger, b.guards, b.negated, x.fails)
+  if kind != FsmCompositionKind.Incompatible:
+    # Every other finding terminates a branch, even when deduplicated by `seen`.
+    inc x.ended
   if x.seen.containsOrIncl(key):
     return
+  if kind == FsmCompositionKind.Incompatible:
+    # The branch keeps running and may record one finding per ignored delivery,
+    # so each newly stored finding counts toward `maxCascadeBranches` and `rowLimit`.
+    inc x.ended
   let partName = net.names[part]
   let where =
     if x.current == atCircuitStart:
@@ -479,6 +469,17 @@ proc report(
         $x.layout.occurrences & " steps of a single cascade."
     of FsmCompositionKind.TooManyStates:
       "" # `explore` reports this kind, with a text of its own.
+    of FsmCompositionKind.TooManyBranches:
+      "too many branches: in " & where & ", cascade on " & partName & "." &
+        net.parts[part].triggers[trigger] & " exceeded " & $boundLimit & " " &
+        boundUnit & "."
+    of FsmCompositionKind.TooManyGuards:
+      "too many guards: in " & where & ", " & partName & "." &
+        net.parts[part].states[state] & " on trigger " &
+        net.parts[part].triggers[trigger] & " exceeded the guard/SAT analysis limit."
+  x.facts += x.factWeight(b, what.len)
+  let steps = x.takeTrailText(net)
+  let path = x.takePathText(x.current)
   x.findings.add(
     FsmCompositionFinding(
       kind: kind,
@@ -488,10 +489,8 @@ proc report(
       trigger: trigger,
       guards: b.guards,
       negated: b.negated,
-      fails: b.fails,
-      text:
-        what & x.factsText(b) & " Steps: " & trailText(net, x.trail) & ". Path: " &
-        x.pathText(x.current),
+      fails: x.fails,
+      text: what & x.factsText(b) & " Steps: " & steps & ". Path: " & path,
     )
   )
 
@@ -528,24 +527,6 @@ type
     curGuards, curNegated: seq[int] ## Its guards as product ids.
     curGuardBits, curNegatedBits: FsmBits ## Its guards as ids of the part.
 
-func steppedParts(x: Expander, net: FsmCircuit): FsmBits =
-  ## The atomic parts that the deliveries of the trail went to. A part that is
-  ## a product of a nested `compose` gives the inner parts of its transition.
-  # Ignored deliveries (rank < 0) can evaluate guards and count for nested products.
-  for step in x.trail:
-    let base = x.partBase[step.part]
-    template model(): untyped =
-      net.parts[step.part]
-
-    if step.rank >= 0 and
-        not model.transitions[step.state][step.rank].partsStepped.isEmpty:
-      for inner in model.transitions[step.state][step.rank].partsStepped:
-        result.incl(base + inner)
-    elif step.trigger in 0 ..< model.triggerPart.len:
-      result.incl(base + model.triggerPart[step.trigger])
-    else:
-      result.incl(base)
-
 func countsAsStep(model: FsmModel, state, trigger: int): bool =
   ## True when a delivery of `trigger` in `state` fires a transition or
   ## evaluates a guard: the state accepts the trigger, and a transition of the
@@ -567,7 +548,8 @@ proc deliver(x: var Expander, net: FsmCircuit, stack: var seq[ExpandFrame]) =
     stack[top]
 
   if frame.branch.head >= x.queue.len:
-    let stepped = x.steppedParts(net)
+    inc x.ended
+    x.facts += frame.branch.guards.len + frame.branch.negated.len
     x.outcomes.add(
       Outcome(
         guards: move(frame.branch.guards),
@@ -575,7 +557,6 @@ proc deliver(x: var Expander, net: FsmCircuit, stack: var seq[ExpandFrame]) =
         partStates: move(frame.branch.partStates),
         effects: move(frame.branch.effects),
         origin: move(frame.branch.origin),
-        partsStepped: stepped,
       )
     )
     discard stack.pop()
@@ -645,7 +626,7 @@ proc pushStep(
   next.totalSteps.inc
   if didEvalGuards:
     next.guardSteps[part] = occurrence
-  next.fails.add(frame.passed)
+  x.fails.add(frame.passed)
   var guards, negated: seq[int]
   for g in tr.guards:
     let id = x.layout.guardId(part, g, occurrence)
@@ -681,16 +662,30 @@ proc pushIgnored(x: var Expander, net: FsmCircuit, stack: var seq[ExpandFrame]) 
   template frame(): untyped =
     stack[top]
 
-  if not frame.covered and frame.passedLocal.len > 0 and
-      net.parts[frame.part].allValidFactsCovered(frame.passedLocal):
-    frame.covered = true
+  if not frame.covered and frame.passedLocal.len > 0:
+    case net.parts[frame.part].tryAllValidFactsCovered(frame.passedLocal)
+    of gcTrue:
+      frame.covered = true
+    of gcFalse:
+      discard
+    of gcTooManyGuards, gcSatLimit:
+      x.report(
+        net,
+        FsmCompositionKind.TooManyGuards,
+        frame.branch,
+        frame.part,
+        frame.state,
+        frame.trigger,
+      )
+      discard stack.pop()
+      return
   if frame.covered or frame.first:
     discard stack.pop()
     return
 
   let part = frame.part
   var next = frame.branch
-  next.fails.add(frame.passed)
+  x.fails.add(frame.passed)
   x.report(net, FsmCompositionKind.Incompatible, next, part, frame.state, frame.trigger)
   next.head.inc
   if frame.counted:
@@ -731,9 +726,17 @@ proc tryTransitions(x: var Expander, net: FsmCircuit, stack: var seq[ExpandFrame
       if not (guardBits * negatedBits).isEmpty:
         inc frame.rank
         continue
-      if frame.passedLocal.len > 0 and model.allValidFactsCovered(frame.passedLocal):
-        frame.covered = true
-        break
+      if frame.passedLocal.len > 0:
+        case model.tryAllValidFactsCovered(frame.passedLocal)
+        of gcTrue:
+          frame.covered = true
+          break
+        of gcFalse:
+          discard
+        of gcTooManyGuards, gcSatLimit:
+          x.report(net, FsmCompositionKind.TooManyGuards, frame.branch, part, state, trigger)
+          discard stack.pop()
+          return
       let hasGuards = tr.guards.len > 0 or tr.negated.len > 0
       if hasGuards:
         if x.current == atCircuitStart:
@@ -745,9 +748,16 @@ proc tryTransitions(x: var Expander, net: FsmCircuit, stack: var seq[ExpandFrame
           discard stack.pop()
           return
         frame.evaluatedAnyGuard = true
-      if not model.isTransitionSatisfiable(tr, frame.passedLocal):
+      case model.tryIsTransitionSatisfiable(tr, frame.passedLocal)
+      of gcFalse:
         inc frame.rank
         continue
+      of gcTrue:
+        discard
+      of gcTooManyGuards, gcSatLimit:
+        x.report(net, FsmCompositionKind.TooManyGuards, frame.branch, part, state, trigger)
+        discard stack.pop()
+        return
       x.pushStep(net, stack, hasGuards, guardBits, negatedBits)
       return
   x.pushIgnored(net, stack)
@@ -763,6 +773,7 @@ proc afterStep(x: var Expander, stack: var seq[ExpandFrame]) =
   x.trail.setLen(x.trail.len - 1)
   x.leave()
   x.cut(frame.point.tail)
+  x.fails.setLen(x.fails.len - frame.passed.len)
   if not frame.curHasGuards:
     discard stack.pop()
     return
@@ -773,15 +784,53 @@ proc afterStep(x: var Expander, stack: var seq[ExpandFrame]) =
   inc frame.rank
   frame.phase = epTry
 
+const maxCascadeBranches = 1 shl FsmMaxCandidateGuards
+  ## Upper bound on `Expander.ended` in a single cascade (65,536): branches that
+  ## ended, plus each newly stored `Incompatible` finding. With no `Incompatible`
+  ## findings, exceeding this requires >16 independent guards (which `verify`
+  ## refuses too); with stored `Incompatible` findings, fewer guards can trip it.
+  ## Halting early avoids multi-GB branch blowups.
+
+const
+  maxCascadeFacts = maxCascadeBranches * factsPerBranch
+    ## Upper bound on `Expander.facts` in a single cascade (2,097,152), bounding
+    ## memory when branches carry many failed-row guard facts.
+
 proc expand(x: var Expander, net: FsmCircuit, initialBranch: Branch, first: bool) =
   ## Explores every cascade that starts with the queue of `x` on
   ## `initialBranch`, one branch for each choice of guard facts, and adds an
-  ## `Outcome` for each cascade that ends.
+  ## `Outcome` for each cascade that ends. Halts with `TooManyBranches` and
+  ## clears partial outcomes if the cascade exceeds `maxCascadeBranches` or
+  ## `maxCascadeFacts`.
   # Explicit heap stack avoids native stack overflows (e.g. 1 MB Windows stacks)
   # and Nim VM call-depth limits when exploring long cascades up to
   # `wiredDeliveryLimit`.
+  let rootDelivery =
+    if x.queue.len > 0: x.queue[0]
+    else: (0, 0)
+  x.ended = 0
+  x.facts = 0
+  x.fails.setLen(0)
   var stack = @[ExpandFrame(branch: initialBranch, first: first, phase: epDeliver)]
   while stack.len > 0:
+    let tooManyFacts = x.facts > maxCascadeFacts
+    if x.ended > maxCascadeBranches or tooManyFacts:
+      x.fails.setLen(0) # `initialBranch` has no failed row.
+      x.report(
+        net,
+        FsmCompositionKind.TooManyBranches,
+        initialBranch,
+        rootDelivery[0],
+        initialBranch.partStates[rootDelivery[0]],
+        rootDelivery[1],
+        boundLimit = (if tooManyFacts: maxCascadeFacts else: maxCascadeBranches),
+        boundUnit = (if tooManyFacts: "guard facts" else: "guard-branch outcomes"),
+      )
+      x.points.setLen(0)
+      x.history.clear()
+      x.trail.setLen(0)
+      x.outcomes.setLen(0)
+      break
     case stack[^1].phase
     of epDeliver:
       x.deliver(net, stack)
@@ -792,6 +841,7 @@ proc expand(x: var Expander, net: FsmCircuit, initialBranch: Branch, first: bool
     of epAfterIgnored:
       x.trail.setLen(x.trail.len - 1)
       x.leave()
+      x.fails.setLen(x.fails.len - stack[^1].passed.len)
       discard stack.pop()
 
 func merged(transitions: seq[FsmProductTransition]): seq[FsmProductTransition] =
@@ -800,11 +850,11 @@ func merged(transitions: seq[FsmProductTransition]): seq[FsmProductTransition] =
   var count: Table[int, int]
   for tr in transitions:
     count.mgetOrPut(tr.triggers[0], 0).inc
-  var kept: Table[(int, seq[int], FsmBits), int]
+  var kept: Table[(int, seq[int]), int]
   for tr in transitions:
     if count.getOrDefault(tr.triggers[0]) == 1 and tr.guards.len == 0 and
         tr.negated.len == 0:
-      let key = (tr.target, tr.effects, tr.partsStepped)
+      let key = (tr.target, tr.effects)
       let at = kept.getOrDefault(key, -1)
       if at >= 0:
         result[at].triggers.add(tr.triggers[0])
@@ -835,44 +885,12 @@ proc liftConstraints(product: var FsmProduct, net: FsmCircuit) =
           (layout.guardId(p, a, occurrence), layout.guardId(p, b, occurrence))
         )
 
-func partBases(net: FsmCircuit): seq[int] =
-  ## The first atomic part index of each part. A part that is itself a
-  ## product takes one index for each of its inner parts, so the provenance of
-  ## a nested `compose` stays flat.
-  result = newSeq[int](net.parts.len)
-  var nextPartId = 0
-  for p, part in net.parts:
-    result[p] = nextPartId
-    var span = 1
-    if part.triggerPart.len > 0 or part.guardPart.len > 0:
-      var maxInner = 0
-      for inner in part.triggerPart:
-        if inner > maxInner:
-          maxInner = inner
-      for inner in part.guardPart:
-        if inner > maxInner:
-          maxInner = inner
-      for transitions in part.transitions:
-        for tr in transitions:
-          for inner in tr.partsStepped:
-            if inner > maxInner:
-              maxInner = inner
-      span = maxInner + 1
-    nextPartId += span
-
-proc setProvenance(product: var FsmProduct, net: FsmCircuit, partBase: seq[int]) =
-  ## Fills `triggerPart` and `guardPart`: the atomic part of each product
-  ## trigger and guard.
-  product.triggerPart.setLen(product.triggerNames.len)
-  for t in 0 ..< product.triggerNames.len:
-    let (p, trigger) = product.layout.splitTrigger(t)
-    product.triggerPart[t] =
-      partBase[p] + (if trigger < net.parts[p].triggerPart.len: net.parts[p].triggerPart[trigger] else: 0)
-  product.guardPart.setLen(product.guardNames.len)
+proc markLaterGuards(product: var FsmProduct, net: FsmCircuit) =
+  ## Records guards of occurrence >= 2 (or inherited laterGuards of an inner product).
   for g in 0 ..< product.guardNames.len:
-    let (p, guard, _) = product.layout.splitGuard(g)
-    product.guardPart[g] =
-      partBase[p] + (if guard < net.parts[p].guardPart.len: net.parts[p].guardPart[guard] else: 0)
+    let (p, guard, occurrence) = product.layout.splitGuard(g)
+    if occurrence > 1 or guard in net.parts[p].laterGuards:
+      product.laterGuards.incl(g)
 
 proc indexWires(x: var Expander, net: FsmCircuit): seq[FsmBits] =
   ## Indexes the wires by their source effect in `x`. Returns the wired
@@ -925,9 +943,14 @@ proc addState(
   ## Adds a product state that a step from `parent` reaches, and returns its id.
   result = product.partStates.len
   product.partStates.add(partStates)
-  x.names.add(partStatesText(net, partStates))
+  let name = partStatesText(net, partStates)
+  x.names.add(name)
   x.parents.add(parent)
   x.labels.add(label)
+  x.depths.add(
+    if parent < 0: name.len div hopUnit
+    else: x.depths[parent] + hopWeight(label.len + name.len)
+  )
 
 proc setAccepted(
     product: var FsmProduct, net: FsmCircuit, wired: seq[FsmBits], id: int
@@ -960,11 +983,14 @@ proc explore(
   ## each external trigger of each reached state that is not final. A state
   ## beyond the limit is reported one time, and no transition goes to it.
   let stateLimit = if net.maxStates == 0: FsmMaxProductStates else: net.maxStates
+  let rowLimit =
+    if net.maxTransitions == 0: FsmMaxProductTransitions else: net.maxTransitions
   product.initial = product.addState(x, net, initial, parent = -1, label = "")
   var ids = {initial: product.initial}.toTable
-  var stateLimitHit = false
+  var stateLimitHit, rowLimitHit = false
+  var rows = 0
   var id = 0
-  while id < product.partStates.len:
+  while id < product.partStates.len and not rowLimitHit:
     let partStates = product.partStates[id]
     product.reached.add(id)
     if product.isFinal(net, partStates):
@@ -984,6 +1010,7 @@ proc explore(
         Branch(partStates: partStates, guardSteps: newSeq[int](net.parts.len)),
         first = true,
       )
+      let before = transitions.len
       for outcome in x.outcomes:
         var target = ids.getOrDefault(outcome.partStates, -1)
         if target < 0 and product.partStates.len >= stateLimit:
@@ -999,7 +1026,7 @@ proc explore(
                 text:
                   "too many states: product state space exceeded " & $stateLimit &
                   " reachable states at " & partStatesText(net, outcome.partStates) &
-                  ". Path: " & x.pathText(id),
+                  ". Path: " & x.takePathText(id),
               )
             )
           continue
@@ -1012,18 +1039,43 @@ proc explore(
           )
           target = product.addState(x, net, outcome.partStates, parent = id, label)
           ids[outcome.partStates] = target
+        let effects = outcome.effects.members()
+        # Each transition keeps its own list of effect ids, so a long list is
+        # charged like the guard facts of a branch.
+        rows += effects.len div factsPerBranch
         transitions.add(
           FsmProductTransition(
             triggers: @[trigger],
             guards: outcome.guards,
             negated: outcome.negated,
             target: target,
-            effects: outcome.effects.members(),
+            effects: effects,
             origin: outcome.origin,
-            partsStepped: outcome.partsStepped,
           )
         )
-    product.transitions[id] = merged(transitions)
+      # Branches that produced no transition (ended by a finding or capped by
+      # `stateLimit`) cost the same search work and count toward `rowLimit` too.
+      # Cascades retaining >32 guard facts per branch are also charged by facts.
+      rows += max(x.ended, x.facts div factsPerBranch) - (transitions.len - before)
+      if rows + transitions.len > rowLimit:
+        rowLimitHit = true
+        x.findings.add(
+          FsmCompositionFinding(
+            kind: FsmCompositionKind.TooManyBranches,
+            partStates: partStates,
+            part: p,
+            state: partStates[p],
+            trigger: t,
+            text:
+              "too many branches: the product exceeded " & $rowLimit &
+              " transitions at " & partStatesText(net, partStates) & ". Path: " &
+              x.takePathText(id),
+          )
+        )
+        break
+    let joined = merged(transitions)
+    rows += transitions.len
+    product.transitions[id] = joined
     inc id
 
 proc compose*(net: FsmCircuit): FsmProduct =
@@ -1039,10 +1091,11 @@ proc compose*(net: FsmCircuit): FsmProduct =
   result.guardNames = names.guards
   result.effectNames = names.effects
   result.liftConstraints(net)
-  let partBase = partBases(net)
-  result.setProvenance(net, partBase)
+  result.markLaterGuards(net)
 
-  var x = Expander(layout: result.layout, partBase: partBase, guardNames: result.guardNames)
+  var x = Expander(
+    layout: result.layout, guardNames: result.guardNames, hopsLeft: FsmMaxReportHops
+  )
   let wired = x.indexWires(net)
   for p, part in net.parts:
     if not part.final.isEmpty or part.expectFinal:
@@ -1061,43 +1114,34 @@ func `$`*(findings: seq[FsmCompositionFinding]): string =
     list.add($finding)
   list.join("\n")
 
-func toModel*(product: FsmProduct): FsmModel =
+func toModel*(product: sink FsmProduct): FsmModel =
   ## Converts a composed `FsmProduct` into a `FsmModel` for `verify`,
-  ## `equivalent`, `toMermaid`, or `toDot`.
+  ## `equivalent`, `toMermaid`, or `toDot`. Moves table storage on rvalue /
+  ## last-use calls (`toModel(compose(net))`) to avoid duplicating large products.
   ##
   ## Check `product.findings.len == 0` first: cascades halted by `Livelock`,
-  ## `TooManySteps`, `GuardedStart`, or `TooManyStates` omit those failed or
-  ## truncated branches from the product transitions. Sets `expectFinal` when `product.finalParts.len > 0`
-  ## so `verify(toModel(product))` detects `Trap` even when zero final product
+  ## `TooManySteps`, `GuardedStart`, `TooManyStates`, `TooManyBranches`, or
+  ## `TooManyGuards` omit those failed or truncated branches from the product
+  ## transitions. Sets `expectFinal` when `product.finalParts.len > 0` so
+  ## `verify(toModel(product))` detects `Trap` even when zero final product
   ## states are reachable. Cascade effects are stored as a deduplicated id set
   ## (not execution order); keep flat circuits when wire ordering matters.
   let count = product.stateNames.len
   for id in product.reached:
     if id notin 0 ..< count:
       raiseAssert "FsmProduct reached state " & $id & " is out of range (0 ..< " & $count & ")"
-  result.states = product.stateNames
-  result.triggers = product.triggerNames
-  result.guards = product.guardNames
-  result.effects = product.effectNames
+  result.states = move(product.stateNames)
+  result.triggers = move(product.triggerNames)
+  result.guards = move(product.guardNames)
+  result.effects = move(product.effectNames)
   result.initial = product.initial
-  result.startEffects = product.startEffects
+  result.startEffects = move(product.startEffects)
   result.final = toBits(product.finals)
   result.expectFinal = product.finalParts.len > 0
-  result.exclusives = product.exclusives
-  result.exhaustives = product.exhaustives
-  result.implications = product.implications
-  if product.triggerPart.len == product.triggerNames.len and
-      product.guardPart.len == product.guardNames.len and
-      (product.triggerPart.len > 0 or product.guardPart.len > 0):
-    result.triggerPart = product.triggerPart
-    result.guardPart = product.guardPart
-  elif product.layout.triggerOffsets.len > 0:
-    result.triggerPart.setLen(product.triggerNames.len)
-    for t in 0 ..< product.triggerNames.len:
-      result.triggerPart[t] = product.layout.splitTrigger(t).part
-    result.guardPart.setLen(product.guardNames.len)
-    for g in 0 ..< product.guardNames.len:
-      result.guardPart[g] = product.layout.splitGuard(g).part
+  result.exclusives = move(product.exclusives)
+  result.exhaustives = move(product.exhaustives)
+  result.implications = move(product.implications)
+  result.laterGuards = move(product.laterGuards)
   result.transitions.setLen(count)
   result.entries.setLen(count)
   result.exits.setLen(count)
@@ -1106,36 +1150,32 @@ func toModel*(product: FsmProduct): FsmModel =
   for id in product.reached:
     if id in result.final:
       continue
-    for tr in product.transitions.getOrDefault(id):
-      result.transitions[id].add(
-        FsmModelTransition(
-          triggers: toBits(tr.triggers),
-          guards: tr.guards,
-          negated: tr.negated,
-          target: tr.target,
-          effects: tr.effects,
-          origin: tr.origin,
-          partsStepped: tr.partsStepped,
+    product.transitions.withValue(id, rows):
+      for tr in rows[].mitems:
+        result.transitions[id].add(
+          FsmModelTransition(
+            triggers: toBits(tr.triggers),
+            guards: move(tr.guards),
+            negated: move(tr.negated),
+            target: tr.target,
+            effects: move(tr.effects),
+            origin: tr.origin,
+          )
         )
-      )
     result.stateTriggers[id] = product.stateTriggers.getOrDefault(id)
     result.ambient[id] = product.ambient.getOrDefault(id)
     result.declared.incl(id)
 
-func verify*(product: FsmProduct): FsmProductReport =
+func verify*(product: sink FsmProduct): FsmProductReport =
   ## Checks a composed product as a whole: returns the findings of `compose`
-  ## and the findings of `verify` on `toModel(product)`.
+  ## and the findings of `verify` on `toModel(product)`. Never raises on guard
+  ## or SAT bounds (`TooManyGuards` / `SatLimitExceeded` are reported in `model`).
   ##
   ## `verify(toModel(product))` alone knows nothing of `product.findings`. A
   ## cascade that `compose` halted is not in the model, so the model can pass
   ## while the circuit is broken. `ok` of the report covers both.
-  ##
-  ## A cascade puts the guards of several parts into one product transition, so a
-  ## product comes to the limit of `verify` sooner than its parts. With more than
-  ## `FsmMaxCandidateGuards = 16` distinct guards on one `(state, trigger)` pair
-  ## this raises `AssertionDefect`. Look at `guardLimitProblem(toModel(product))`
-  ## first when a circuit can be that large: it is `""` when every pair fits.
-  FsmProductReport(composition: product.findings, model: verify(toModel(product)))
+  let comp = move(product.findings)
+  FsmProductReport(composition: comp, model: verify(toModel(move(product))))
 
 func ok*(report: FsmProductReport): bool =
   ## True when neither `compose` nor `verify` found a defect.
@@ -1153,6 +1193,33 @@ func `$`*(report: FsmProductReport): string =
   if report.model.len > 0:
     parts.add($report.model)
   parts.join("\n")
+
+proc verifyCircuit*(net: FsmCircuit): FsmVerifiedCircuit =
+  ## Verifies `net` via `verify(compose(net))` and returns a `FsmVerifiedCircuit`
+  ## that `bindCircuit` accepts. Raises `AssertionDefect` with all findings if
+  ## verification fails.
+  let report = fsm_composition.verify(fsm_composition.compose(net))
+  if not report.ok:
+    raiseAssert "circuit verification failed:\n" & fsm_composition.`$`(report)
+  makeVerifiedCircuit(net)
+
+macro stopCircuitCompile(message: static string, place: untyped) =
+  error(message, place)
+
+macro wrapVerifiedCircuit(net: typed): untyped =
+  newCall(bindSym"makeVerifiedCircuit", net)
+
+template verified*(net: FsmCircuit): FsmVerifiedCircuit =
+  ## Verifies constant circuit `net` at compile time, failing compilation with
+  ## all composition and model findings if any rule is violated, and returning a
+  ## `FsmVerifiedCircuit` that `bindCircuit` accepts.
+  const circuitVal = net
+  const report = fsm_composition.verify(fsm_composition.compose(circuitVal))
+  when not fsm_composition.ok(report):
+    stopCircuitCompile(
+      "circuit verification failed:\n" & fsm_composition.`$`(report), net
+    )
+  wrapVerifiedCircuit(circuitVal)
 
 func lexical(a, b: seq[int]): int =
   for i in 0 ..< a.len:
@@ -1190,48 +1257,3 @@ func lines*(product: FsmProduct): seq[string] =
 
 func `$`*(product: FsmProduct): string =
   product.lines.join("\n")
-
-func traps*(product: FsmProduct): seq[int] =
-  ## Reached product states that cannot reach any final product state via local
-  ## (non-ambient) triggers. Returns empty when the circuit has no parts with
-  ## final states (`product.finalParts.len == 0`). When `finalParts.len > 0`
-  ## and no final product state is reachable at all, returns every reached state.
-  if product.finalParts.len == 0:
-    return
-  var sources = newSeq[seq[int]](product.stateNames.len)
-  for id in product.reached:
-    let local = product.stateTriggers.getOrDefault(id)
-    for tr in product.transitions.getOrDefault(id):
-      for trigger in tr.triggers:
-        if trigger in local:
-          sources[tr.target].add(id)
-          break
-  var finishes = newSeq[bool](product.stateNames.len)
-  var queue: seq[int]
-  for id in product.finals:
-    finishes[id] = true
-    queue.add(id)
-  var head = 0
-  while head < queue.len:
-    let id = queue[head]
-    inc head
-    for source in sources[id]:
-      if not finishes[source]:
-        finishes[source] = true
-        queue.add(source)
-  for id in product.reached:
-    if not finishes[id]:
-      result.add(id)
-
-func deadEnds*(product: FsmProduct): seq[int] =
-  ## Reached non-final product states with no transition on any local trigger
-  ## (whether or not the circuit has final parts).
-  for id in product.reached:
-    let local = product.stateTriggers.getOrDefault(id)
-    var moves = false
-    for tr in product.transitions.getOrDefault(id):
-      for trigger in tr.triggers:
-        if trigger in local:
-          moves = true
-    if not moves and id notin product.finals:
-      result.add(id)

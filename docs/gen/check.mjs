@@ -167,7 +167,9 @@ for (const [section, count] of Object.entries(counts)) {
   }
 }
 
-console.log(`${checks} checks, ${failures} different`);
+console.log(
+  `${checks - counts.layouts} parity checks, ${counts.layouts} layout checks, ${failures} different`
+);
 if (checks === 0) {
   console.log("no checks ran");
   process.exit(1);

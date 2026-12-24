@@ -1,9 +1,9 @@
 ## One circuit, checked and then run. `initCircuit`, `addPart` and `addWire`
-## describe a client and a worker with the wires between them. `compose` explores
-## every state that the two can reach together, `verify(product)` checks the
-## result while the program compiles, and `bindCircuit` gives the wires of the
-## same constant to live Chronos drivers on one `FsmScheduler`. So what runs is
-## what was verified. `startCircuit` and `closeCircuit` take the same drivers.
+## describe a client and a worker with the wires between them. `verified(net)`
+## composes and verifies the circuit at compile time, returning a
+## `FsmVerifiedCircuit` that `bindCircuit` wires onto live Chronos drivers on one
+## `FsmScheduler`. `live.start()` starts all parts together in circuit order and
+## `live.close()` tears them down and breaks wire cycles.
 
 import fefsm, fefsm/fsm_composition, fefsm/fsm_driver
 
@@ -31,18 +31,15 @@ machine worker:
   triggers Ready, Req
   triggers Busy, Complete
 
-const circuit = block:
+# A circuit with a deadlock, a lost message or an endless cascade does not compile.
+const verifiedCircuit = verified(block:
   var net = initCircuit()
   net.addPart("client", client)
   net.addPart("worker", worker)
   net.addWire("client", client, ClientEffect.SendReq, "worker", worker, WorkerTrigger.Req)
   net.addWire("worker", worker, WorkerEffect.SendReply, "client", client, ClientTrigger.Reply)
   net
-
-# A circuit with a deadlock, a lost message or an endless cascade does not compile.
-static:
-  let report = verify(compose(circuit))
-  doAssert report.ok, $report
+)
 
 type
   System = ref object
@@ -66,21 +63,19 @@ proc runLive(cached: bool): Future[seq[string]] {.async.} =
   let sys = System(cached: cached)
   let dc = newClient(sys, sched)
   let dw = newWorker(sys, sched)
-  # Adds the wires of the circuit, after it has checked that each driver runs the
-  # machine of its part.
-  let drivers = (client: dc, worker: dw)
-  circuit.bindCircuit(drivers)
-  startCircuit(drivers) # All starts in one cascade, as `compose` computes them.
+  # Binds the verified circuit to live drivers and starts all parts in one cascade.
+  let live = verifiedCircuit.bindCircuit((client: dc, worker: dw))
+  live.start()
 
   dc.post(Submit)
   await dc.waitFinal()
   doAssert dw.isFinal and sched.livelocks == 0
-  await closeCircuit(drivers) # Takes the wires off, so nothing holds a driver.
+  await live.close() # Takes the wires off, so nothing holds a driver.
   sys.log
 
 when isMainModule:
   echo "-- composed product"
-  echo compose(circuit)
+  echo compose(verifiedCircuit.circuitOf)
   echo "-- live cascade (cached = true)"
   echo waitFor runLive(cached = true)
   echo "-- live cascade (cached = false)"

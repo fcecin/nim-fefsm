@@ -27,8 +27,6 @@ type
     LightOn ## State entry effect (event-free).
     LightOff ## State exit effect (event-free).
 
-notation(Door, Act, Fact, Effect)
-
 type DoorMachine = FsmMachine[Door, Act, Fact, Effect]
 
 func doorMachine(): DoorMachine =

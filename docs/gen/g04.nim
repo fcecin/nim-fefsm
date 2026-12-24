@@ -24,7 +24,7 @@ proc add(d: Docs) =
     @[Start, Timeout, Tick, Timeout, Tick, Timeout],
     @[Start, Timeout, Start, Got, Start],
   ]:
-    var runCover = FsmCoverage[FetchState, FetchTrigger].init(fetch)
+    var runCover = initCoverage(fetch)
     let r = Recorder(job: Job(state: fetch.initial))
     var steps = newJArray()
     for trigger in trigs:

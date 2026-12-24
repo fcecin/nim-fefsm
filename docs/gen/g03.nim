@@ -23,7 +23,7 @@ proc add(d: Docs) =
   let full = fetch(cache = true, retry = true)
   let probe = Probe(facts: @[ord(FetchGuard.CanRetry)])
   var state = full.initial
-  var runCover = FsmCoverage[FetchState, FetchTrigger].init(full)
+  var runCover = initCoverage(full)
   var steps = newJArray()
   for trigger in [Start, Miss, Timeout, Tick, Got]:
     runCover.record(full.step(probe, state, trigger))

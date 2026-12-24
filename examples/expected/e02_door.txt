@@ -19,4 +19,4 @@ the door is Broken
 Closed -- Kick[Strong] --> Broken
 -- door with two bugs
 unhandled: state Locked accepts Unlock, but no transition fires when guards {} hold (path: Closed -- Lock[HasKey] --> Locked)
-e02_door.nim(118): final exit: `Broken -- Open --> Opened` leaves final state Broken.
+e02_door.nim(116): final exit: `Broken -- Open --> Opened` leaves final state Broken.

@@ -1148,9 +1148,9 @@
       verdict.classList.toggle("invalid", diff != null);
       verdict.textContent = "";
       if (diff == null) {
-        verdict.append(h("strong", {}, `equivalent(turnstile, ${activeVar}) -> none`), " (behaviorally identical)");
+        verdict.append(h("strong", {}, `equivalent(turnstile, ${activeVar}) -> true`), " (behaviorally identical)");
       } else {
-        verdict.append(h("strong", {}, `equivalent(turnstile, ${activeVar}) -> counterexample: `), diff);
+        verdict.append(h("strong", {}, `equivalent(turnstile, ${activeVar}) -> false`), " · compare(...).message: ", diff);
       }
     }
 
@@ -1779,11 +1779,23 @@
   // ------------------------------------------------ Rail toggle & Theme switch
 
   const shell = document.getElementById("shell");
+  const railEl = shell?.querySelector(".rail");
   const railBtn = document.getElementById("rail-toggle");
+  // `rail-collapsed` hides the rail in a wide window and shows it at 900 px or
+  // less (see `site.css`), so the state comes from what the browser shows.
+  function syncRailState() {
+    if (!railBtn || !railEl) return;
+    railBtn.setAttribute(
+      "aria-expanded",
+      String(getComputedStyle(railEl).display !== "none"),
+    );
+  }
   railBtn?.addEventListener("click", () => {
-    const collapsed = shell.classList.toggle("rail-collapsed");
-    railBtn.setAttribute("aria-expanded", String(!collapsed));
+    shell.classList.toggle("rail-collapsed");
+    syncRailState();
   });
+  window.matchMedia("(max-width: 900px)").addEventListener("change", syncRailState);
+  syncRailState();
 
   const themeBtn = document.getElementById("theme-toggle");
   function applyTheme(mode) {

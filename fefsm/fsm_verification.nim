@@ -1,12 +1,14 @@
 ## Static verification of a `FsmMachine` without a context.
 ##
-## `verify` checks all structural invariants (at compile time via `verified` or
-## at runtime):
+## `verify` is total over valid machines and models: it checks all structural
+## invariants (at compile time via `verified` or at runtime) and reports limit
+## violations as findings rather than raising:
 ##
 ## * `Unhandled` — a reachable non-final state accepts a trigger that fires no
 ##   transition under some valid guard assignment.
 ## * `Impossible` — a transition's guard conjunction can never be satisfied
-##   (e.g., `[A, !A]` or violating `exclusive`/`implies` constraints).
+##   (e.g., `[A, !A]` or violating `exclusive`/`implies` constraints), or the
+##   machine's guard constraints are globally contradictory.
 ## * `Shadowed` — a transition can never fire on one or more of its triggers
 ##   because earlier transitions already cover every valid guard assignment
 ##   where it would match (including multi-transition coverage such as `[A]`
@@ -22,16 +24,25 @@
 ##   no path to any final state using only local (non-ambient) triggers.
 ## * `DeadEnd` — in a machine without final states, a reachable state has no
 ##   transition on its local triggers.
+## * `TooManyGuards` — a `(state, trigger)` pair references more than
+##   `FsmMaxCandidateGuards` distinct guards and was not enumerated.
+## * `SatLimitExceeded` — guard constraint solving hit `FsmMaxSatNodes`.
+##
+## When `TooManyGuards` or `SatLimitExceeded` occurs, `Unreachable`, `Trap`,
+## and `DeadEnd` findings are omitted because un-explored pairs may reach
+## states or escape traps.
 
 {.push raises: [].}
 
-import std/[macros, options, strutils]
+import std/[bitops, macros, options, strutils]
 import ./[fsm_core, fsm_erasure, fsm_render]
-import ./private/[modelops, subsets, texts]
+import ./private/[constraints, modelops, subsets, texts]
+
+export fsm_core.FsmCodeOrigin, fsm_core.`==`, fsm_core.hash, fsm_core.`$`
 
 type
   FsmFindingKind* {.pure.} = enum
-    ## Structural defect class reported by `verify`.
+    ## Structural defect or analysis-limit class reported by `verify`.
     Unhandled
     Impossible
     Shadowed
@@ -42,6 +53,8 @@ type
     FinalTriggers
     Trap
     DeadEnd
+    TooManyGuards
+    SatLimitExceeded
 
   FsmPathHop*[S, T, G, E] = object
     ## One step along a shortest witness path produced by `path` or `verify`.
@@ -63,6 +76,11 @@ type
     earlier*: FsmCodeOrigin ## For `Shadowed`, the origin of a covering earlier transition (if single).
     origins*: seq[FsmCodeOrigin] ## For `Unreachable`, origins of transitions out of `state`.
     path*: seq[FsmPathHop[S, T, G, E]]
+      ## Shortest witness path from `m.initial` to `state`. Empty at `m.initial`,
+      ## for an unreachable state, and when `pathOmitted` is true.
+    pathOmitted*: bool
+      ## True when the report's shared `FsmMaxReportHops` budget had no room for
+      ## this finding's witness path (keeping `verify` bounded in memory).
 
   FsmModelPathHop* = object
     ## Type-erased witness hop inside `FsmModelFinding.path`.
@@ -80,8 +98,29 @@ type
     origin*: FsmCodeOrigin
     earlier*: FsmCodeOrigin
     origins*: seq[FsmCodeOrigin]
-    path*: seq[FsmModelPathHop]
+    path*: seq[FsmModelPathHop] ## As `FsmFinding.path`.
+    pathOmitted*: bool ## As `FsmFinding.pathOmitted`.
     text*: string
+
+const FsmMaxReportHops* = 1_048_576
+  ## Maximum total weight of witness path hops stored across all findings of a
+  ## single `verify` call (1 per hop, plus 1 per 64 bytes of its text and its
+  ## facts: trigger, holding guards, target state, and bitset width of the
+  ## highest holding guard id). For a single `compose` call, the maximum total
+  ## weight of path hops (1 per hop, plus 1 per 64 characters of transition
+  ## label and target state name) and cascade steps written into its finding texts.
+  ## Prevents `O(S^2)` memory blowup on long chains with many findings (e.g. a
+  ## 43,200-state product chain with an unreachable final state).
+
+func tryValidFacts[S, T, G, E](
+    m: FsmMachine[S, T, G, E], candidate, facts: set[G]
+): SatOutcome =
+  when G is FsmNoGuard:
+    satPossible
+  else:
+    constraints.trySolveGuardConstraints(
+      m.exclusives, m.exhaustives, m.implications, facts, setDiff(candidate, facts)
+    )
 
 iterator outcomes*[S, T, G, E](
     m: FsmMachine[S, T, G, E], source: S, trigger: T
@@ -89,59 +128,246 @@ iterator outcomes*[S, T, G, E](
   ## Yields `(facts, rank)` for every satisfiable subset of candidate guards on
   ## `(source, trigger)`, filtering out assignments forbidden by guard constraints.
   ## `rank == -1` indicates no transition fires.
-  let guards = m.guardsOf(source, trigger)
-  if system.card(guards) > FsmMaxCandidateGuards:
-    raiseAssert guardLimitText($source, $trigger, system.card(guards))
-  for facts in subsets(guards, FsmMaxCandidateGuards):
-    if fsm_core.isValidFacts(m, guards, facts):
-      yield (facts, m.select(source, trigger, facts))
+  ##
+  ## Unlike `verify`, this is not total: it raises `AssertionDefect` when the pair
+  ## has more than `FsmMaxCandidateGuards` distinct guards, or when the constraint
+  ## solver reaches `FsmMaxSatNodes`.
+  when G is FsmNoGuard:
+    yield (
+      system.default(set[G]),
+      fsm_core.select(m, source, trigger, system.default(set[G])),
+    )
+  else:
+    let guards = fsm_core.guardsOf(m, source, trigger)
+    if system.card(guards) > FsmMaxCandidateGuards:
+      raiseAssert guardLimitText(
+        texts.nameOf(source), texts.nameOf(trigger), system.card(guards)
+      )
+    if not fsm_core.hasConstraints(m):
+      for facts in subsets.subsets(guards, FsmMaxCandidateGuards):
+        yield (facts, fsm_core.select(m, source, trigger, facts))
+    else:
+      let rc = constraints.restrictedClauses(
+        m.exclusives, m.exhaustives, m.implications, guards
+      )
+      let ok =
+        if system.len(rc.exclusives) < system.len(m.exclusives) or
+            system.len(rc.exhaustives) < system.len(m.exhaustives) or
+            system.len(rc.implications) < system.len(m.implications):
+          fsm_core.isValidFacts(m, system.default(set[G]), system.default(set[G]))
+        else:
+          true
+      if ok:
+        if constraints.isEmpty(rc):
+          for facts in subsets.subsets(guards, FsmMaxCandidateGuards):
+            yield (facts, fsm_core.select(m, source, trigger, facts))
+        else:
+          var list: seq[G]
+          for g in setMembers(guards):
+            system.add(list, g)
+          let n = system.len(list)
+          let total = 1 shl n
+          var i = 0
+          while i < total:
+            let code = i xor (i shr 1)
+            var size = if i == 0: n else: bitops.countTrailingZeroBits(i)
+            var tBits, fBits: set[G]
+            for b in size ..< n:
+              if ((code shr b) and 1) != 0:
+                system.incl(tBits, list[b])
+              else:
+                system.incl(fBits, list[b])
+            var outcome = constraints.trySolveClauseSet(rc, tBits, fBits)
+            if outcome == satTooLarge:
+              raiseAssert satLimitText
+            while outcome == satPossible and size > 0:
+              dec size
+              if ((code shr size) and 1) != 0:
+                system.incl(tBits, list[size])
+              else:
+                system.incl(fBits, list[size])
+              outcome = constraints.trySolveClauseSet(rc, tBits, fBits)
+              if outcome == satTooLarge:
+                raiseAssert satLimitText
+            if outcome == satPossible:
+              yield (tBits, fsm_core.select(m, source, trigger, tBits))
+              inc i
+            else:
+              i += 1 shl size
 
-func targets*[S, T, G, E](m: FsmMachine[S, T, G, E], source: S, trigger: T): set[S] =
-  ## Target states reachable from `source` on `trigger` under valid guard assignments.
-  for (_, rank) in m.outcomes(source, trigger):
-    if rank >= 0:
-      result.incl(fsm_core.transitions(m, source)[rank].target)
-
-func fixedTarget*[S, T, G, E](
-    m: FsmMachine[S, T, G, E], source: S, trigger: T
-): Option[S] =
-  ## Returns the unique target state for `(source, trigger)` if every valid
-  ## guard assignment fires a transition to that same target; otherwise `none`.
-  var found = options.none(S)
-  for (_, rank) in m.outcomes(source, trigger):
-    if rank < 0:
-      return options.none(S)
-    let target = fsm_core.transitions(m, source)[rank].target
-    if options.isSome(found) and options.get(found) != target:
-      return options.none(S)
-    found = options.some(target)
-  found
+iterator tryOutcomes[S, T, G, E](
+    m: FsmMachine[S, T, G, E],
+    source: S,
+    trigger: T,
+    globalValid: bool,
+    satExceeded: var bool,
+): tuple[facts: set[G], rank: int] =
+  ## Total internal version of `outcomes`: sets `satExceeded` and stops early
+  ## instead of raising when constraint solving hits `FsmMaxSatNodes`. Assumes
+  ## `card(m.guardsOf(source, trigger)) <= FsmMaxCandidateGuards` and that
+  ## `globalValid` reflects global constraint satisfiability.
+  when G is FsmNoGuard:
+    yield (
+      system.default(set[G]),
+      fsm_core.select(m, source, trigger, system.default(set[G])),
+    )
+  else:
+    if globalValid:
+      let guards = fsm_core.guardsOf(m, source, trigger)
+      if setEmpty(guards):
+        yield (
+          system.default(set[G]),
+          fsm_core.select(m, source, trigger, system.default(set[G])),
+        )
+      elif not fsm_core.hasConstraints(m):
+        for facts in subsets.subsets(guards, FsmMaxCandidateGuards):
+          yield (facts, fsm_core.select(m, source, trigger, facts))
+      else:
+        let rc = constraints.restrictedClauses(
+          m.exclusives, m.exhaustives, m.implications, guards
+        )
+        if constraints.isEmpty(rc):
+          for facts in subsets.subsets(guards, FsmMaxCandidateGuards):
+            yield (facts, fsm_core.select(m, source, trigger, facts))
+        else:
+          var list: seq[G]
+          for g in setMembers(guards):
+            system.add(list, g)
+          let n = system.len(list)
+          let total = 1 shl n
+          var i = 0
+          while i < total:
+            let code = i xor (i shr 1)
+            var size = if i == 0: n else: bitops.countTrailingZeroBits(i)
+            var tBits, fBits: set[G]
+            for b in size ..< n:
+              if ((code shr b) and 1) != 0:
+                system.incl(tBits, list[b])
+              else:
+                system.incl(fBits, list[b])
+            var outcome =
+              if size == n: satPossible
+              else: constraints.trySolveClauseSet(rc, tBits, fBits)
+            if outcome == satTooLarge:
+              satExceeded = true
+              break
+            while outcome == satPossible and size > 0:
+              dec size
+              if ((code shr size) and 1) != 0:
+                system.incl(tBits, list[size])
+              else:
+                system.incl(fBits, list[size])
+              outcome = constraints.trySolveClauseSet(rc, tBits, fBits)
+              if outcome == satTooLarge:
+                satExceeded = true
+                break
+            if satExceeded:
+              break
+            if outcome == satPossible:
+              yield (tBits, fsm_core.select(m, source, trigger, tBits))
+              inc i
+            else:
+              i += 1 shl size
 
 type Reach[S, T, G, E] = object
   seen: bool
   parent: S
+  depth: int ## Total `hopWeight` of the path from `start`.
   hop: FsmPathHop[S, T, G, E]
 
+func hopCost[S, T, G](trigger: T, facts: set[G], target: S): int =
+  ## Weight one hop charges against `FsmMaxReportHops`, based on its full text
+  ## and the bitset bytes `facts` occupies in an erased model (`modelHopCost`).
+  var factBytes = 0
+  when G isnot FsmNoGuard:
+    for guard in setMembers(facts):
+      factBytes = (system.ord(guard) - system.ord(system.low(G))) div 8
+  let text = texts.hopText(
+    texts.nameOf(trigger), texts.setNames(facts), texts.nameOf(target)
+  )
+  texts.hopWeight(system.len(text) + factBytes)
+
 func search[S, T, G, E](
+    m: FsmMachine[S, T, G, E],
+    start: S,
+    includeAmbient: bool,
+    globalValid: bool,
+    skipped: array[S, set[T]],
+    satHit: var array[S, set[T]],
+): array[S, Reach[S, T, G, E]] =
+  var visits: array[S, Reach[S, T, G, E]]
+  visits[start].seen = true
+  visits[start].depth = system.len(texts.nameOf(start)) div hopUnit
+  var queue: seq[S]
+  system.add(queue, start)
+  var head = 0
+  while head < system.len(queue):
+    let state = queue[head]
+    inc head
+    if fsm_core.isFinal(m, state):
+      continue
+    let trigSet =
+      if includeAmbient:
+        fsm_core.accepts(m, state)
+      else:
+        fsm_core.triggers(m, state)
+    for trigger in setMembers(trigSet):
+      if has(skipped[state], trigger) or has(satHit[state], trigger):
+        continue
+      var freshTargets: set[S]
+      var satExceeded = false
+      for (facts, rank) in fsm_verification.tryOutcomes(
+        m, state, trigger, globalValid, satExceeded
+      ):
+        if rank < 0:
+          continue
+        let arrow = fsm_core.transitions(m, state)[rank]
+        if not visits[arrow.target].seen:
+          visits[arrow.target] = Reach[S, T, G, E](
+            seen: true,
+            parent: state,
+            depth:
+              visits[state].depth +
+              fsm_verification.hopCost(trigger, facts, arrow.target),
+            hop: FsmPathHop[S, T, G, E](
+              transition: arrow, rank: rank, trigger: trigger, facts: facts
+            ),
+          )
+          system.incl(freshTargets, arrow.target)
+          system.add(queue, arrow.target)
+        elif has(freshTargets, arrow.target) and
+            system.card(facts) < system.card(visits[arrow.target].hop.facts):
+          visits[arrow.target].hop = FsmPathHop[S, T, G, E](
+            transition: arrow, rank: rank, trigger: trigger, facts: facts
+          )
+          visits[arrow.target].depth =
+            visits[state].depth +
+            fsm_verification.hopCost(trigger, facts, arrow.target)
+      if satExceeded:
+        system.incl(satHit[state], trigger)
+  visits
+
+func searchPublic[S, T, G, E](
     m: FsmMachine[S, T, G, E], start: S, includeAmbient: bool
 ): array[S, Reach[S, T, G, E]] =
   var visits: array[S, Reach[S, T, G, E]]
   visits[start].seen = true
-  var queue = @[start]
+  var queue: seq[S]
+  system.add(queue, start)
   var head = 0
-  while head < queue.len:
+  while head < system.len(queue):
     let state = queue[head]
     inc head
-    if m.isFinal(state):
+    if fsm_core.isFinal(m, state):
       continue
     let trigSet =
       if includeAmbient:
-        m.accepts(state)
+        fsm_core.accepts(m, state)
       else:
-        m.triggers(state)
-    for trigger in trigSet:
+        fsm_core.triggers(m, state)
+    for trigger in setMembers(trigSet):
       var freshTargets: set[S]
-      for (facts, rank) in m.outcomes(state, trigger):
+      for (facts, rank) in fsm_verification.outcomes(m, state, trigger):
         if rank < 0:
           continue
         let arrow = fsm_core.transitions(m, state)[rank]
@@ -153,9 +379,9 @@ func search[S, T, G, E](
               transition: arrow, rank: rank, trigger: trigger, facts: facts
             ),
           )
-          freshTargets.incl(arrow.target)
-          queue.add(arrow.target)
-        elif arrow.target in freshTargets and
+          system.incl(freshTargets, arrow.target)
+          system.add(queue, arrow.target)
+        elif has(freshTargets, arrow.target) and
             system.card(facts) < system.card(visits[arrow.target].hop.facts):
           visits[arrow.target].hop = FsmPathHop[S, T, G, E](
             transition: arrow, rank: rank, trigger: trigger, facts: facts
@@ -165,87 +391,72 @@ func search[S, T, G, E](
 func reachable*[S, T, G, E](
     m: FsmMachine[S, T, G, E], start: S, includeAmbient = true
 ): set[S] =
-  ## All states reachable from `start`.
-  let visits = m.search(start, includeAmbient)
-  for state in S:
+  ## All states reachable from `start`. Raises `AssertionDefect` at the limits of
+  ## `outcomes`, which `verify` reports as findings.
+  let visits = fsm_verification.searchPublic(m, start, includeAmbient)
+  for state in enumValues(S):
     if visits[state].seen:
-      result.incl(state)
+      system.incl(result, state)
 
 func reachable*[S, T, G, E](m: FsmMachine[S, T, G, E]): set[S] =
-  ## All states reachable from `m.initial`.
+  ## All states reachable from `m.initial`. Raises `AssertionDefect` at the limits
+  ## of `outcomes`, which `verify` reports as findings.
   fsm_verification.reachable(m, m.initial)
 
 func pathTo[S, T, G, E](
     visits: array[S, Reach[S, T, G, E]], start, state: S
 ): seq[FsmPathHop[S, T, G, E]] =
   var at = state
-  while at != start and visits[at].seen:
-    result.add(visits[at].hop)
+  while system.ord(at) != system.ord(start) and visits[at].seen:
+    system.add(result, visits[at].hop)
     at = visits[at].parent
-  for i in 0 ..< result.len div 2:
-    swap(result[i], result[result.high - i])
+  for i in 0 ..< system.len(result) div 2:
+    system.swap(result[i], result[system.high(result) - i])
+
+func takePath[S, T, G, E](
+    visits: array[S, Reach[S, T, G, E]], start, state: S,
+    hopsLeft: var int, omitted: var bool,
+): seq[FsmPathHop[S, T, G, E]] =
+  omitted = false
+  if system.ord(state) == system.ord(start) or not visits[state].seen:
+    return
+  let need = visits[state].depth
+  if need <= hopsLeft:
+    hopsLeft -= need
+    result = fsm_verification.pathTo(visits, start, state)
+  else:
+    omitted = true
 
 func path*[S, T, G, E](
     m: FsmMachine[S, T, G, E], start, target: S
 ): Option[seq[FsmPathHop[S, T, G, E]]] =
-  ## Shortest path from `start` to `target`, or `none` if unreachable.
-  let visits = m.search(start, includeAmbient = true)
+  ## Shortest path from `start` to `target`, or `none` if unreachable. Raises
+  ## `AssertionDefect` at the limits of `outcomes`, which `verify` reports as findings.
+  let visits = fsm_verification.searchPublic(m, start, includeAmbient = true)
   if not visits[target].seen:
     return options.none(seq[FsmPathHop[S, T, G, E]])
-  options.some(visits.pathTo(start, target))
+  options.some(fsm_verification.pathTo(visits, start, target))
 
 func path*[S, T, G, E](
     m: FsmMachine[S, T, G, E], target: S
 ): Option[seq[FsmPathHop[S, T, G, E]]] =
-  ## Shortest path from `m.initial` to `target`.
+  ## Shortest path from `m.initial` to `target`. Raises `AssertionDefect` at the
+  ## limits of `outcomes`, which `verify` reports as findings.
   fsm_verification.path(m, m.initial, target)
 
-func finishers[S, T, G, E](m: FsmMachine[S, T, G, E]): set[S] =
-  result = m.final
-  var changed = true
-  while changed:
-    changed = false
-    for state in S:
-      if state in result:
-        continue
-      block probe:
-        for trigger in m.triggers(state):
-          for (_, rank) in m.outcomes(state, trigger):
-            if rank >= 0 and fsm_core.transitions(m, state)[rank].target in result:
-              result.incl(state)
-              changed = true
-              break probe
-
-func takesLocalTrigger[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): bool =
-  for trigger in m.triggers(state):
-    for (_, rank) in m.outcomes(state, trigger):
-      if rank >= 0:
-        return true
-  false
-
-func isPossible[S, T, G, E](
-    m: FsmMachine[S, T, G, E], arrow: FsmTransition[S, T, G, E]
-): bool =
+func tryIsPossible[S, T, G, E](
+    m: FsmMachine[S, T, G, E], arrow: FsmTransition[S, T, G, E], globalValid: bool
+): SatOutcome =
   when G is FsmNoGuard:
-    true
+    satPossible
   else:
-    if (arrow.guards * arrow.negated) != {}:
-      return false
-    let cand = arrow.guards + arrow.negated
-    fsm_core.isValidFacts(m, cand, arrow.guards)
-
-func wonTriggers[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): seq[set[T]] =
-  ## For each transition out of `state`, the triggers on which it fires for
-  ## some valid guard assignment.
-  let arrows = fsm_core.transitions(m, state)
-  result = newSeq[set[T]](arrows.len)
-  var seenTriggers: set[T]
-  for arrow in arrows:
-    seenTriggers = seenTriggers + arrow.triggers
-  for trigger in seenTriggers:
-    for (_, winRank) in m.outcomes(state, trigger):
-      if winRank >= 0:
-        result[winRank].incl(trigger)
+    if not globalValid:
+      return satImpossible
+    if not setEmpty(setInter(arrow.guards, arrow.negated)):
+      return satImpossible
+    constraints.trySolveRestricted(
+      m.exclusives, m.exhaustives, m.implications, arrow.guards, arrow.negated
+    )
 
 func shadowCauses[S, T, G, E](
     arrows: seq[FsmTransition[S, T, G, E]], rank: int, hidden: set[T]
@@ -255,154 +466,303 @@ func shadowCauses[S, T, G, E](
   ## part of the guards of the transition takes the triggers that it covers
   ## (`earlier` is its rank), which matches intuition. A combination of earlier
   ## transitions and guard constraints covers what is left (`earlier` is `-1`).
-  if hidden == {}:
+  if setEmpty(hidden):
     return
   let arrow = arrows[rank]
   var reported: set[T]
   for before in 0 ..< rank:
-    if arrows[before].guards <= arrow.guards and arrows[before].negated <= arrow.negated:
-      let covered = (hidden * arrows[before].triggers) - reported
-      if covered != {}:
-        reported = reported + covered
-        result.add((covered, before))
-  let combined = hidden - reported
-  if combined != {}:
-    result.add((combined, -1))
+    if isPartOf(arrows[before].guards, arrow.guards) and
+        isPartOf(arrows[before].negated, arrow.negated):
+      let covered = setDiff(setInter(hidden, arrows[before].triggers), reported)
+      if not setEmpty(covered):
+        reported = setUnion(reported, covered)
+        system.add(result, (covered, before))
+  let combined = setDiff(hidden, reported)
+  if not setEmpty(combined):
+    system.add(result, (combined, -1))
 
 func verify*[S, T, G, E](m: FsmMachine[S, T, G, E]): seq[FsmFinding[S, T, G, E]] =
   ## Checks `m` against all structural rules and returns any findings.
-  let visits = m.search(m.initial, includeAmbient = true)
+  ## Never raises on guard or SAT solver bounds; reports `TooManyGuards` or
+  ## `SatLimitExceeded` instead.
+  var globalValid = true
+  when G isnot FsmNoGuard:
+    if fsm_core.hasConstraints(m):
+      case fsm_verification.tryValidFacts(
+        m, system.default(set[G]), system.default(set[G])
+      )
+      of satImpossible:
+        globalValid = false
+        system.add(
+          result,
+          FsmFinding[S, T, G, E](
+            kind: FsmFindingKind.Impossible, state: m.initial, rank: -1
+          ),
+        )
+      of satTooLarge:
+        system.add(
+          result,
+          FsmFinding[S, T, G, E](
+            kind: FsmFindingKind.SatLimitExceeded, state: m.initial, rank: -1
+          ),
+        )
+        return
+      of satPossible:
+        discard
+
+  var tooMany: array[S, set[T]]
+  var incomplete = false
+  for state in enumValues(S):
+    var seenTriggers = fsm_core.accepts(m, state)
+    for arrow in system.items(fsm_core.transitions(m, state)):
+      seenTriggers = setUnion(seenTriggers, arrow.triggers)
+    for trigger in setMembers(seenTriggers):
+      if system.card(fsm_core.guardsOf(m, state, trigger)) > FsmMaxCandidateGuards:
+        system.incl(tooMany[state], trigger)
+        incomplete = true
+
+  var satHit: array[S, set[T]]
+  let visits = fsm_verification.search(
+    m, m.initial, includeAmbient = true, globalValid, tooMany, satHit
+  )
+  for state in enumValues(S):
+    if not setEmpty(satHit[state]):
+      incomplete = true
+
   var reached: set[S]
-  for state in S:
+  for state in enumValues(S):
     if visits[state].seen:
-      reached.incl(state)
+      system.incl(reached, state)
+  var hopsLeft = FsmMaxReportHops
   template found(k: FsmFindingKind, at: S): FsmFinding[S, T, G, E] =
+    var omitted = false
+    let path = fsm_verification.takePath(visits, m.initial, at, hopsLeft, omitted)
     FsmFinding[S, T, G, E](
-      kind: k, state: at, rank: -1, path: visits.pathTo(m.initial, at)
+      kind: k, state: at, rank: -1, path: path, pathOmitted: omitted
     )
 
-  let named = m.states
-  when G isnot FsmNoGuard:
-    if fsm_core.hasConstraints(m) and not fsm_core.isValidFacts(m, {}, {}):
-      result.add(found(FsmFindingKind.Impossible, m.initial))
-  for state in S:
-    if state in named and state notin reached:
+  var movers: set[S]
+  var sources: array[S, seq[S]]
+  let named = fsm_core.states(m)
+  for state in enumValues(S):
+    for trigger in setMembers(tooMany[state]):
+      var finding = found(FsmFindingKind.TooManyGuards, state)
+      finding.triggers = {trigger}
+      system.add(result, finding)
+    if not incomplete and has(named, state) and not has(reached, state):
       var finding = found(FsmFindingKind.Unreachable, state)
-      for rank in 0 ..< fsm_core.transitions(m, state).len:
-        finding.origins.add(m.origin(state, rank))
-      result.add(finding)
-    if m.isFinal(state):
+      for rank in 0 ..< system.len(fsm_core.transitions(m, state)):
+        system.add(finding.origins, fsm_core.origin(m, state, rank))
+      system.add(result, finding)
+    if fsm_core.isFinal(m, state):
       # A final state accepts no event, so a trigger that `triggers` or a
       # per-state `ambient` declares on it has no effect.
-      var declaredOnFinal = m.declaredAmbient(state)
-      if m.isDeclared(state):
-        declaredOnFinal = declaredOnFinal + m.triggers(state)
-      if declaredOnFinal != {}:
+      var declaredOnFinal = fsm_core.declaredAmbient(m, state)
+      if fsm_core.isDeclared(m, state):
+        declaredOnFinal = setUnion(declaredOnFinal, fsm_core.triggers(m, state))
+      if not setEmpty(declaredOnFinal):
         var finding = found(FsmFindingKind.FinalTriggers, state)
         finding.triggers = declaredOnFinal
-        result.add(finding)
-    if state in reached and not m.isFinal(state):
-      for trigger in m.accepts(state):
-        var gap = -1
-        var widest: set[G]
-        for (facts, rank) in m.outcomes(state, trigger):
-          if rank < 0 and system.card(facts) > gap:
-            gap = system.card(facts)
-            widest = facts
-        if gap >= 0:
-          var finding = found(FsmFindingKind.Unhandled, state)
-          finding.triggers = {trigger}
-          finding.facts = widest
-          result.add(finding)
+        system.add(result, finding)
 
     let arrows = fsm_core.transitions(m, state)
-    let won = m.wonTriggers(state)
-    for rank, arrow in arrows:
+    var won = system.newSeq[set[T]](system.len(arrows))
+    var seenTriggers =
+      if has(reached, state) and not fsm_core.isFinal(m, state):
+        fsm_core.accepts(m, state)
+      else:
+        system.default(set[T])
+    for arrow in system.items(arrows):
+      seenTriggers = setUnion(seenTriggers, arrow.triggers)
+    var widestGap: array[T, tuple[found: bool, card: int, facts: set[G]]]
+    for trigger in setMembers(seenTriggers):
+      if has(tooMany[state], trigger) or has(satHit[state], trigger):
+        continue
+      var satExceeded = false
+      let checkUnhandled =
+        has(reached, state) and not fsm_core.isFinal(m, state) and
+        has(fsm_core.accepts(m, state), trigger)
+      for (facts, rank) in fsm_verification.tryOutcomes(
+        m, state, trigger, globalValid, satExceeded
+      ):
+        if rank >= 0:
+          system.incl(won[rank], trigger)
+        elif checkUnhandled:
+          let c = system.card(facts)
+          if not widestGap[trigger].found or c > widestGap[trigger].card:
+            widestGap[trigger] = (true, c, facts)
+      if satExceeded:
+        system.incl(satHit[state], trigger)
+        incomplete = true
+    for trigger in setMembers(satHit[state]):
+      var finding = found(FsmFindingKind.SatLimitExceeded, state)
+      finding.triggers = {trigger}
+      system.add(result, finding)
+    if has(reached, state) and not fsm_core.isFinal(m, state):
+      for trigger in setMembers(fsm_core.accepts(m, state)):
+        if not has(tooMany[state], trigger) and not has(satHit[state], trigger) and
+            widestGap[trigger].found:
+          var finding = found(FsmFindingKind.Unhandled, state)
+          finding.triggers = {trigger}
+          finding.facts = widestGap[trigger].facts
+          system.add(result, finding)
+
+    let localTrigs = fsm_core.triggers(m, state)
+    let skippedTrigs = setUnion(tooMany[state], satHit[state])
+    for rank, arrow in system.pairs(arrows):
+      if not setEmpty(setInter(won[rank], localTrigs)):
+        system.incl(movers, state)
+        system.add(sources[arrow.target], state)
       template about(k: FsmFindingKind): FsmFinding[S, T, G, E] =
         var finding = found(k, state)
         finding.rank = rank
         finding.transition = arrow
-        finding.origin = m.origin(state, rank)
+        finding.origin = fsm_core.origin(m, state, rank)
         finding
 
-      if arrow.triggers == {}:
-        result.add(about(FsmFindingKind.Empty))
-      elif not m.isPossible(arrow):
-        result.add(about(FsmFindingKind.Impossible))
+      if setEmpty(arrow.triggers):
+        system.add(result, about(FsmFindingKind.Empty))
       else:
-        for (triggers, earlier) in shadowCauses(arrows, rank, arrow.triggers - won[rank]):
-          var finding = about(FsmFindingKind.Shadowed)
-          finding.triggers = triggers
-          if earlier >= 0:
-            finding.earlier = m.origin(state, earlier)
-          result.add(finding)
-      if m.isDeclared(state):
-        let undeclared = arrow.triggers - m.accepts(state)
-        if undeclared != {}:
+        case fsm_verification.tryIsPossible(m, arrow, globalValid)
+        of satImpossible:
+          system.add(result, about(FsmFindingKind.Impossible))
+        of satTooLarge:
+          incomplete = true
+          system.add(result, about(FsmFindingKind.SatLimitExceeded))
+        of satPossible:
+          let checkable = setDiff(arrow.triggers, skippedTrigs)
+          for (triggers, earlier) in system.items(
+            fsm_verification.shadowCauses(arrows, rank, setDiff(checkable, won[rank]))
+          ):
+            var finding = about(FsmFindingKind.Shadowed)
+            finding.triggers = triggers
+            if earlier >= 0:
+              finding.earlier = fsm_core.origin(m, state, earlier)
+            system.add(result, finding)
+      if fsm_core.isDeclared(m, state):
+        let undeclared = setDiff(arrow.triggers, fsm_core.accepts(m, state))
+        if not setEmpty(undeclared):
           var finding = about(FsmFindingKind.Undeclared)
           finding.triggers = undeclared
-          result.add(finding)
-      if m.isFinal(state):
-        result.add(about(FsmFindingKind.FinalExit))
+          system.add(result, finding)
+      if fsm_core.isFinal(m, state):
+        system.add(result, about(FsmFindingKind.FinalExit))
 
-  let finishing = m.finishers()
-  for state in S:
-    if state notin reached or m.isFinal(state):
+  if incomplete:
+    # Remove any Unreachable findings that may have been emitted before a later
+    # state hit `SatLimitExceeded`.
+    var filtered: seq[FsmFinding[S, T, G, E]]
+    for f in system.items(result):
+      if f.kind != FsmFindingKind.Unreachable:
+        system.add(filtered, f)
+    return filtered
+
+  var finishing = m.final
+  if not setEmpty(m.final):
+    var queue: seq[S]
+    for state in setMembers(m.final):
+      system.add(queue, state)
+    var head = 0
+    while head < system.len(queue):
+      for source in system.items(sources[queue[head]]):
+        if not has(finishing, source):
+          system.incl(finishing, source)
+          system.add(queue, source)
+      inc head
+  for state in enumValues(S):
+    if not has(reached, state) or fsm_core.isFinal(m, state):
       continue
-    if m.final == {}:
-      if not m.takesLocalTrigger(state):
-        result.add(found(FsmFindingKind.DeadEnd, state))
-    elif state notin finishing:
-      result.add(found(FsmFindingKind.Trap, state))
+    if setEmpty(m.final):
+      if not has(movers, state):
+        system.add(result, found(FsmFindingKind.DeadEnd, state))
+    elif not has(finishing, state):
+      system.add(result, found(FsmFindingKind.Trap, state))
 
 func `$`*[S, T, G, E](hop: FsmPathHop[S, T, G, E]): string =
-  $hop.transition.source &
-    hopText($hop.trigger, setNames(hop.facts), $hop.transition.target)
+  texts.nameOf(hop.transition.source) &
+    texts.hopText(
+      texts.nameOf(hop.trigger),
+      texts.setNames(hop.facts),
+      texts.nameOf(hop.transition.target),
+    )
 
 func pathOf[S, T, G, E](finding: FsmFinding[S, T, G, E]): string =
-  ## The witness path of `finding` as text, or its state when the path is empty.
-  if finding.path.len == 0:
-    return $finding.state
-  result = $finding.path[0].transition.source
-  for hop in finding.path:
-    result &= hopText($hop.trigger, setNames(hop.facts), $hop.transition.target)
+  ## The witness path of `finding` as text, its state when the path is empty at
+  ## the initial state, or the omitted-path notice when the hop budget ran out.
+  if finding.pathOmitted:
+    return omittedPathText
+  if system.len(finding.path) == 0:
+    return texts.nameOf(finding.state)
+  result = texts.nameOf(finding.path[0].transition.source)
+  for hop in system.items(finding.path):
+    result &= texts.hopText(
+      texts.nameOf(hop.trigger),
+      texts.setNames(hop.facts),
+      texts.nameOf(hop.transition.target),
+    )
 
 func `$`*[S, T, G, E](finding: FsmFinding[S, T, G, E]): string =
   ## Human-readable one-line description of `finding`.
-  let arrow = "`" & fsm_render.`$`(finding.transition) & "`"
-  let place = originPrefix(finding.origin)
+  # A finding with `rank < 0` carries no transition; formatting its zero-init
+  # `transition` would pass ordinal 0 to `$` even on non-0-based enums.
+  let arrow =
+    if finding.rank >= 0:
+      "`" & fsm_render.`$`(finding.transition) & "`"
+    else:
+      ""
+  let place = texts.originPrefix(finding.origin)
+  let state = texts.nameOf(finding.state)
   case finding.kind
   of FsmFindingKind.Unhandled:
     var trigger = ""
-    for it in finding.triggers:
-      trigger = $it
-    unhandledText($finding.state, trigger, bracedSet(finding.facts), pathOf(finding))
+    for it in setMembers(finding.triggers):
+      trigger = texts.nameOf(it)
+    unhandledText(
+      state, trigger, texts.bracedSet(finding.facts), fsm_verification.pathOf(finding)
+    )
   of FsmFindingKind.Impossible:
     if finding.rank < 0:
       contradictionText
     else:
       impossibleText(place, arrow)
   of FsmFindingKind.Shadowed:
-    shadowedText(place, arrow, bracedSet(finding.triggers), originText(finding.earlier))
+    shadowedText(
+      place, arrow, texts.bracedSet(finding.triggers), texts.originText(finding.earlier)
+    )
   of FsmFindingKind.Empty:
     emptyText(place, arrow)
   of FsmFindingKind.Undeclared:
-    undeclaredText(place, arrow, bracedSet(finding.triggers), $finding.state)
+    undeclaredText(place, arrow, texts.bracedSet(finding.triggers), state)
   of FsmFindingKind.Unreachable:
-    unreachableText($finding.state, finding.origins)
+    unreachableText(state, finding.origins)
   of FsmFindingKind.FinalExit:
-    finalExitText(place, arrow, $finding.state)
+    finalExitText(place, arrow, state)
   of FsmFindingKind.FinalTriggers:
-    finalTriggersText($finding.state, bracedSet(finding.triggers))
+    finalTriggersText(state, texts.bracedSet(finding.triggers))
   of FsmFindingKind.Trap:
-    trapText($finding.state, pathOf(finding))
+    trapText(state, fsm_verification.pathOf(finding))
   of FsmFindingKind.DeadEnd:
-    deadEndText($finding.state, pathOf(finding))
+    deadEndText(state, fsm_verification.pathOf(finding))
+  of FsmFindingKind.TooManyGuards:
+    var trigger = ""
+    for it in setMembers(finding.triggers):
+      trigger = texts.nameOf(it)
+    tooManyGuardsText(state, trigger)
+  of FsmFindingKind.SatLimitExceeded:
+    if finding.rank >= 0:
+      satLimitFindingText(place & arrow)
+    elif not setEmpty(finding.triggers):
+      var trigger = ""
+      for it in setMembers(finding.triggers):
+        trigger = texts.nameOf(it)
+      satLimitFindingText("state " & state & " on trigger " & trigger)
+    else:
+      satLimitFindingText("")
 
 func `$`*[S, T, G, E](findings: seq[FsmFinding[S, T, G, E]]): string =
   var lines: seq[string]
-  for finding in findings:
-    lines.add(fsm_verification.`$`(finding))
+  for finding in system.items(findings):
+    system.add(lines, fsm_verification.`$`(finding))
   strutils.join(lines, "\n")
 
 func `$`*(finding: FsmModelFinding): string =
@@ -421,31 +781,68 @@ func `$`*(findings: seq[FsmModelFinding]): string =
 # has the typed routine of the same name as its twin, and both engines take the
 # text of a finding from `private/texts`.
 
-iterator modelOutcomes(
-    m: FsmModel, state, trigger: int
+iterator tryModelOutcomes(
+    m: FsmModel, state, trigger: int, globalValid: bool, satExceeded: var bool
 ): tuple[facts: FsmBits, rank: int] =
-  ## The twin of `outcomes`: `(facts, rank)` for every subset of the candidate
-  ## guards of `(state, trigger)` that the guard constraints allow.
-  let guards = guardsOn(m, state, trigger).members()
-  if guards.len > FsmMaxCandidateGuards:
-    raiseAssert guardLimitText(m.states[state], m.triggers[trigger], guards.len)
-  # `holding` and `failing` split the candidate guards. One guard changes its
-  # side in each step.
-  var holding, failing: FsmBits
-  for g in guards:
-    failing.incl(g)
-  if m.isSatisfiable(holding, failing):
-    yield (holding, selectTransition(m, state, trigger, holding))
-  for flip in grayFlips(guards.len):
-    let g = guards[flip]
-    if g in holding:
-      holding.excl(g)
-      failing.incl(g)
+  ## Total twin of `tryOutcomes`: `(facts, rank)` for every satisfiable subset
+  ## of candidate guards of `(state, trigger)`. Sets `satExceeded` on SAT limit.
+  if globalValid:
+    let guardBits = guardsOn(m, state, trigger)
+    if guardBits.isEmpty:
+      yield (FsmBits(), selectTransition(m, state, trigger, FsmBits()))
     else:
-      failing.excl(g)
-      holding.incl(g)
-    if m.isSatisfiable(holding, failing):
-      yield (holding, selectTransition(m, state, trigger, holding))
+      let guards = guardBits.members()
+      let rc =
+        if m.hasConstraints:
+          restrictedClauses(m.exclusives, m.exhaustives, m.implications, guardBits)
+        else:
+          RestrictedConstraints[FsmBits, int]()
+      if rc.isEmpty:
+        var holding: FsmBits
+        yield (holding, selectTransition(m, state, trigger, holding))
+        for flip in grayFlips(guards.len):
+          let g = guards[flip]
+          if g in holding:
+            holding.excl(g)
+          else:
+            holding.incl(g)
+          yield (holding, selectTransition(m, state, trigger, holding))
+      else:
+        let n = guards.len
+        let total = 1 shl n
+        var i = 0
+        while i < total:
+          let code = i xor (i shr 1)
+          var size = if i == 0: n else: countTrailingZeroBits(i)
+          var holding, failing: FsmBits
+          for b in size ..< n:
+            if ((code shr b) and 1) != 0:
+              holding.incl(guards[b])
+            else:
+              failing.incl(guards[b])
+          var outcome =
+            if size == n: satPossible
+            else: trySolveClauseSet(rc, holding, failing)
+          if outcome == satTooLarge:
+            satExceeded = true
+            break
+          while outcome == satPossible and size > 0:
+            dec size
+            if ((code shr size) and 1) != 0:
+              holding.incl(guards[size])
+            else:
+              failing.incl(guards[size])
+            outcome = trySolveClauseSet(rc, holding, failing)
+            if outcome == satTooLarge:
+              satExceeded = true
+              break
+          if satExceeded:
+            break
+          if outcome == satPossible:
+            yield (holding, selectTransition(m, state, trigger, holding))
+            inc i
+          else:
+            i += 1 shl size
 
 func modelStates(m: FsmModel): FsmBits =
   result.incl(m.initial)
@@ -454,7 +851,7 @@ func modelStates(m: FsmModel): FsmBits =
     result = result + group.states
   for s in 0 ..< m.states.len:
     if m.transitions[s].len > 0 or m.entries[s].len > 0 or m.exits[s].len > 0 or
-        not m.ambient[s].isEmpty:
+        not m.stateTriggers[s].isEmpty or not m.ambient[s].isEmpty:
       result.incl(s)
     for tr in m.transitions[s]:
       result.incl(tr.target)
@@ -468,7 +865,11 @@ func modelAccepts(m: FsmModel, state: int): FsmBits =
   else:
     m.stateTriggers[state] + m.ambient[state]
 
-func modelPathText(m: FsmModel, state: int, path: seq[FsmModelPathHop]): string =
+func modelPathText(
+    m: FsmModel, state: int, path: seq[FsmModelPathHop], omitted: bool
+): string =
+  if omitted:
+    return omittedPathText
   if path.len == 0:
     return m.states[state]
   result = m.states[path[0].source]
@@ -477,20 +878,35 @@ func modelPathText(m: FsmModel, state: int, path: seq[FsmModelPathHop]): string 
       hopText(m.triggers[hop.trigger], m.guards.names(hop.facts), m.states[hop.target])
 
 type ModelReach = object
-  ## What a breadth-first search from the initial state reached. `parent` and
-  ## `hops` hold a value only for a seen state other than the initial one.
+  ## What a breadth-first search from the initial state reached. `parent`,
+  ## `depth`, and `hops` hold a value only for a seen state other than initial.
   seen: seq[bool]
   parent: seq[int]
+  depth: seq[int]
   hops: seq[FsmModelPathHop]
 
-func modelSearch(m: FsmModel): ModelReach =
+func modelHopCost(m: FsmModel, hop: FsmModelPathHop): int =
+  ## Twin of `hopCost` for erased models. Each hop stores its own copy of
+  ## `facts`, whose `FsmBits` backing storage scales with the highest holding id.
+  var factBytes = 0
+  for guard in hop.facts:
+    factBytes = guard div 8
+  let text =
+    hopText(m.triggers[hop.trigger], m.guards.names(hop.facts), m.states[hop.target])
+  hopWeight(text.len + factBytes)
+
+func modelSearch(
+    m: FsmModel, globalValid: bool, skipped: openArray[FsmBits], satHit: var seq[FsmBits]
+): ModelReach =
   ## The twin of `search` with ambient triggers. The hop into a state is the
   ## first one found, or one of the same trigger with fewer facts.
   let n = m.states.len
   result.seen = newSeq[bool](n)
   result.parent = newSeq[int](n)
+  result.depth = newSeq[int](n)
   result.hops = newSeq[FsmModelPathHop](n)
   result.seen[m.initial] = true
+  result.depth[m.initial] = m.states[m.initial].len div hopUnit
   var queue = @[m.initial]
   var head = 0
   while head < queue.len:
@@ -499,8 +915,11 @@ func modelSearch(m: FsmModel): ModelReach =
     if state in m.final:
       continue
     for trigger in modelAccepts(m, state):
+      if trigger in skipped[state] or trigger in satHit[state]:
+        continue
       var freshTargets: FsmBits
-      for (facts, rank) in modelOutcomes(m, state, trigger):
+      var satExceeded = false
+      for (facts, rank) in tryModelOutcomes(m, state, trigger, globalValid, satExceeded):
         if rank < 0:
           continue
         let target = m.transitions[state][rank].target
@@ -510,55 +929,37 @@ func modelSearch(m: FsmModel): ModelReach =
         if not result.seen[target]:
           result.seen[target] = true
           result.parent[target] = state
+          result.depth[target] = result.depth[state] + modelHopCost(m, hop)
           result.hops[target] = hop
           freshTargets.incl(target)
           queue.add(target)
         elif target in freshTargets and facts.card < result.hops[target].facts.card:
           result.hops[target] = hop
+          result.depth[target] = result.depth[state] + modelHopCost(m, hop)
+      if satExceeded:
+        satHit[state].incl(trigger)
 
 func modelPathTo(reach: ModelReach, start, state: int): seq[FsmModelPathHop] =
   var at = state
   while at != start and reach.seen[at]:
     result.add(reach.hops[at])
     at = reach.parent[at]
-  for i in 0 ..< result.len div 2:
-    swap(result[i], result[result.high - i])
+  for i in 0 ..< system.len(result) div 2:
+    system.swap(result[i], result[system.high(result) - i])
 
-func modelFinishers(m: FsmModel): FsmBits =
-  ## The twin of `finishers`: the states with a path to a final state on local
-  ## triggers.
-  result = m.final
-  var changed = true
-  while changed:
-    changed = false
-    for state in 0 ..< m.states.len:
-      if state in result:
-        continue
-      block probe:
-        for trigger in m.stateTriggers[state]:
-          for (_, rank) in modelOutcomes(m, state, trigger):
-            if rank >= 0 and m.transitions[state][rank].target in result:
-              result.incl(state)
-              changed = true
-              break probe
-
-func modelTakesLocalTrigger(m: FsmModel, state: int): bool =
-  for trigger in m.stateTriggers[state]:
-    for (_, rank) in modelOutcomes(m, state, trigger):
-      if rank >= 0:
-        return true
-  false
-
-func modelWonTriggers(m: FsmModel, state: int): seq[FsmBits] =
-  ## The twin of `wonTriggers`.
-  result = newSeq[FsmBits](m.transitions[state].len)
-  var seenTriggers: FsmBits
-  for tr in m.transitions[state]:
-    seenTriggers = seenTriggers + tr.triggers
-  for trigger in seenTriggers:
-    for (_, winRank) in modelOutcomes(m, state, trigger):
-      if winRank >= 0:
-        result[winRank].incl(trigger)
+func takeModelPath(
+    reach: ModelReach, start, state: int, hopsLeft: var int, omitted: var bool
+): seq[FsmModelPathHop] =
+  ## The twin of `takePath`.
+  omitted = false
+  if state == start or not reach.seen[state]:
+    return
+  let need = reach.depth[state]
+  if need <= hopsLeft:
+    hopsLeft -= need
+    result = reach.modelPathTo(start, state)
+  else:
+    omitted = true
 
 func modelShadowCauses(
     arrows: seq[FsmModelTransition], rank: int, hidden: FsmBits
@@ -581,152 +982,289 @@ func modelShadowCauses(
   if not combined.isEmpty:
     result.add((combined, -1))
 
-func addStateFindings(
-    findings: var seq[FsmModelFinding],
-    m: FsmModel,
-    state: int,
-    named, reached: bool,
-    path: seq[FsmModelPathHop],
-) =
-  ## The findings on `state` itself: `Unreachable`, `FinalTriggers` and one
-  ## `Unhandled` for each trigger that some valid facts leave with no
-  ## transition.
-  template found(k: FsmFindingKind, message: string): FsmModelFinding =
-    FsmModelFinding(kind: k, state: state, rank: -1, path: path, text: message)
-
-  let name = m.states[state]
-  if named and not reached:
-    var origins: seq[FsmCodeOrigin]
-    for tr in m.transitions[state]:
-      origins.add(tr.origin)
-    var finding = found(FsmFindingKind.Unreachable, unreachableText(name, origins))
-    finding.origins = origins
-    findings.add(finding)
-  var declaredOnFinal: FsmBits
-  if state in m.final:
-    # The same rule as the typed `verify`: local triggers that `declared`
-    # marks, and ambient triggers that `ambientDeclared` marks.
-    if state in m.declared:
-      declaredOnFinal = m.stateTriggers[state]
-    if state in m.ambientDeclared:
-      declaredOnFinal = declaredOnFinal + m.ambient[state]
-  if not declaredOnFinal.isEmpty:
-    var finding = found(
-      FsmFindingKind.FinalTriggers,
-      finalTriggersText(name, braced(m.triggers.names(declaredOnFinal))),
-    )
-    finding.triggers = declaredOnFinal
-    findings.add(finding)
-  if reached and state notin m.final:
-    for trigger in modelAccepts(m, state):
-      var gap = -1
-      var widest: FsmBits
-      for (facts, rank) in modelOutcomes(m, state, trigger):
-        if rank < 0 and facts.card > gap:
-          gap = facts.card
-          widest = facts
-      if gap >= 0:
-        var finding = found(
-          FsmFindingKind.Unhandled,
-          unhandledText(
-            name,
-            m.triggers[trigger],
-            braced(m.guards.names(widest)),
-            modelPathText(m, state, path),
-          ),
+func verify*(m: FsmModel): seq[FsmModelFinding] =
+  ## Runs all structural verification checks directly on a type-erased
+  ## `FsmModel` (including any composed `toModel(product)`).
+  ## Never raises on guard or SAT solver bounds; reports `TooManyGuards` or
+  ## `SatLimitExceeded` instead.
+  validateModel(m)
+  var globalValid = true
+  if m.hasConstraints:
+    case m.constraintOutcome
+    of satImpossible:
+      globalValid = false
+      result.add(
+        FsmModelFinding(
+          kind: FsmFindingKind.Impossible,
+          state: m.initial,
+          rank: -1,
+          text: contradictionText,
         )
-        finding.triggers = toBits([trigger])
-        finding.facts = widest
-        findings.add(finding)
+      )
+    of satTooLarge:
+      result.add(
+        FsmModelFinding(
+          kind: FsmFindingKind.SatLimitExceeded,
+          state: m.initial,
+          rank: -1,
+          text: satLimitFindingText(""),
+        )
+      )
+      return
+    of satPossible:
+      discard
 
-func addTransitionFindings(
-    findings: var seq[FsmModelFinding],
-    m: FsmModel,
-    state: int,
-    path: seq[FsmModelPathHop],
-) =
-  ## The findings on each transition out of `state`: `Empty`, `Impossible`,
-  ## `Shadowed`, `Undeclared` and `FinalExit`.
-  let arrows = m.transitions[state]
-  let won = modelWonTriggers(m, state)
-  for rank, tr in arrows:
-    let arrow = "`" & m.arrowText(state, tr) & "`"
-    let place = originPrefix(tr.origin)
-    template about(k: FsmFindingKind, message: string): FsmModelFinding =
+  let n = m.states.len
+  var tooMany = newSeq[FsmBits](n)
+  var incomplete = false
+  for state in 0 ..< n:
+    var seenTriggers = modelAccepts(m, state)
+    for tr in m.transitions[state]:
+      seenTriggers = seenTriggers + tr.triggers
+    for trigger in seenTriggers:
+      if guardsOn(m, state, trigger).card > FsmMaxCandidateGuards:
+        tooMany[state].incl(trigger)
+        incomplete = true
+
+  var satHit = newSeq[FsmBits](n)
+  let reach = modelSearch(m, globalValid, tooMany, satHit)
+  for state in 0 ..< n:
+    if not satHit[state].isEmpty:
+      incomplete = true
+
+  let named = modelStates(m)
+  var movers: FsmBits
+  var sources = newSeq[seq[int]](n)
+  var hopsLeft = FsmMaxReportHops
+
+  for state in 0 ..< n:
+    let name = m.states[state]
+    template found(k: FsmFindingKind, message: string): FsmModelFinding =
+      var omitted = false
+      let path = reach.takeModelPath(m.initial, state, hopsLeft, omitted)
       FsmModelFinding(
-        kind: k, state: state, rank: rank, origin: tr.origin, path: path, text: message
+        kind: k, state: state, rank: -1, path: path, pathOmitted: omitted, text: message
       )
 
-    if tr.triggers.isEmpty:
-      findings.add(about(FsmFindingKind.Empty, emptyText(place, arrow)))
-    elif not m.isSatisfiable(toBits(tr.guards), toBits(tr.negated)):
-      findings.add(about(FsmFindingKind.Impossible, impossibleText(place, arrow)))
-    else:
-      for (triggers, earlier) in modelShadowCauses(arrows, rank, tr.triggers - won[rank]):
-        let earlierOrigin =
-          if earlier >= 0:
-            arrows[earlier].origin
-          else:
-            FsmCodeOrigin()
-        var finding = about(
-          FsmFindingKind.Shadowed,
-          shadowedText(
-            place, arrow, braced(m.triggers.names(triggers)), originText(earlierOrigin)
-          ),
+    for trigger in tooMany[state]:
+      var finding = found(
+        FsmFindingKind.TooManyGuards, tooManyGuardsText(name, m.triggers[trigger])
+      )
+      finding.triggers = toBits([trigger])
+      result.add(finding)
+
+    if not incomplete and state in named and not reach.seen[state]:
+      var origins: seq[FsmCodeOrigin]
+      for tr in m.transitions[state]:
+        origins.add(tr.origin)
+      var finding = found(FsmFindingKind.Unreachable, unreachableText(name, origins))
+      finding.origins = origins
+      result.add(finding)
+
+    var declaredOnFinal: FsmBits
+    if state in m.final:
+      if state in m.declared:
+        declaredOnFinal = m.stateTriggers[state]
+      if state in m.ambientDeclared:
+        declaredOnFinal = declaredOnFinal + m.ambient[state]
+    if not declaredOnFinal.isEmpty:
+      var finding = found(
+        FsmFindingKind.FinalTriggers,
+        finalTriggersText(name, braced(m.triggers.names(declaredOnFinal))),
+      )
+      finding.triggers = declaredOnFinal
+      result.add(finding)
+
+    let arrows = m.transitions[state]
+    var won = newSeq[FsmBits](arrows.len)
+    var seenTriggers =
+      if reach.seen[state] and state notin m.final: modelAccepts(m, state)
+      else: FsmBits()
+    for tr in arrows:
+      seenTriggers = seenTriggers + tr.triggers
+
+    let accepted = modelAccepts(m, state)
+    var gapFound: FsmBits
+    var gapCard: seq[int]
+    var gapFacts: seq[FsmBits]
+    if reach.seen[state] and state notin m.final:
+      gapCard = newSeq[int](m.triggers.len)
+      gapFacts = newSeq[FsmBits](m.triggers.len)
+      for i in 0 ..< gapCard.len:
+        gapCard[i] = -1
+
+    for trigger in seenTriggers:
+      if trigger in tooMany[state] or trigger in satHit[state]:
+        continue
+      var satExceeded = false
+      let checkUnhandled =
+        reach.seen[state] and state notin m.final and trigger in accepted
+      for (facts, rank) in tryModelOutcomes(m, state, trigger, globalValid, satExceeded):
+        if rank >= 0:
+          won[rank].incl(trigger)
+        elif checkUnhandled:
+          let c = facts.card
+          if c > gapCard[trigger]:
+            gapFound.incl(trigger)
+            gapCard[trigger] = c
+            gapFacts[trigger] = facts
+      if satExceeded:
+        satHit[state].incl(trigger)
+        incomplete = true
+
+    for trigger in satHit[state]:
+      var finding = found(
+        FsmFindingKind.SatLimitExceeded,
+        satLimitFindingText("state " & name & " on trigger " & m.triggers[trigger]),
+      )
+      finding.triggers = toBits([trigger])
+      result.add(finding)
+
+    if reach.seen[state] and state notin m.final:
+      for trigger in accepted:
+        if trigger notin tooMany[state] and trigger notin satHit[state] and
+            trigger in gapFound:
+          var omitted = false
+          let path = reach.takeModelPath(m.initial, state, hopsLeft, omitted)
+          var finding = FsmModelFinding(
+            kind: FsmFindingKind.Unhandled,
+            state: state,
+            rank: -1,
+            path: path,
+            pathOmitted: omitted,
+            text: unhandledText(
+              name,
+              m.triggers[trigger],
+              braced(m.guards.names(gapFacts[trigger])),
+              modelPathText(m, state, path, omitted),
+            ),
+          )
+          finding.triggers = toBits([trigger])
+          finding.facts = gapFacts[trigger]
+          result.add(finding)
+
+    let localTrigs = m.stateTriggers[state]
+    let skippedTrigs = tooMany[state] + satHit[state]
+    for rank, tr in arrows:
+      if not (won[rank] * localTrigs).isEmpty:
+        movers.incl(state)
+        sources[tr.target].add(state)
+      template about(k: FsmFindingKind, message: string): FsmModelFinding =
+        var omitted = false
+        let path = reach.takeModelPath(m.initial, state, hopsLeft, omitted)
+        FsmModelFinding(
+          kind: k,
+          state: state,
+          rank: rank,
+          origin: tr.origin,
+          path: path,
+          pathOmitted: omitted,
+          text: message,
         )
-        finding.triggers = triggers
-        finding.earlier = earlierOrigin
-        findings.add(finding)
-    if state in m.declared:
-      let undeclared = tr.triggers - modelAccepts(m, state)
+
+      template arrowStr(): string =
+        "`" & m.arrowText(state, tr) & "`"
+
+      template placeStr(): string =
+        originPrefix(tr.origin)
+
+      if tr.triggers.isEmpty:
+        result.add(about(FsmFindingKind.Empty, emptyText(placeStr(), arrowStr())))
+      else:
+        let trSat =
+          if not globalValid:
+            satImpossible
+          else:
+            trySolveRestricted(
+              m.exclusives,
+              m.exhaustives,
+              m.implications,
+              toBits(tr.guards),
+              toBits(tr.negated),
+            )
+        case trSat
+        of satImpossible:
+          result.add(
+            about(FsmFindingKind.Impossible, impossibleText(placeStr(), arrowStr()))
+          )
+        of satTooLarge:
+          incomplete = true
+          result.add(
+            about(
+              FsmFindingKind.SatLimitExceeded,
+              satLimitFindingText(placeStr() & arrowStr()),
+            )
+          )
+        of satPossible:
+          let checkable = tr.triggers - skippedTrigs
+          for (triggers, earlier) in modelShadowCauses(arrows, rank, checkable - won[rank]):
+            let earlierOrigin =
+              if earlier >= 0: arrows[earlier].origin
+              else: FsmCodeOrigin()
+            var finding = about(
+              FsmFindingKind.Shadowed,
+              shadowedText(
+                placeStr(),
+                arrowStr(),
+                braced(m.triggers.names(triggers)),
+                originText(earlierOrigin),
+              ),
+            )
+            finding.triggers = triggers
+            finding.earlier = earlierOrigin
+            result.add(finding)
+      # The accepted triggers alone decide `Undeclared` on a model (hand-built
+      # models may omit `declared`).
+      let undeclared = tr.triggers - accepted
       if not undeclared.isEmpty:
         var finding = about(
           FsmFindingKind.Undeclared,
-          undeclaredText(place, arrow, braced(m.triggers.names(undeclared)), m.states[state]),
+          undeclaredText(
+            placeStr(), arrowStr(), braced(m.triggers.names(undeclared)), name
+          ),
         )
         finding.triggers = undeclared
-        findings.add(finding)
-    if state in m.final:
-      findings.add(
-        about(FsmFindingKind.FinalExit, finalExitText(place, arrow, m.states[state]))
-      )
+        result.add(finding)
+      if state in m.final:
+        result.add(
+          about(FsmFindingKind.FinalExit, finalExitText(placeStr(), arrowStr(), name))
+        )
 
-func verify*(m: FsmModel): seq[FsmModelFinding] =
-  ## Runs all 10 structural verification checks directly on a type-erased
-  ## `FsmModel` (including any composed `toModel(product)`).
-  validateModel(m)
-  if m.isContradictory:
-    result.add(
-      FsmModelFinding(
-        kind: FsmFindingKind.Impossible,
-        state: m.initial,
-        rank: -1,
-        text: contradictionText,
-      )
-    )
-  let reach = modelSearch(m)
-  let named = modelStates(m)
-  for state in 0 ..< m.states.len:
-    let path = reach.modelPathTo(m.initial, state)
-    result.addStateFindings(m, state, state in named, reach.seen[state], path)
-    result.addTransitionFindings(m, state, path)
+  if incomplete:
+    var filtered: seq[FsmModelFinding]
+    for f in result:
+      if f.kind != FsmFindingKind.Unreachable:
+        filtered.add(f)
+    return filtered
 
-  let finishing = modelFinishers(m)
-  for state in 0 ..< m.states.len:
+  var finishing = m.final
+  if not m.final.isEmpty:
+    var queue = m.final.members()
+    var head = 0
+    while head < queue.len:
+      for source in sources[queue[head]]:
+        if source notin finishing:
+          finishing.incl(source)
+          queue.add(source)
+      inc head
+
+  for state in 0 ..< n:
     if not reach.seen[state] or state in m.final:
       continue
-    let path = reach.modelPathTo(m.initial, state)
     template found(k: FsmFindingKind, textOf: untyped): FsmModelFinding =
+      var omitted = false
+      let path = reach.takeModelPath(m.initial, state, hopsLeft, omitted)
       FsmModelFinding(
         kind: k,
         state: state,
         rank: -1,
         path: path,
-        text: textOf(m.states[state], modelPathText(m, state, path)),
+        pathOmitted: omitted,
+        text: textOf(m.states[state], modelPathText(m, state, path, omitted)),
       )
 
     if m.final.isEmpty and not m.expectFinal:
-      if not modelTakesLocalTrigger(m, state):
+      if state notin movers:
         result.add(found(FsmFindingKind.DeadEnd, deadEndText))
     elif state notin finishing:
       result.add(found(FsmFindingKind.Trap, trapText))
@@ -734,48 +1272,19 @@ func verify*(m: FsmModel): seq[FsmModelFinding] =
 macro stopCompile(message: static string, place: untyped) =
   error(message, place)
 
-func guardLimitProblem*[S, T, G, E](m: FsmMachine[S, T, G, E]): string =
-  ## Returns `""` if every `(state, trigger)` pair in `m` stays within
-  ## `FsmMaxCandidateGuards`, or an error message naming the first pair that exceeds it.
-  for state in S:
-    for arrow in fsm_core.transitions(m, state):
-      for trigger in arrow.triggers:
-        let count = system.card(m.guardsOf(state, trigger))
-        if count > FsmMaxCandidateGuards:
-          return guardLimitText($state, $trigger, count)
-  ""
-
-func guardLimitProblem*(m: FsmModel): string =
-  ## Returns `""` if every `(state, trigger)` pair in `m` stays within
-  ## `FsmMaxCandidateGuards`, or an error message naming the first pair that exceeds it.
-  ## Use before calling `verify(toModel(product))` when dynamically verifying large products.
-  for state in 0 ..< m.states.len:
-    var seenTriggers: FsmBits
-    for tr in m.transitions[state]:
-      seenTriggers = seenTriggers + tr.triggers
-    for trigger in seenTriggers:
-      let count = guardsOn(m, state, trigger).card
-      if count > FsmMaxCandidateGuards:
-        return guardLimitText(m.states[state], m.triggers[trigger], count)
-  ""
-
-template verified*(m: typed): untyped =
+template verified*[S, T, G, E](m: FsmMachine[S, T, G, E]): untyped =
   ## Verifies constant machine `m` at compile time, failing compilation with
   ## all findings if any rule is violated.
   const machine = m
-  const tooMany = fsm_verification.guardLimitProblem(machine)
-  when tooMany.len > 0:
-    stopCompile(tooMany, m)
-  else:
-    const findings = fsm_verification.verify(machine)
-    when findings.len == 1:
-      stopCompile(
-        "machine verification failed (1 finding):\n" & fsm_verification.`$`(findings), m
-      )
-    elif findings.len > 1:
-      stopCompile(
-        "machine verification failed (" & $findings.len & " findings):\n" &
-          fsm_verification.`$`(findings),
-        m,
-      )
+  const findings = fsm_verification.verify(machine)
+  when system.len(findings) == 1:
+    stopCompile(
+      "machine verification failed (1 finding):\n" & fsm_verification.`$`(findings), m
+    )
+  elif system.len(findings) > 1:
+    stopCompile(
+      "machine verification failed (" & $system.len(findings) & " findings):\n" &
+        fsm_verification.`$`(findings),
+      m,
+    )
   machine

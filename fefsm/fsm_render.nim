@@ -3,8 +3,8 @@
 ## * `$` renders a transition or machine in round-trippable arrow notation
 ##   (which `addText` can parse back into a machine).
 ## * `lines` gives the canonical lines of a machine or of a model. With
-##   `full = false` they leave out the initial and final states and the trigger
-##   contracts.
+##   `full = false` they leave out `final`, trigger contracts, and an `initial`
+##   with no start effects.
 ## * `diff` computes an LCS line diff between two machines or two models.
 ## * `toMermaid` generates a `stateDiagram-v2` diagram (with composite boxes
 ##   for groups).
@@ -15,7 +15,7 @@
 
 import std/[sets, strutils]
 import ./[fsm_core, fsm_erasure]
-import ./private/[modelops, texts]
+import ./private/[modelops, subsets, texts]
 
 func labelText[S, T, G, E](arrow: FsmTransition[S, T, G, E]): string =
   arrowLabel(
@@ -29,16 +29,18 @@ func `$`*[S, T, G, E](arrow: FsmTransition[S, T, G, E]): string =
   ## Formats `arrow` in UML arrow notation (`From -- Triggers[Guards] / {Effects} --> To`,
   ## or without `--> To` for internal transitions).
   if arrow.internal:
-    $arrow.source & " -- " & labelText(arrow)
+    texts.nameOf(arrow.source) & " -- " & labelText(arrow)
   else:
-    $arrow.source & " -- " & labelText(arrow) & " --> " & $arrow.target
+    texts.nameOf(arrow.source) & " -- " & labelText(arrow) & " --> " &
+      texts.nameOf(arrow.target)
 
 func `$`*[S, T, G, E](fired: FsmFiredTransition[S, T, G, E]): string =
   ## Formats the fired transition, prefixed with `unhandled ` when `not handled`.
-  if fired.handled:
+  if fsm_core.handled(fired):
     fsm_render.`$`(fired.transition)
   else:
-    "unhandled " & fsm_render.`$`(fired.transition)
+    "unhandled " & texts.nameOf(fired.transition.source) & " -- " &
+      texts.nameOf(fired.trigger)
 
 func effectLine(subject, boundary: string, effects: openArray[string]): string =
   ## Entry or exit effects of a state or of a group: `Idle.entry / {Setup}` or
@@ -50,32 +52,45 @@ func constraintClauses[SetT](
 ): seq[tuple[directive: string, clause: SetT]] =
   ## The clauses of guards with their directives. An `exclusive` clause that is
   ## `exhaustive` too gives one `oneOf`.
-  var matched = newSeq[bool](exhaustives.len)
-  for clause in exclusives:
+  var matched = system.newSeq[bool](system.len(exhaustives))
+  for clause in system.items(exclusives):
     var directive = "exclusive "
-    for j, exhaustive in exhaustives:
-      if not matched[j] and exhaustive == clause:
+    for j, exhaustive in system.pairs(exhaustives):
+      let same =
+        when SetT is set:
+          setEqual(exhaustive, clause)
+        else:
+          exhaustive == clause
+      if not matched[j] and same:
         matched[j] = true
         directive = "oneOf "
         break
-    result.add((directive, clause))
-  for j, clause in exhaustives:
+    system.add(result, (directive, clause))
+  for j, clause in system.pairs(exhaustives):
     if not matched[j]:
-      result.add(("exhaustive ", clause))
+      system.add(result, ("exhaustive ", clause))
 
 func contractLines[S, T, G, E](m: FsmMachine[S, T, G, E]): seq[string] =
   ## The final states, the ambient triggers, and each explicit declaration of
   ## `setTriggers` and `setAmbient`, in the order of the states.
-  if m.final != {}:
-    result.add("final " & bracedSet(m.final))
-  if m.ambient != {}:
-    result.add("ambient " & bracedSet(m.ambient))
-  for state in S:
-    if m.isDeclared(state):
-      result.add("triggers " & $state & ", " & bracedSet(m.triggers(state)))
-  for state in S:
-    if m.isAmbientDeclared(state):
-      result.add("ambient " & $state & ", " & bracedSet(m.declaredAmbient(state)))
+  if not setEmpty(m.final):
+    system.add(result, "final " & texts.bracedSet(m.final))
+  if not setEmpty(m.ambient):
+    system.add(result, "ambient " & texts.bracedSet(m.ambient))
+  for state in enumValues(S):
+    if fsm_core.isDeclared(m, state):
+      system.add(
+        result,
+        "triggers " & texts.nameOf(state) & ", " &
+          texts.bracedSet(fsm_core.triggers(m, state)),
+      )
+  for state in enumValues(S):
+    if fsm_core.isAmbientDeclared(m, state):
+      system.add(
+        result,
+        "ambient " & texts.nameOf(state) & ", " &
+          texts.bracedSet(fsm_core.declaredAmbient(m, state)),
+      )
 
 func lines*[S, T, G, E](m: FsmMachine[S, T, G, E], full = true): seq[string] =
   ## Canonical line representation of `m` in arrow syntax: groups, guard
@@ -88,34 +103,52 @@ func lines*[S, T, G, E](m: FsmMachine[S, T, G, E], full = true): seq[string] =
   ## apart by their names.
   ##
   ## With `full = false`, the lines leave out `final`, `ambient`, `triggers`, and an
-  ## `initial` with no start effects: what is left is what a step does.
-  for group in m.groups:
-    result.add("group " & group.name & " = " & bracedSet(group.states))
+  ## `initial` with no start effects. For a machine with no finding of `verify`, what
+  ## is left is what a step does. In another machine, a row out of a final state, or a
+  ## row on a trigger that its state does not accept, is in the lines but never fires.
+  for group in system.items(fsm_core.groups(m)):
+    system.add(result, "group " & group.name & " = " & texts.bracedSet(group.states))
   when G isnot FsmNoGuard:
-    for (directive, clause) in constraintClauses(m.exclusives, m.exhaustives):
-      result.add(directive & bracedSet(clause))
-    for (a, b) in m.implications:
-      result.add("implies " & $a & ", " & $b)
-  if m.startEffects != {}:
-    result.add(startLine($m.initial, setNames(m.startEffects)))
+    for (directive, clause) in system.items(
+      fsm_render.constraintClauses(m.exclusives, m.exhaustives)
+    ):
+      system.add(result, directive & texts.bracedSet(clause))
+    for (a, b) in system.items(m.implications):
+      system.add(result, "implies " & texts.nameOf(a) & ", " & texts.nameOf(b))
+  if not setEmpty(m.startEffects):
+    system.add(
+      result, texts.startLine(texts.nameOf(m.initial), texts.setNames(m.startEffects))
+    )
   elif full:
-    result.add("initial " & $m.initial)
+    system.add(result, "initial " & texts.nameOf(m.initial))
   if full:
-    result.add(contractLines(m))
+    system.add(result, fsm_render.contractLines(m))
   for arrow in fsm_core.transitions(m):
-    result.add(fsm_render.`$`(arrow))
-  for group in m.groups:
+    system.add(result, fsm_render.`$`(arrow))
+  for group in system.items(fsm_core.groups(m)):
     let subject = "group " & group.name
-    if group.entries != {}:
-      result.add(effectLine(subject, "entry", setNames(group.entries)))
-    if group.exits != {}:
-      result.add(effectLine(subject, "exit", setNames(group.exits)))
-  for state in S:
-    if m.entryEffects(state) != {}:
-      result.add(effectLine($state, "entry", setNames(m.entryEffects(state))))
-  for state in S:
-    if m.exitEffects(state) != {}:
-      result.add(effectLine($state, "exit", setNames(m.exitEffects(state))))
+    if not setEmpty(group.entries):
+      system.add(
+        result, fsm_render.effectLine(subject, "entry", texts.setNames(group.entries))
+      )
+    if not setEmpty(group.exits):
+      system.add(
+        result, fsm_render.effectLine(subject, "exit", texts.setNames(group.exits))
+      )
+  for state in enumValues(S):
+    let entries = fsm_core.entryEffects(m, state)
+    if not setEmpty(entries):
+      system.add(
+        result,
+        fsm_render.effectLine(texts.nameOf(state), "entry", texts.setNames(entries)),
+      )
+  for state in enumValues(S):
+    let exits = fsm_core.exitEffects(m, state)
+    if not setEmpty(exits):
+      system.add(
+        result,
+        fsm_render.effectLine(texts.nameOf(state), "exit", texts.setNames(exits)),
+      )
 
 func modelContractLines(m: FsmModel): seq[string] =
   ## The final states and the triggers of each state. A model has no
@@ -142,7 +175,7 @@ func lines*(m: FsmModel, full = true): seq[string] =
   ## `ambient`, so each state has a line of its own, and `# inferred` marks the
   ## triggers that come from the transitions or from the machine-wide `ambient` and
   ## not from `setTriggers` or `setAmbient`. So compare a model with a model. Source
-  ## locations and the part provenance of a composed product are left out.
+  ## locations and the `laterGuards` of a composed product are left out.
   validateModel(m)
   for group in m.groups:
     result.add(
@@ -181,49 +214,83 @@ func `$`*[S, T, G, E](m: FsmMachine[S, T, G, E]): string =
   ## names cannot be re-parsed as bare identifiers).
   strutils.join(fsm_render.lines(m), "\n")
 
+const maxDiffCells = 1 shl 30
+  ## The largest table of `lineDiff`, in pairs of lines: 128 MiB at 1 bit for each.
+
 func lineDiff(before, after: openArray[string]): seq[string] =
   ## Longest-common-subsequence line diff prefixed with `"- "` and `"+ "`.
-  let n = before.len
-  let k = after.len
-  var common = newSeq[seq[int]](n + 1)
-  for i in 0 .. n:
-    common[i] = newSeq[int](k + 1)
+  ## Skips equal prefix lines and packs tie-break choices at 1 bit per cell
+  ## over a 2-row DP table (`P03-09`). Above `maxDiffCells` it skips equal suffix
+  ## lines too. If the rest is still too large, it gives the lines of `before` as
+  ## removed and then the lines of `after` as added.
+  var first = 0
+  let prefixMax = min(before.len, after.len)
+  while first < prefixMax and before[first] == after[first]:
+    inc first
+  var n = before.len - first
+  var k = after.len - first
+  if n > 0 and k > maxDiffCells div n:
+    while n > 0 and k > 0 and before[first + n - 1] == after[first + k - 1]:
+      dec n
+      dec k
+  if n == 0 or k == 0 or k > maxDiffCells div n:
+    for i in first ..< first + n:
+      result.add("- " & before[i])
+    for j in first ..< first + k:
+      result.add("+ " & after[j])
+    return
+  var dropFirst = newSeq[uint64]((n * k + 63) div 64)
+  var below = newSeq[int](k + 1)
+  var row = newSeq[int](k + 1)
   for i in countdown(n - 1, 0):
+    row[k] = 0
     for j in countdown(k - 1, 0):
-      common[i][j] =
-        if before[i] == after[j]:
-          common[i + 1][j + 1] + 1
+      if before[first + i] == after[first + j]:
+        row[j] = below[j + 1] + 1
+      else:
+        let takeBefore = below[j]
+        let takeAfter = row[j + 1]
+        if takeBefore >= takeAfter:
+          row[j] = takeBefore
+          let cell = i * k + j
+          dropFirst[cell shr 6] = dropFirst[cell shr 6] or (1'u64 shl (cell and 63))
         else:
-          max(common[i + 1][j], common[i][j + 1])
+          row[j] = takeAfter
+    swap(below, row)
   var i = 0
   var j = 0
   while i < n and j < k:
-    if before[i] == after[j]:
+    if before[first + i] == after[first + j]:
       inc i
       inc j
-    elif common[i + 1][j] >= common[i][j + 1]:
-      result.add("- " & before[i])
-      inc i
     else:
-      result.add("+ " & after[j])
-      inc j
+      let cell = i * k + j
+      if (dropFirst[cell shr 6] and (1'u64 shl (cell and 63))) != 0'u64:
+        result.add("- " & before[first + i])
+        inc i
+      else:
+        result.add("+ " & after[j + first])
+        inc j
   while i < n:
-    result.add("- " & before[i])
+    result.add("- " & before[first + i])
     inc i
   while j < k:
-    result.add("+ " & after[j])
+    result.add("+ " & after[first + j])
     inc j
 
 func diff*[S, T, G, E](
     before, after: FsmMachine[S, T, G, E], full = true
 ): seq[string] =
   ## Line diff between the `lines` of two machines, so an empty diff means the
-  ## same structure. With `full = false` it leaves out the initial and final states
-  ## and the trigger contracts.
+  ## same structure. With `full = false` it leaves out `final`, trigger contracts,
+  ## and an `initial` with no start effects.
   lineDiff(fsm_render.lines(before, full), fsm_render.lines(after, full))
 
 func diff*(before, after: FsmModel, full = true): seq[string] =
-  ## Line diff between the `lines` of two type-erased models.
+  ## Line diff between the `lines` of two type-erased models. Uses an exact
+  ## longest-common-subsequence table up to `2^30` remaining line pairs (128 MiB
+  ## at 1 bit per cell); above that bound it trims equal suffix lines and, if the
+  ## middle still exceeds the bound, lists removed lines followed by added lines.
   lineDiff(before.lines(full), after.lines(full))
 
 func modelDrawn(
@@ -291,23 +358,32 @@ func mermaidId(text: string): string =
 const mermaidWords = [
   "state", "note", "class", "classdef", "style", "scale", "end", "direction",
   "click", "acctitle", "accdescr", "as", "fork", "join", "choice", "concurrency",
-  "default", "href", "root", "statediagram",
+  "default", "href", "root", "root_start", "root_end", "statediagram",
 ]
 
 func plainName(name: string): bool =
   name.len > 0 and name[0].isAlphaAscii and mermaidId(name) == name and
     name.toLowerAscii notin mermaidWords
 
+func plainState(name: string): bool =
+  ## True when the name of a state can be its id, which can be the end of a line.
+  plainName(name) and not name.toLowerAscii.endsWith(directionWord)
+
 func mermaidIds(names: openArray[string]): seq[string] =
   var taken: HashSet[string]
   for name in names:
-    if plainName(name):
+    if plainState(name):
       taken.incl(name)
+  var drawn: HashSet[string]
   for name in names:
-    if plainName(name):
+    # Two values of an enum can have one string. The first state keeps the name
+    # as its id, and each later one gets an id of its own.
+    if plainState(name) and not drawn.containsOrIncl(name):
       result.add(name)
     else:
-      let base = "s_" & mermaidId(name)
+      var base = "s_" & mermaidId(name)
+      if base.toLowerAscii.endsWith(directionWord):
+        base &= "_"
       var id = base
       var n = 1
       while id in taken:
@@ -353,7 +429,18 @@ func groupForest(m: FsmModel): GroupForest =
       result.childStates[bestParent] = result.childStates[bestParent] + m.groups[i].states
 
 func mermaidEscaped(text: string): string =
-  text.multiReplace(("\"", "#quot;"), ("\n", "<br>"), (":", "#58;"), (";", "#59;"))
+  ## `text` as a label of a state diagram. Mermaid reads a label as HTML, so `&` and
+  ## `<` of a name are entities. A new line gives the only `<br>`.
+  ##
+  ## The last letter of `direction` is an entity where the word can begin a statement
+  ## of Mermaid (see `directionWord`).
+  escapeMermaidDirection(
+    text.multiReplace(
+      ("&", "#amp;"), ("<", "#lt;"), ("\"", "#quot;"), ("\r\n", "<br>"),
+      ("\r", "<br>"), ("\n", "<br>"), (":", "#58;"), (";", "#59;"),
+    ),
+    stateDiagram = true,
+  )
 
 func mermaidGroupIds(m: FsmModel, stateIds: openArray[string]): seq[string] =
   ## An id for each group that no state and no earlier group has.
@@ -378,8 +465,8 @@ func mermaidStateBox(m: FsmModel, state: int, id: string, showAmbient: bool): st
   ## The declaration of a state that needs a label, because its box has lines
   ## or its id is not its name. `""` for each other state.
   let box = modelBoxLines(m, state, showAmbient)
-  if box.len > 0 or not plainName(m.states[state]):
-    let label = (@[m.states[state]] & box).join("<br>")
+  if box.len > 0 or id != m.states[state]:
+    let label = (@[m.states[state]] & box).join("\n")
     result = "state \"" & mermaidEscaped(label) & "\" as " & id
 
 func mermaidBody(m: FsmModel, showAmbient: bool): seq[string] =
@@ -398,7 +485,7 @@ func mermaidBody(m: FsmModel, showAmbient: bool): seq[string] =
       if members.isEmpty:
         return
       inGroup = inGroup + members
-      let label = (@[group.name] & effectLines(m, group.entries, group.exits)).join("<br>")
+      let label = (@[group.name] & effectLines(m, group.entries, group.exits)).join("\n")
       if label == groupIds[idx]:
         output.add(indent & "state " & label & " {")
       else:
@@ -444,11 +531,44 @@ func toMermaid*(m: FsmModel, showAmbient = true): string =
 
 func toMermaid*[S, T, G, E](m: FsmMachine[S, T, G, E], showAmbient = true): string =
   ## Renders `m` as a Mermaid `stateDiagram-v2`.
-  fsm_render.toMermaid(toModel(m), showAmbient)
+  fsm_render.toMermaid(fsm_erasure.toModel(m), showAmbient)
+
+func dotClusterIds(m: FsmModel): seq[string] =
+  ## Unique DOT `cluster_*` subgraph ids for each group, deduplicating groups
+  ## with equal names via `_2`, `_3`, ... suffixes.
+  var known: HashSet[string]
+  for group in m.groups:
+    known.incl("cluster_" & group.name)
+  var drawn: HashSet[string]
+  for group in m.groups:
+    let base = "cluster_" & group.name
+    var id = base
+    var n = 1
+    while id in drawn or (n > 1 and id in known):
+      inc n
+      id = base & "_" & $n
+    drawn.incl(id)
+    result.add(id)
+
+func dotIds(names: openArray[string]): seq[string] =
+  ## The node id of each state. It is the name, or the name with a number when
+  ## an earlier state has that name (or collides with the `__initial` point).
+  var known = toHashSet(names)
+  known.incl("__initial")
+  var drawn: HashSet[string]
+  for name in names:
+    var id = name
+    var n = 1
+    while id in drawn or (n > 1 and id in known) or id == "__initial":
+      inc n
+      id = name & "_" & $n
+    drawn.incl(id)
+    result.add(id)
 
 func toDot*(m: FsmModel, name = "machine", showAmbient = true): string =
   ## Renders `m` as a Graphviz DOT `digraph`.
   validateModel(m)
+  let ids = dotIds(m.states)
   let start = modelStartLabel(m)
   let startLabel =
     if start.len > 0:
@@ -460,7 +580,7 @@ func toDot*(m: FsmModel, name = "machine", showAmbient = true): string =
     "  rankdir=LR;",
     "  node [shape=box, style=rounded];",
     "  \"__initial\" [shape=point];",
-    "  \"__initial\" -> " & dotQuoted(m.states[m.initial]) & startLabel & ";",
+    "  \"__initial\" -> " & dotQuoted(ids[m.initial]) & startLabel & ";",
   ]
   let shown = modelShown(m, showAmbient)
   let forest = groupForest(m)
@@ -471,9 +591,11 @@ func toDot*(m: FsmModel, name = "machine", showAmbient = true): string =
       dotQuoted((@[m.states[state]] & modelBoxLines(m, state, showAmbient)).join("\n"))
     if state in m.final:
       attrs &= ", peripheries=2"
-    indent & dotQuoted(m.states[state]) & " [" & attrs & "];"
+    indent & dotQuoted(ids[state]) & " [" & attrs & "];"
 
   if forest.roots.len > 0:
+    let clusterIds = dotClusterIds(m)
+
     proc emitDotGroup(idx: int, indent: string, output: var seq[string]) =
       let group = m.groups[idx]
       let members = group.states * shown
@@ -481,7 +603,7 @@ func toDot*(m: FsmModel, name = "machine", showAmbient = true): string =
         return
       inGroup = inGroup + members
       let label = (@[group.name] & effectLines(m, group.entries, group.exits)).join("\n")
-      output.add(indent & "subgraph " & dotQuoted("cluster_" & group.name) & " {")
+      output.add(indent & "subgraph " & dotQuoted(clusterIds[idx]) & " {")
       output.add(indent & "  style=dashed;")
       output.add(indent & "  label=" & dotQuoted(label) & ";")
       for state in members - forest.childStates[idx]:
@@ -500,7 +622,7 @@ func toDot*(m: FsmModel, name = "machine", showAmbient = true): string =
       let triggers = modelDrawn(m, state, tr, showAmbient)
       if not triggers.isEmpty and not tr.internal:
         lines.add(
-          "  " & dotQuoted(m.states[state]) & " -> " & dotQuoted(m.states[tr.target]) &
+          "  " & dotQuoted(ids[state]) & " -> " & dotQuoted(ids[tr.target]) &
             " [label=" & dotQuoted(modelLabel(m, tr, triggers)) & "];"
         )
   lines.add("}")
@@ -510,4 +632,4 @@ func toDot*[S, T, G, E](
     m: FsmMachine[S, T, G, E], name = "machine", showAmbient = true
 ): string =
   ## Renders `m` as a Graphviz DOT `digraph`.
-  fsm_render.toDot(toModel(m), name, showAmbient)
+  fsm_render.toDot(fsm_erasure.toModel(m), name, showAmbient)

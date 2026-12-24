@@ -7,11 +7,10 @@ machine fetch:
   initial Idle
   final {Done, Failed}
   ambient Begin
-  effects CountRetry
 
   {Idle, Asking, Backoff} -- Begin --> Asking
   Asking -- Got --> Done
-  Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+  Asking -- Timeout[CanRetry] --> Backoff
   Asking -- Timeout --> Failed
   Backoff -- Tick --> Asking
 
@@ -26,7 +25,7 @@ type
 
   Job = ref object
     answers: seq[Answer]
-    asked, retries: int
+    asked: int
     retryLimit: int = 2
     start: Moment
     events: seq[(Duration, string)]
@@ -48,8 +47,9 @@ proc ask(job: Job): Future[FetchTrigger] {.async: (raises: [CancelledError]).} =
   return Got
 
 drive fetch(job: Job):
-  guard CanRetry = job.retries < job.retryLimit
-  effect CountRetry = inc job.retries
+  # Count attempts inside the activity rather than in a timeout effect so a
+  # slow Sequential cleanup never burns retries on attempts that never started.
+  guard CanRetry = job.asked <= job.retryLimit
   activity Asking = job.ask()
   after Asking, 60.milliseconds, Timeout
   after Backoff, 30.milliseconds, Tick

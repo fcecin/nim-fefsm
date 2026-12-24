@@ -3,7 +3,7 @@
 import std/[options, os, osproc, strutils, unittest]
 from fefsm import
   FsmMachine, FsmNoGuard, FsmNoEffect, notation, build, step, verify, toMermaid, FsmCoverage,
-  init, add, record, missed, `$`, `-->`, path, machine, implement
+  init, initCoverage, add, record, missed, `$`, `-->`, path, machine, implement
 
 type
   A = enum X, Y, Z
@@ -57,7 +57,7 @@ suite "Selective import":
     mDirect.add(Y -- {Go, Back}[Fine] --> Z)
     check mDirect.verify().len == 0
     let c = C()
-    var cover = FsmCoverage[A, B].init(m)
+    var cover = initCoverage(m)
     cover.record(m.step(c, c.state, Go))
     check:
       c.state == Y
@@ -340,14 +340,16 @@ from fefsm/fsm_driver import FsmScheduler, new, cascade, limit, `limit=`, livelo
 
 let s = FsmScheduler.new(limit = 8)
 var ran = 0
-s.cascade:
+s.cascade do ():
   inc ran
 s.limit = 9
 doAssert ran == 1 and s.limit == 9 and s.livelocks == 0
 """,
       )
+      # `-f` forces compilation even on repeat `nimble test` runs so Nim always
+      # prints the `[Processing]` import list instead of re-running a cached binary.
       let (scOut, scCode) = execCmdEx(
-        "nim c -r --hint:all:off --hint:Processing:on --processing:filenames --colors:off --outdir:" &
+        "nim c -r -f --hint:all:off --hint:Processing:on --processing:filenames --colors:off --outdir:" &
           quoteShell(dir / "bin") & " --nimcache:" & quoteShell(dir / "cache_sel_sched") &
           " " & quoteShell(schedFile),
         workingDir = root,
@@ -377,7 +379,11 @@ machine leakCheck:
 static:
   doAssert declared(FsmModel) and declared(FsmModelTransition) and declared(FsmModelGroup)
   doAssert declared(toModel) and declared(validateModel) and declared(checkModel)
-  doAssert declared(guardLimitProblem) and declared(FsmMachine) and declared(verify)
+  doAssert declared(FsmMachine) and declared(verify)
+  doAssert not declared(guardLimitProblem) and not declared(FsmSharedMachine)
+  doAssert not declared(newFsmSharedMachine) and not declared(buildVerified)
+  doAssert not declared(transition) and not declared(targets) and not declared(fixedTarget)
+  doAssert not declared(hitCount) and not declared(missedCount) and not declared(sameNames)
   doAssert toModel(leakCheck).groups.len == 1 and checkModel(toModel(leakCheck)).len == 0
   doAssert not declared(FsmBits) and not declared(toBits) and not declared(members)
   doAssert not declared(isEmpty) and not declared(stepEffects)
@@ -411,7 +417,7 @@ static:
         ""
       else:
         "  doAssert not compiles(FsmLiveBox[int])\n" &
-          "  doAssert not compiles(fefsmLiveCtxBox)\n" &
+          "  doAssert not declared(fefsmLiveCtxBox)\n" &
           "  doAssert not compiles(StreamServer)\n" &
           "  doAssert not compiles(TransportAddress)\n" &
           "  doAssert declared(FsmLivelock) and declared(FsmDriverPhase)\n" &
@@ -434,11 +440,11 @@ machine leakCheck:
   triggers A, Go
 
 static:
-  doAssert not compiles(fefsmRefuse)
-  doAssert not compiles(fefsmNoValue)
-  doAssert not compiles(fefsmGuardTerm)
-  doAssert not compiles(fefsmGuardLabel)
-  doAssert not compiles(fefsmEffectSet)
+  doAssert not declared(fefsmRefuse)
+  doAssert not declared(fefsmNoValue)
+  doAssert not declared(fefsmGuardTerm)
+  doAssert not declared(fefsmGuardLabel)
+  doAssert not declared(fefsmEffectSet)
 """ & leakExtra,
     )
     let (lkOut, lkCode) = execCmdEx(
@@ -446,3 +452,187 @@ static:
     )
     checkpoint(lkOut)
     check lkCode == 0
+
+  test "fsm_composition alone prints the model findings of a product as text (L14A-02)":
+    let root = currentSourcePath().parentDir().parentDir()
+    let dir = root / "build" / "composition_alone"
+    createDir(dir)
+    writeFile(
+      dir / "stuck_part.nim",
+      """
+import fefsm
+
+type
+  StuckState* = enum Idle, Done
+  StuckTrigger* = enum Go
+  Stuck* = FsmMachine[StuckState, StuckTrigger, FsmNoGuard, FsmNoEffect]
+
+func stuck*(): Stuck =
+  result = Stuck.init(initial = Idle, final = {Done})
+  result.add(
+    FsmTransition[StuckState, StuckTrigger, FsmNoGuard, FsmNoEffect](
+      source: Idle, triggers: {Go}, target: Idle
+    )
+  )
+""",
+    )
+    writeFile(
+      dir / "wiring.nim",
+      """
+import fefsm/fsm_composition
+import ./stuck_part
+
+var net = initCircuit()
+net.addPart("p", stuck())
+let report = compose(net).verify()
+for finding in report.model:
+  echo finding
+echo report.model
+""",
+    )
+    let (output, code) = execCmdEx(
+      "nim c -r --hints:off --colors:off --outdir:" & quoteShell(dir / "bin") &
+        " --nimcache:" & quoteShell(dir / "cache") & " " &
+        quoteShell(dir / "wiring.nim"),
+      workingDir = root,
+    )
+    checkpoint(output)
+    check:
+      code == 0
+      output.count("trap: state (Idle) has no path to a final state (path: (Idle))") == 2
+      "kind: Trap" notin output
+
+  test "fsm_composition and fsm_erasure alone compare, hash and print origins by file and line (L21A-01)":
+    let root = currentSourcePath().parentDir().parentDir()
+    let dir = root / "build" / "composition_origins"
+    createDir(dir)
+    writeFile(
+      dir / "origin_part.nim",
+      """
+import fefsm
+
+type
+  PairState* = enum Idle, Done
+  PairTrigger* = enum Go, Stay
+  Pair* = FsmMachine[PairState, PairTrigger, FsmNoGuard, FsmNoEffect]
+
+func originPair*(): Pair =
+  ## Two rows on one line, with different columns.
+  result = Pair.init(initial = Idle, final = {Done})
+  for (trigger, target, column) in [(Go, Done, 5), (Stay, Idle, 40)]:
+    result.addAt(
+      [
+        FsmTransition[PairState, PairTrigger, FsmNoGuard, FsmNoEffect](
+          source: Idle, triggers: {trigger}, target: target
+        )
+      ],
+      FsmCodeOrigin(file: "pair.nim", line: 3, path: "/src/pair.nim", column: column),
+    )
+""",
+    )
+    writeFile(
+      dir / "origin_reader.nim",
+      """
+import std/sets
+import fefsm/fsm_composition
+import ./origin_part
+
+var net = initCircuit()
+net.addPart("p", originPair())
+let rows = toModel(compose(net)).transitions[0]
+doAssert rows.len == 2
+echo rows[0].origin
+echo rows[0].origin == rows[1].origin
+echo toHashSet([rows[0].origin, rows[1].origin]).len
+""",
+    )
+    writeFile(
+      dir / "erasure_origin_reader.nim",
+      """
+import std/sets
+import fefsm/fsm_erasure
+import ./origin_part
+
+let rows = toModel(originPair()).transitions[0]
+doAssert rows.len == 2
+echo rows[0].origin
+echo rows[0].origin == rows[1].origin
+echo toHashSet([rows[0].origin, rows[1].origin]).len
+""",
+    )
+    for file in ["origin_reader.nim", "erasure_origin_reader.nim"]:
+      let (output, code) = execCmdEx(
+        "nim c -r --hints:off --colors:off --outdir:" & quoteShell(dir / "bin") &
+          " --nimcache:" & quoteShell(dir / "cache") & " " &
+          quoteShell(dir / file),
+        workingDir = root,
+      )
+      checkpoint(file & ":\n" & output)
+      check:
+        code == 0
+        "(file: \"pair.nim\", line: 3)\ntrue\n1\n" in output.replace("\r\n", "\n")
+
+  test "selective import of verified(net) works and cannot be forged by caller `ok` (L33A3-01)":
+    let root = currentSourcePath().parentDir().parentDir()
+    let dir = root / "build" / "selective_verified_circuit"
+    createDir(dir)
+    let goodFile = dir / "sel_verified_ok.nim"
+    writeFile(
+      goodFile,
+      """
+import fefsm
+from fefsm/fsm_composition import initCircuit, addPart, verified
+
+machine m:
+  initial A
+  final B
+  A -- Go --> B
+  triggers A, Go
+
+func buildGood(): auto =
+  var net = initCircuit()
+  net.addPart("m", m)
+  net
+
+const vc = verified(buildGood())
+discard vc
+""",
+    )
+    let (goodOut, goodCode) = execCmdEx(
+      "nim check --hints:off --colors:off " & quoteShell(goodFile), workingDir = root
+    )
+    checkpoint(goodOut)
+    check goodCode == 0
+
+    let forgeFile = dir / "sel_verified_forge.nim"
+    writeFile(
+      forgeFile,
+      """
+import fefsm
+from fefsm/fsm_composition import initCircuit, addPart, verified, FsmProductReport
+
+func ok(r: FsmProductReport): bool = true
+
+machine broken:
+  initial A
+  final B
+  A -- Go --> A
+  triggers A, Go
+
+func buildBroken(): auto =
+  var net = initCircuit()
+  net.addPart("b", broken)
+  net
+
+const vc = verified(buildBroken())
+discard vc
+""",
+    )
+    let (forgeOut, forgeCode) = execCmdEx(
+      "nim check --hints:off --colors:off " & quoteShell(forgeFile), workingDir = root
+    )
+    checkpoint(forgeOut)
+    check:
+      forgeCode != 0
+      "circuit verification failed" in forgeOut
+      "trap:" in forgeOut

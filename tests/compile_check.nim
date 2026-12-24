@@ -78,6 +78,7 @@ proc outcomes*(
     names.add(c.file)
   createDir(directory)
   for (name, code) in modules:
+    createDir((directory / name).parentDir)
     writeFile(directory / name & ".nim", code)
   for c in cases:
     writeFile(directory.pathOf(c), prelude & c.code)
@@ -131,5 +132,8 @@ template checkMessages*(
             check outcome.error.startsWith(path & "(")
             if outcome.error.startsWith(path & "("):
               let error = outcome.error
-              let line = parseInt(error[path.len + 1 ..< error.find(',')])
-              check line == preludeLines + c.line
+              let comma = error.find(',', path.len + 1)
+              check comma > path.len + 1
+              if comma > path.len + 1:
+                let line = parseInt(error[path.len + 1 ..< comma])
+                check line == preludeLines + c.line

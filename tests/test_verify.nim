@@ -34,6 +34,17 @@ type
   M = FsmMachine[S, T, G, E]
   VerifyDummyCtx = object
 
+  LowState = enum LowIdle = 1, LowBusy, LowDone
+  LowTrigger = enum LowGo = 1
+  LowMachine = FsmMachine[LowState, LowTrigger, FsmNoGuard, FsmNoEffect]
+
+func `$`(state: LowState): string {.used.} =
+  case ord(state)
+  of 1: "LowIdle"
+  of 2: "LowBusy"
+  of 3: "LowDone"
+  else: raiseAssert "LowState has no value " & $ord(state)
+
 proc randomSet[X: enum](rng: var Rand, chance: float): set[X] =
   ## Each value of `X` with the probability `chance`.
   for x in X:
@@ -126,7 +137,7 @@ func ords[X: enum](values: set[X]): seq[int] =
   for value in values:
     result.add(ord(value))
 
-proc verifyMismatch(m: M): string =
+proc verifyMismatch[S, T, G, E](m: FsmMachine[S, T, G, E]): string =
   ## The first difference between the typed `verify` and the `verify` of the
   ## erased model of `m`, or "" when each finding is the same in both.
   let typed = m.verify()
@@ -308,7 +319,7 @@ suite "Verification":
       mDead.verify().kinds == @[FsmFindingKind.DeadEnd]
       mDead.verify()[0].state == Stuck
 
-  test "targets, fixedTarget, reachable, and path respect guards and constraints":
+  test "reachable and path respect guards and constraints":
     let m = M.build(initial = Idle, final = {Done}):
       exclusive {A, B}
       Idle -- Go[A] --> Wait
@@ -317,13 +328,10 @@ suite "Verification":
       Wait -- Tick --> Done
       Run -- Tick --> Done
     check:
-      m.targets(Idle, Go) == {Wait, Run}
-      m.fixedTarget(Idle, Go).isNone()
-      m.fixedTarget(Wait, Tick) == some(Done)
       m.reachable() == {Idle, Wait, Run, Done}
       m.path(Done).get().len == 2
 
-  test "more than FsmMaxCandidateGuards stops verification with clear message":
+  test "more than FsmMaxCandidateGuards reports TooManyGuards without raising or false Trap/Unreachable":
     type Many = enum
       g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16
     var m = FsmMachine[S, T, Many, FsmNoEffect].init(initial = Idle, final = {Done})
@@ -331,8 +339,66 @@ suite "Verification":
     for g in Many:
       all.incl(g)
     m.addAt([FsmTransition[S, T, Many, FsmNoEffect](source: Idle, triggers: {Go}, guards: all, target: Done)], FsmCodeOrigin(file: "x", line: 1))
+    let tf = m.verify()
+    let mf = toModel(m).verify()
+    check:
+      tf.mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
+      mf.mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
+      tf.mapIt($it) == mf.mapIt($it)
+      "exceeds 16 distinct guards on trigger Go" in $tf[0]
+
+  test "outcomes, reachable and path raise at the guard limit that verify reports (L18C-01)":
+    type Many = enum
+      g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16
+    var m = FsmMachine[S, T, Many, FsmNoEffect].init(initial = Idle, final = {Done})
+    m.addAt(
+      [
+        FsmTransition[S, T, Many, FsmNoEffect](
+          source: Idle, triggers: {Go}, guards: {g0 .. g16}, target: Done
+        )
+      ],
+      FsmCodeOrigin(file: "x", line: 1),
+    )
+    check m.verify().mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
     expect AssertionDefect:
-      discard m.verify()
+      for item in m.outcomes(Idle, Go):
+        discard item
+    expect AssertionDefect:
+      discard m.reachable()
+    expect AssertionDefect:
+      discard m.path(Done)
+
+  test "verify(FsmModel) reports Undeclared even when hand-built model leaves declared empty (A01-01)":
+    let m = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      Idle -- Extra --> Done
+      triggers Idle, Go
+    let marked = toModel(m)
+    var unmarked = marked
+    unmarked.declared = FsmBits()
+    let fs = verify(unmarked)
+    check:
+      fs.mapIt(it.kind) == @[FsmFindingKind.Undeclared]
+      fs.mapIt(it.triggers.members) == @[@[ord(Extra)]]
+      fs.mapIt($it) == verify(marked).mapIt($it)
+    let inferred = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      Idle -- Extra --> Done
+    check verify(toModel(inferred)).len == 0
+
+  test "verify(FsmModel) reports Unreachable for a state that only stateTriggers names (L4A-03)":
+    let m = M.build(initial = Idle, final = {Done}):
+      Idle -- Go --> Done
+      triggers Idle, Go
+      triggers Wait, Go
+    let marked = toModel(m)
+    var unmarked = marked
+    unmarked.declared = FsmBits()
+    check:
+      m.verify().mapIt(it.kind) == @[FsmFindingKind.Unreachable]
+      m.verify()[0].state == Wait
+      verify(marked).mapIt($it) == m.verify().mapIt($it)
+      verify(unmarked).mapIt($it) == verify(marked).mapIt($it)
 
   test "verify(FsmModel) detects all 10 FindingKinds matching typed verify":
     func modelKinds(fs: seq[FsmModelFinding]): seq[FsmFindingKind] =
@@ -517,7 +583,7 @@ suite "Verification":
       "(0):" notin $fTyped[0]
       fTyped.mapIt($it) == fModel.mapIt($it)
 
-    # guardLimitProblem matches on FsmModel too.
+    # TooManyGuards matches identically across typed and erased engines.
     type
       BigG = enum
         G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15, G16
@@ -529,10 +595,12 @@ suite "Verification":
       )
     mBig.add FsmTransition[S, T, BigG, FsmNoEffect](source: Idle, triggers: {Go}, target: Done)
     mBig.setTriggers(Idle, {Go})
+    let bigTyped = mBig.verify()
+    let bigModel = toModel(mBig).verify()
     check:
-      mBig.guardLimitProblem().len > 0
-      toModel(mBig).guardLimitProblem().len > 0
-      mBig.guardLimitProblem() == toModel(mBig).guardLimitProblem()
+      bigTyped.mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
+      bigModel.mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
+      bigTyped.mapIt($it) == bigModel.mapIt($it)
 
   test "verify(toModel(product)) catches Trap when closed circuit reaches zero final states, and rejects empty FsmModel":
     # Both parts declare final states, yet no product final state is reachable (client loops forever).
@@ -544,7 +612,6 @@ suite "Verification":
     let mf = verify(toModel(prod))
     check:
       prod.finals.len == 0
-      prod.traps().len == 1
       FsmFindingKind.Trap in mf.mapIt(it.kind)
 
     expect AssertionDefect:
@@ -690,7 +757,7 @@ suite "Verification":
     let mFinalExit = M.build(initial = Done, final = {Done}):
       Done -- Go --> Idle
     var dummy: VerifyDummyCtx
-    let fired = mFinalExit.resolve(dummy, Done, Go, {Go})
+    let fired = mFinalExit.resolve(dummy, Done, Go)
     check not fired.handled
 
   test "guard constraint SAT solver enforces FsmMaxSatNodes cap on exponential instances":
@@ -729,6 +796,11 @@ suite "Verification":
       model.exclusives.add(col)
     expect AssertionDefect:
       discard model.isSatisfiable(FsmBits(), FsmBits())
+    # Total `verify` and `compare` report the SAT limit instead of raising.
+    let vf = verify(model)
+    check vf.mapIt(it.kind) == @[FsmFindingKind.SatLimitExceeded]
+    let cmp = compare(model, model)
+    check not cmp.equal and cmp.invalid and "FsmMaxSatNodes" in cmp.message
 
   test "a per-state ambient on a final state is a FinalTriggers finding":
     # Regression: `ambient Done, {Cancel}` was stored and then ignored, because
@@ -825,7 +897,7 @@ suite "Verification":
       for finding in findings:
         seen.incl(finding.kind)
     # The generator reaches each rule, so the comparison is not empty.
-    check seen == {FsmFindingKind.low .. FsmFindingKind.high}
+    check seen == {FsmFindingKind.low .. FsmFindingKind.DeadEnd}
     check total > 200
     checkpoint("machines with no finding: " & $clean)
 
@@ -846,3 +918,390 @@ suite "Verification":
         m.lines.filterIt(it in m.lines(full = false)) == m.lines(full = false)
         model.lines.filterIt(it in model.lines(full = false)) == model.lines(full = false)
       previous = m
+
+  test "pruned Gray-code outcomes match naive subset filtering in exact order (P03-04)":
+    type
+      G8 = enum G8_0, G8_1, G8_2, G8_3, G8_4, G8_5, G8_6, G8_7
+      M8 = FsmMachine[S, T, G8, FsmNoEffect]
+    var rng = initRand(20261224)
+    for seed in 0 ..< 25:
+      var m = M8.init(initial = Idle, final = {Done})
+      m.setTriggers(Idle, {Go})
+      # Add random constraints across G8_0 .. G8_7.
+      for _ in 0 ..< rng.rand(1 .. 5):
+        let a = G8(rng.rand(7))
+        let b = G8(rng.rand(7))
+        if a != b:
+          case rng.rand(3)
+          of 0: m.addImplies(a, b)
+          of 1: m.addExclusive({a, b})
+          of 2: m.addExhaustive({a, b})
+          else: m.addOneOf({a, b})
+      # Add transitions touching all 8 guards.
+      for k in 0 ..< 8:
+        let g = G8(k)
+        m.addAt(
+          [
+            FsmTransition[S, T, G8, FsmNoEffect](
+              source: Idle, triggers: {Go}, guards: {g}, target: Done
+            )
+          ],
+          FsmCodeOrigin(file: "p03_04", line: k + 1),
+        )
+      m.addAt(
+        [
+          FsmTransition[S, T, G8, FsmNoEffect](
+            source: Idle, triggers: {Go}, target: Done
+          )
+        ],
+        FsmCodeOrigin(file: "p03_04", line: 99),
+      )
+      var got: seq[(set[G8], int)]
+      for item in m.outcomes(Idle, Go):
+        got.add(item)
+      # Naive reference in exact Gray-code order.
+      let guards = m.guardsOf(Idle, Go)
+      var list: seq[G8]
+      for g in guards:
+        list.add(g)
+      var expected: seq[(set[G8], int)]
+      for idx in 0 ..< (1 shl list.len):
+        let code = idx xor (idx shr 1)
+        var facts: set[G8]
+        for b in 0 ..< list.len:
+          if ((code shr b) and 1) != 0:
+            facts.incl(list[b])
+        if m.isValidFacts(guards, facts):
+          expected.add((facts, m.select(Idle, Go, facts)))
+      checkpoint("seed " & $seed)
+      check got == expected
+      check verifyMismatch(m) == ""
+
+  test "two-state 16-guard implies chain verifies at compile time within default VM loop budget (P03-04)":
+    machine private chain16:
+      initial S0
+      final Done
+      guards G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15
+      implies G0, G1
+      implies G1, G2
+      implies G2, G3
+      implies G3, G4
+      implies G4, G5
+      implies G5, G6
+      implies G6, G7
+      implies G7, G8
+      implies G8, G9
+      implies G9, G10
+      implies G10, G11
+      implies G11, G12
+      implies G12, G13
+      implies G13, G14
+      implies G14, G15
+      S0 -- Step[G0] --> S1
+      S0 -- Step[G1] --> S1
+      S0 -- Step[G2] --> S1
+      S0 -- Step[G3] --> S1
+      S0 -- Step[G4] --> S1
+      S0 -- Step[G5] --> S1
+      S0 -- Step[G6] --> S1
+      S0 -- Step[G7] --> S1
+      S0 -- Step[G8] --> S1
+      S0 -- Step[G9] --> S1
+      S0 -- Step[G10] --> S1
+      S0 -- Step[G11] --> S1
+      S0 -- Step[G12] --> S1
+      S0 -- Step[G13] --> S1
+      S0 -- Step[G14] --> S1
+      S0 -- Step[G15] --> S1
+      S0 -- Step --> S1
+      S1 -- Step[G0] --> Done
+      S1 -- Step[G1] --> Done
+      S1 -- Step[G2] --> Done
+      S1 -- Step[G3] --> Done
+      S1 -- Step[G4] --> Done
+      S1 -- Step[G5] --> Done
+      S1 -- Step[G6] --> Done
+      S1 -- Step[G7] --> Done
+      S1 -- Step[G8] --> Done
+      S1 -- Step[G9] --> Done
+      S1 -- Step[G10] --> Done
+      S1 -- Step[G11] --> Done
+      S1 -- Step[G12] --> Done
+      S1 -- Step[G13] --> Done
+      S1 -- Step[G14] --> Done
+      S1 -- Step[G15] --> Done
+      S1 -- Step --> Done
+      triggers S0, Step
+      triggers S1, Step
+
+    check:
+      chain16.verify().len == 0
+      verify(toModel(chain16)).len == 0
+
+  test "200-state pipeline FsmModel detects single Trap in O(S + E) (P03-03)":
+    const N = 200
+    var model = FsmModel(
+      states: (0 ..< N).toSeq().mapIt("S" & $it),
+      triggers: @["Next", "Side"],
+      initial: 0,
+      final: toBits([N - 2]),
+    )
+    model.transitions.setLen(N)
+    model.entries.setLen(N)
+    model.exits.setLen(N)
+    model.stateTriggers.setLen(N)
+    model.ambient.setLen(N)
+    # Chain 0 -> 1 -> ... -> N-2 (Final); state N-1 is a trap reached from 100.
+    for s in 0 ..< N - 2:
+      model.stateTriggers[s] = toBits([0])
+      model.declared.incl(s)
+      model.transitions[s].add(
+        FsmModelTransition(triggers: toBits([0]), target: s + 1)
+      )
+    model.stateTriggers[100].incl(1)
+    model.transitions[100].add(
+      FsmModelTransition(triggers: toBits([1]), target: N - 1)
+    )
+    model.stateTriggers[N - 1] = toBits([0])
+    model.declared.incl(N - 1)
+    model.transitions[N - 1].add(
+      FsmModelTransition(triggers: toBits([0]), target: N - 1)
+    )
+    let findings = verify(model)
+    check:
+      findings.len == 1
+      findings[0].kind == FsmFindingKind.Trap
+      findings[0].state == N - 1
+      findings[0].path.len == 101
+
+  test "witness paths of a verify report share the FsmMaxReportHops budget (L3A-01)":
+    # A 2,000-state ring with expectFinal = true produces 2,000 Traps whose
+    # uncapped paths would total 1,999,000 hops; the budget bounds total hops
+    # while keeping every finding and marking omitted paths explicitly.
+    const N = 2_000
+    var model = FsmModel(
+      states: (0 ..< N).toSeq().mapIt("S" & $it),
+      triggers: @["Next"],
+      initial: 0,
+      expectFinal: true,
+    )
+    model.transitions.setLen(N)
+    model.entries.setLen(N)
+    model.exits.setLen(N)
+    model.stateTriggers.setLen(N)
+    model.ambient.setLen(N)
+    for s in 0 ..< N:
+      model.stateTriggers[s] = toBits([0])
+      model.declared.incl(s)
+      model.transitions[s].add(
+        FsmModelTransition(triggers: toBits([0]), target: (s + 1) mod N)
+      )
+    let findings = verify(model)
+    var hops = 0
+    var omittedCount = 0
+    for finding in findings:
+      hops += finding.path.len
+      if finding.pathOmitted:
+        inc omittedCount
+        check:
+          finding.path.len == 0
+          "omitted; report hop budget reached" in finding.text
+    check:
+      findings.len == N
+      findings.allIt(it.kind == FsmFindingKind.Trap)
+      not findings[0].pathOmitted and findings[0].path.len == 0
+      not findings[100].pathOmitted and findings[100].path.len == 100
+      omittedCount > 0
+      hops <= FsmMaxReportHops
+
+  test "only toModel refuses a non-zero-based enum while typed verify allows it (L4C-05)":
+    type
+      OneState = enum OneOff = 1, OneOn
+      OneTrigger = enum OneGo = 1
+      OneMachine = FsmMachine[OneState, OneTrigger, FsmNoGuard, FsmNoEffect]
+    var m = OneMachine.init(initial = OneOff, final = {OneOn})
+    m.addAt(
+      [
+        FsmTransition[OneState, OneTrigger, FsmNoGuard, FsmNoEffect](
+          source: OneOff, triggers: {OneGo}, target: OneOn
+        )
+      ],
+      FsmCodeOrigin(file: "one.nim", line: 1),
+    )
+    m.setTriggers(OneOff, {OneGo})
+    check:
+      m.verify().len == 0
+      not compiles(toModel(m))
+
+  test "finding text does not format an uninitialized transition on non-0-based enums (L5A-02)":
+    var m = LowMachine.init(initial = LowIdle)
+    m.addAt(
+      [
+        FsmTransition[LowState, LowTrigger, FsmNoGuard, FsmNoEffect](
+          source: LowIdle, triggers: {LowGo}, target: LowBusy
+        )
+      ],
+      FsmCodeOrigin(file: "low.nim", line: 1),
+    )
+    check $m.verify() ==
+      "dead end: state LowBusy has no transition on its local triggers (path: LowIdle -- LowGo --> LowBusy)"
+
+  test "iterative SAT solver and FsmBits > 64 handle deep exhaustive chains and multi-word ops (P03-05, P03-07)":
+    # Multi-word FsmBits parity across inline0 (0..63) and extra (64+).
+    var a, b: FsmBits
+    for bit in [0, 1, 63, 64, 65, 127, 128, 255]:
+      a.incl(bit)
+    for bit in [63, 64, 128, 192]:
+      b.incl(bit)
+    check:
+      a.card == 8
+      (a * b).members == @[63, 64, 128]
+      (a - b).members == @[0, 1, 65, 127, 255]
+      (a + b).members == @[0, 1, 63, 64, 65, 127, 128, 192, 255]
+      (a * b) <= a
+      not (b <= a)
+    var c = a
+    c.excl(255)
+    c.excl(128)
+    c.excl(127)
+    c.excl(65)
+    c.excl(64)
+    check c.members == @[0, 1, 63]
+    var d = toBits([0, 1, 63])
+    check c == d and hash(c) == hash(d)
+
+    # 300 disjoint oneOf pairs (600 guards) + an unrelated transition: iterative
+    # DPLL solves globally without stack recursion and restrictedClauses avoids
+    # touching the 300 unrelated pairs on the transition's guards.
+    var model = FsmModel(
+      states: @["Idle", "Done"],
+      triggers: @["Go"],
+      guards: (0 ..< 604).toSeq().mapIt("G" & $it),
+      initial: 0,
+      final: toBits([1]),
+      transitions: @[
+        @[
+          FsmModelTransition(triggers: toBits([0]), guards: @[600, 601], target: 1),
+          FsmModelTransition(triggers: toBits([0]), target: 1),
+        ],
+        @[],
+      ],
+      entries: @[@[], @[]],
+      exits: @[@[], @[]],
+      stateTriggers: @[toBits([0]), FsmBits()],
+      ambient: @[FsmBits(), FsmBits()],
+      declared: toBits([0]),
+    )
+    for k in 0 ..< 300:
+      let pair = toBits([2 * k, 2 * k + 1])
+      model.exclusives.add(pair)
+      model.exhaustives.add(pair)
+    check:
+      model.isSatisfiable(FsmBits(), FsmBits())
+      verify(model).len == 0
+
+  test "a witness path with long state names takes more of the hop budget (L14A-01)":
+    const N = 700
+    var model = FsmModel(
+      states: (0 ..< N).toSeq().mapIt("S" & $it & "_" & "x".repeat(400)),
+      triggers: @["Next"],
+      initial: 0,
+      expectFinal: true,
+    )
+    model.transitions.setLen(N)
+    model.entries.setLen(N)
+    model.exits.setLen(N)
+    model.stateTriggers.setLen(N)
+    model.ambient.setLen(N)
+    for s in 0 ..< N:
+      model.stateTriggers[s] = toBits([0])
+      model.declared.incl(s)
+      model.transitions[s].add(
+        FsmModelTransition(triggers: toBits([0]), target: (s + 1) mod N)
+      )
+    let findings = verify(model)
+    check:
+      findings.len == N
+      findings.allIt(it.kind == FsmFindingKind.Trap)
+      not findings[100].pathOmitted and findings[100].path.len == 100
+      findings[^1].pathOmitted
+
+  test "a witness path with a long trigger or long guard names takes more of the hop budget (L15A-01)":
+    const N = 700
+    proc ring(trigger: string, guards: seq[string]): FsmModel =
+      result = FsmModel(
+        states: (0 ..< N).toSeq().mapIt("S" & $it),
+        triggers: @[trigger],
+        guards: guards,
+        initial: 0,
+        expectFinal: true,
+      )
+      result.transitions.setLen(N)
+      result.entries.setLen(N)
+      result.exits.setLen(N)
+      result.stateTriggers.setLen(N)
+      result.ambient.setLen(N)
+      for s in 0 ..< N:
+        result.stateTriggers[s] = toBits([0])
+        result.declared.incl(s)
+        result.transitions[s].add(
+          FsmModelTransition(
+            triggers: toBits([0]),
+            guards: (0 ..< guards.len).toSeq(),
+            target: (s + 1) mod N,
+          )
+        )
+        if guards.len > 0:
+          result.transitions[s].add(FsmModelTransition(triggers: toBits([0]), target: s))
+
+    let long = "x".repeat(200)
+    for model in [
+      ring("Next_" & long & long, @[]), ring("Next", @["G0_" & long, "G1_" & long])
+    ]:
+      let findings = verify(model)
+      var chars = 0
+      for finding in findings:
+        if not finding.pathOmitted:
+          chars += finding.text.len
+      check:
+        findings.len == N
+        findings.allIt(it.kind == FsmFindingKind.Trap)
+        not findings[100].pathOmitted and findings[100].path.len == 100
+        findings[^1].pathOmitted
+        chars < FsmMaxReportHops * 64
+
+  test "a witness path whose guards have high ids takes more of the hop budget (L16A-01)":
+    const (N, spare) = (300, 100_000)
+    var model = FsmModel(
+      states: (0 ..< N).toSeq().mapIt("S" & $it),
+      triggers: @["Next"],
+      guards: newSeq[string](spare) & @["Go"],
+      initial: 0,
+      expectFinal: true,
+    )
+    model.transitions.setLen(N)
+    model.entries.setLen(N)
+    model.exits.setLen(N)
+    model.stateTriggers.setLen(N)
+    model.ambient.setLen(N)
+    for s in 0 ..< N:
+      model.stateTriggers[s] = toBits([0])
+      model.declared.incl(s)
+      model.transitions[s] = @[
+        FsmModelTransition(
+          triggers: toBits([0]), guards: @[spare], target: (s + 1) mod N
+        ),
+        FsmModelTransition(triggers: toBits([0]), target: s),
+      ]
+    let findings = verify(model)
+    var factBytes = 0
+    for finding in findings:
+      for hop in finding.path:
+        for guard in hop.facts:
+          factBytes += guard div 8
+    check:
+      findings.len == N
+      findings.allIt(it.kind == FsmFindingKind.Trap)
+      not findings[50].pathOmitted and findings[50].path.len == 50
+      findings[^1].pathOmitted
+      factBytes <= FsmMaxReportHops * 64

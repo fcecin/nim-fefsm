@@ -68,6 +68,10 @@ macro implement*(head, body: untyped): untyped =
   ## * `implement turnstile(booth: Booth):` — events are bare triggers (`event` in scope)
   ## * `implement door(hall: Hall, attempt: Attempt):` — events carry payload data
   ## * `implement FetchMachine(job: Job):` — binds to a parameterized machine type
+  ##
+  ## One module of a program binds a machine type to a context type, above the
+  ## first `step`/`start` call for those types. A second binding needs a context
+  ## type of its own (or `distinct` type).
   checkHead(head, "implement")
   newStmtList(
     topLevelCheck("implement", head),

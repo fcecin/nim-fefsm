@@ -384,6 +384,38 @@ when not defined(fefsmNoChronos):
     onStep ev:
       c.sink.seenInStep.add(c.count)
 
+  # A `ref` context that a `var` hook replaces: callbacks and activities must see
+  # the new object (`A04-03`).
+  type
+    RefDriveSink = ref object
+      seenInStep: seq[int]
+      seenInAct: seq[int]
+    RefDriveCtx = ref object
+      turn: int
+      sink: RefDriveSink
+
+  machine refDriveMach:
+    initial Idle
+    final Done
+    effects Renew
+    Idle -- Go / {Renew} --> Work
+    Work -- Finish / {Renew} --> Done
+    triggers Idle, Go
+    triggers Work, Finish
+
+  proc runEffect(c: var RefDriveCtx, e: RefDriveMachEffect) {.gcsafe, raises: [].} =
+    case e
+    of Renew: c = RefDriveCtx(turn: c.turn + 1, sink: c.sink)
+
+  drive refDriveMach(c: RefDriveCtx):
+    hooks external
+    activity Work:
+      c.sink.seenInAct.add(c.turn)
+      await sleepAsync(2.milliseconds)
+      return RefDriveMachTrigger.Finish
+    onStep ev:
+      c.sink.seenInStep.add(c.turn)
+
   # Machine type with context parameter named `machine` + 1-arg `onStep ev:`!
   type NamedMachCtx = ref object
     steps: int
@@ -432,6 +464,15 @@ when not defined(fefsmNoChronos):
     # not nnkIdent) previously inverted the group-dot guard and hijacked into
     # `group waiting` instead of reading `c.cfg.waiting`.
     after c.cfg.waiting, ZeroDuration, SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Timeout, seqNo: 99)
+
+  type
+    SharedTimerCfg = object
+      waiting: set[SingleEvalTimerMachState]
+    CfgTimerCtx = ref object
+  const sharedTimerCfg = SharedTimerCfg(waiting: {SingleEvalTimerMachState.S2})
+
+  drive singleEvalTimerMach(c: CfgTimerCtx):
+    after sharedTimerCfg.waiting, 1.hours, Timeout
 
   drive JobFlowMachine(machine: NamedMachCtx):
     guard CanRetry = false
@@ -518,6 +559,8 @@ implement reqMach(c: ReqCtx, ev: ReqEvent):
     var cb: proc(ev: int) {.gcsafe, raises: [].}
     if (let ev = 1; ev > 0):
       discard ev
+    if (let ev = 1; ev) > 0:
+      discard ev
     template ev(): int = 7
     discard fn(1) + fnRet(1) + ev()
     doAssert cb.isNil
@@ -601,6 +644,188 @@ when not defined(fefsmNoChronos):
     guard CanRetry = false
     effect Bump = inc m.hits
     afterGroup active, 100.milliseconds, Timeout
+
+machine identEdge:
+  initial A
+  final Done
+  effects EWhen, EDefer, EStatic, EMulti, EAssert, EObjDef, EObjSingle, EAmpQual, EAmpCall, EAmpDot
+  A -- Go / {EWhen, EDefer, EStatic, EMulti, EAssert, EObjDef, EObjSingle, EAmpQual, EAmpCall, EAmpDot} --> Done
+  triggers A, Go
+
+type
+  IdentEdgeEv = object
+    trigger: IdentEdgeTrigger
+    id: int
+
+  IdentEdgeCtx = ref object
+    hits: int
+    tags: seq[string]
+
+template withEdgeFallback(body, fallback: untyped) =
+  try:
+    body
+  except CatchableError:
+    fallback
+
+implement identEdge(c: IdentEdgeCtx, ev: IdentEdgeEv):
+  effect EWhen:
+    let x =
+      when defined(fefsmNeverDefinedForTest):
+        let ev = 1
+        ev
+      else:
+        0
+    c.hits += x + ev.id
+  effect EDefer:
+    defer:
+      let ev = 99
+      discard ev
+    c.hits += ev.id
+  effect EStatic:
+    static:
+      const ev = 88
+      discard ev
+    c.hits += ev.id
+  effect EMulti:
+    withEdgeFallback:
+      let ev = 1
+      discard ev
+    do:
+      c.hits += ev.id
+  effect EAssert:
+    assert (let ev = 1; ev > 0)
+    if compiles((let ev = 2; ev)):
+      c.hits += ev.id
+  effect EObjDef:
+    type Box = object
+      size: int = sizeof(ev)
+    c.hits += Box().size
+  effect EObjSingle:
+    type Variant = object
+      case ok: bool
+      of true: data: typeof(ev)
+      of false: discard
+    c.hits += sizeof(Variant)
+  effect EAmpQual:
+    c.tags.add(strformat.`&`("{ev.id}"))
+  effect EAmpCall:
+    c.tags.add(`&`("{ev.id}"))
+  effect EAmpDot:
+    c.tags.add("{ev.id}".`&`)
+
+machine identLex:
+  initial A / {EInitEnum, EInitLexConst, EInitParamRet}
+  final Done
+  effects EInitEnum, EInitLexConst, EInitParamRet, ETransLexConst, ETransLexDelim
+  A -- Go / {ETransLexConst, ETransLexDelim} --> Done
+  triggers A, Go
+
+type
+  IdentLexCtx = ref object
+    val: int
+    msgs: seq[string]
+
+implement identLex(c: IdentLexCtx):
+  effect EInitEnum:
+    type LogKind {.pure.} = enum
+      event
+      timer
+    c.val += ord(LogKind.event)
+  effect EInitLexConst:
+    const
+      a = "safe"
+      b = a
+    if c.val >= 0:
+      const a = "{event}"
+      discard a
+      c.msgs.add(fmt(b))
+  effect EInitParamRet:
+    proc id(event: int): typeof(event) =
+      event
+    let f = (event: int) -> typeof(event) => event
+    let g = (event: int, other: typeof(event)) => other
+    c.val += id(1) + f(2) + g(3, 4)
+  effect ETransLexConst:
+    const
+      a = "{event}"
+      b = a
+    if c.val >= 0:
+      let a = "local"
+      discard a
+      c.msgs.add(fmt(b))
+  effect ETransLexDelim:
+    const
+      d1 = '<'
+      d2 = d1
+    if c.val >= 0:
+      const d1 = '{'
+      discard d1
+      c.msgs.add(fmt("<event>", d2, '>'))
+
+machine identAdv:
+  initial A
+  final Done
+  effects ENestedTuple, ENamedTuple, EWhenDelim, EWhenConcat, EBracketKey, EExprConst
+  A -- Go / {ENestedTuple, ENamedTuple, EWhenDelim, EWhenConcat, EBracketKey, EExprConst} --> Done
+  triggers A, Go
+
+type
+  IdentAdvEv = object
+    trigger: IdentAdvTrigger
+    id: int
+  IdentAdvCtx = ref object
+    n: int
+    msgs: seq[string]
+
+implement identAdv(c: IdentAdvCtx, ev: IdentAdvEv):
+  effect ENestedTuple:
+    const (a, (b, d)) = ("ok", ("{ev.id}", "x"))
+    discard (a, d)
+    c.msgs.add(fmt(b))
+  effect ENamedTuple:
+    const (op, cl) = (open: '<', close: '>')
+    c.msgs.add(fmt("<ev.id>", op, cl))
+  effect EWhenDelim:
+    when defined(windows):
+      const openCh = '['
+      const closeCh = ']'
+      const pat = "[ev.id]"
+    else:
+      const openCh = '<'
+      const closeCh = '>'
+      const pat = "<ev.id>"
+    c.msgs.add(fmt(pat, openCh, closeCh))
+  effect EWhenConcat:
+    when defined(release):
+      const openBrace = "{"
+    else:
+      const openBrace = "{"
+    c.msgs.add(fmt(openBrace & "ev.id}"))
+  effect EBracketKey:
+    let a = [sizeof(ev): 1]
+    c.n += a.len
+  effect EExprConst:
+    let x = (const p = "{ev.id}"; 1)
+    discard x
+    c.msgs.add(fmt(p))
+
+when not defined(fefsmNoChronos):
+  machine tupleEvMach:
+    initial Idle
+    states Waiting
+    final Done
+    Idle -- Start --> Waiting
+    Waiting -- Timeout --> Done
+    triggers Idle, Start
+    triggers Waiting, Timeout
+
+  type
+    TupleEv = tuple[trigger: TupleEvMachTrigger, code: int]
+    TupleEvCtx = ref object
+      done: bool
+
+  drive tupleEvMach(c: TupleEvCtx, ev: TupleEv):
+    after Waiting, ZeroDuration, Timeout
 
 suite "implement and drive":
   test "implement supports ref object events and separates 2-arg lifecycle from 3-arg transition effects":
@@ -740,6 +965,65 @@ waitFor main()
         "nim c -r --hints:off --outdir:" & quoteShell(dir / "bin") &
           " --nimcache:" & quoteShell(dir / "cache") & " " &
           quoteShell(dir / "caller_mod.nim"),
+        workingDir = root,
+      )
+      checkpoint(output)
+      check code == 0
+
+    test "another module starts a driver whose event type is private (L22B-02)":
+      let root = currentSourcePath().parentDir().parentDir()
+      let dir = root / "build" / "cross_mod_event"
+      createDir(dir)
+      # No code of this module starts a driver, and no `*` is on the event type or its field.
+      writeFile(
+        dir / "poller_mod.nim",
+        """
+import fefsm, fefsm/fsm_driver
+
+machine poller:
+  initial Asking
+  final {Found, Lost}
+  guards Wanted
+  Asking -- Got[Wanted] --> Found
+  Asking -- Got --> Lost
+  Asking -- TooLate --> Lost
+  triggers Asking, {Got, TooLate}
+
+type
+  Search* = ref object
+    want: string
+
+  Reply = object
+    trigger: PollerTrigger
+    text: string
+
+proc newSearch*(want: string): Search = Search(want: want)
+
+drive poller(s: Search, r: Reply):
+  guard Wanted = r.text == s.want
+  activity Asking:
+    await sleepAsync(1.milliseconds)
+    return Reply(trigger: Got, text: "gold")
+  after Asking, 5.seconds, TooLate
+""",
+      )
+      writeFile(
+        dir / "poller_main.nim",
+        """
+import fefsm/fsm_driver
+import ./poller_mod
+
+let d = newPoller(newSearch("gold"))
+d.start()
+waitFor d.waitFinal().wait(2.seconds)
+doAssert d.state == PollerState.Found
+waitFor d.close()
+""",
+      )
+      let (output, code) = execCmdEx(
+        "nim c -r --hints:off --outdir:" & quoteShell(dir / "bin") &
+          " --nimcache:" & quoteShell(dir / "cache") & " " &
+          quoteShell(dir / "poller_main.nim"),
         workingDir = root,
       )
       checkpoint(output)
@@ -956,6 +1240,16 @@ doAssert completed.load() == 4
         sink.seenInStep == @[1, 2]
         sink.seenInAct == @[1]
 
+      let refSink = RefDriveSink()
+      let rd = newRefDriveMach(RefDriveCtx(turn: 0, sink: refSink))
+      rd.start(RefDriveMachTrigger.Go)
+      waitFor rd.waitFinal().wait(2.seconds)
+      check:
+        rd.state == RefDriveMachState.Done
+        rd.ctx.turn == 2
+        refSink.seenInStep == @[1, 2]
+        refSink.seenInAct == @[1]
+
       let nmc = NamedMachCtx()
       let nd = newJobFlowMachine(jobFlow(withRetry = false), nmc)
       nd.start(JobFlowTrigger.Go)
@@ -1068,3 +1362,51 @@ doAssert completed.load() == 4
       sd.post(SingleEvalEv(trigger: SingleEvalTimerMachTrigger.Hop, seqNo: 0))
       waitFor sd.waitFinal().wait(2.seconds)
       check sd.state == SingleEvalTimerMachState.Done
+
+    test "after accepts a non-ctx object field sharing a group name (L4B-05)":
+      let d = newSingleEvalTimerMach(CfgTimerCtx())
+      d.start(SingleEvalTimerMachTrigger.Go)
+      check d.state == SingleEvalTimerMachState.S1 and d.snapshot.armedTimers == 0
+      d.post(SingleEvalTimerMachTrigger.Hop)
+      check d.state == SingleEvalTimerMachState.S2 and d.snapshot.armedTimers == 1
+      waitFor d.close()
+
+  test "identuse detects event reads across expression when, defer/static, multi-block/assert, object defaults/branches, and strformat.& (L34B2-01..05)":
+    let c = IdentEdgeCtx()
+    var st = IdentEdgeState.A
+    identEdge.start(c, st)
+    discard identEdge.step(c, st, IdentEdgeEv(trigger: IdentEdgeTrigger.Go, id: 7))
+    check:
+      st == IdentEdgeState.Done
+      c.hits > 0
+      c.tags == @["7", "7", "7"]
+
+  test "identuse handles local enums, lexical const chains, and param-shadowed return types (L35B2-01..03)":
+    let c = IdentLexCtx()
+    var st = IdentLexState.A
+    identLex.start(c, st)
+    check:
+      c.val == 7
+      c.msgs == @["safe"]
+    discard identLex.step(c, st, IdentLexTrigger.Go)
+    check:
+      st == IdentLexState.Done
+      c.msgs == @["safe", "Go", "Go"]
+
+  test "identuse handles nested/named const tuples, when-branched delims/concat, indexed bracket keys, and stmtListExpr consts (L36B2-03..06)":
+    let c = IdentAdvCtx()
+    var st = IdentAdvState.A
+    identAdv.start(c, st)
+    discard identAdv.step(c, st, IdentAdvEv(trigger: IdentAdvTrigger.Go, id: 9))
+    check:
+      st == IdentAdvState.Done
+      c.n == 1
+      c.msgs == @["9", "9", "9", "9", "9"]
+
+  when not defined(fefsmNoChronos):
+    test "drive timer accepts bare trigger on tuple payload event type (L35B2-04)":
+      let d = newTupleEvMach(TupleEvCtx())
+      d.start((trigger: TupleEvMachTrigger.Start, code: 1))
+      waitFor d.waitFinal().wait(2.seconds)
+      check d.state == TupleEvMachState.Done
+      waitFor d.close()

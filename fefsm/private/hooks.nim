@@ -40,10 +40,45 @@ proc parameterTypes(routine: NimNode): seq[NimNode] =
         defs[^2]
       elif defs[^1].kind != nnkEmpty:
         defs[^1].getTypeInst
+      elif routine.kind == nnkTemplateDef:
+        ident"untyped"
       else:
         nil
     for _ in 0 ..< defs.len - 2:
       result.add(paramType)
+
+proc isVarargsType(n: NimNode): bool =
+  (n.kind in {nnkIdent, nnkSym} and n.eqIdent("varargs")) or (
+    n.kind == nnkBracketExpr and n.len >= 1 and
+    n[0].kind in {nnkIdent, nnkSym} and n[0].eqIdent("varargs")
+  )
+
+proc threeArgParamTypes(routine: NimNode): seq[NimNode] =
+  ## The first three parameter types when `routine` is callable with 3 arguments
+  ## (exact 3 parameters, or 4+ where every parameter from index 3 on has a
+  ## default value or `varargs`), or empty otherwise.
+  var total = 0
+  for defs in routine[3][1 ..^ 1]:
+    let paramType =
+      if defs[^2].kind != nnkEmpty:
+        defs[^2]
+      elif defs[^1].kind != nnkEmpty:
+        defs[^1].getTypeInst
+      elif routine.kind == nnkTemplateDef:
+        ident"untyped"
+      else:
+        nil
+    let optional = defs[^1].kind != nnkEmpty or isVarargsType(defs[^2])
+    for _ in 0 ..< defs.len - 2:
+      if total < 3:
+        if paramType.isNil:
+          return @[]
+        result.add(paramType)
+      elif not optional:
+        return @[]
+      inc total
+  if result.len != 3:
+    return @[]
 
 macro refuseUnfit(
     hooks: typed, ctx, state, event: typed, mutableCtx: static bool
@@ -61,8 +96,8 @@ macro refuseUnfit(
     if impl.kind notin {nnkProcDef, nnkFuncDef}:
       continue
     let isGeneric = impl[2].kind != nnkEmpty
-    let types = parameterTypes(impl)
-    if types.len != 3 or types[0].isNil or types[1].isNil or types[2].isNil:
+    let types = threeArgParamTypes(impl)
+    if types.len != 3:
       continue
     let needsVar = types[0].kind == nnkVarTy
     let first = if needsVar: types[0][0] else: types[0]
@@ -157,6 +192,264 @@ proc mentionsAnyIdent(n: NimNode, names: openArray[string]): bool =
         return true
     false
 
+proc genericNamesOf(impl: NimNode): seq[string] =
+  ## The names of the generic parameters of the routine `impl`. A checked
+  ## declaration can hold them as symbols and not as definitions.
+  if impl[2].kind != nnkGenericParams:
+    return
+  for def in impl[2]:
+    if def.kind in {nnkIdent, nnkSym}:
+      result.add($def)
+    else:
+      for i in 0 ..< def.len - 2:
+        if def[i].kind in {nnkIdent, nnkSym}:
+          result.add($def[i])
+
+proc collectReferencedGenericParams(
+    impl: NimNode, nodes: openArray[NimNode]
+): NimNode =
+  ## Collects the generic parameters from `impl[2]` referenced by `nodes` (and
+  ## transitively by included `nnkIdentDefs` constraints), preserving original
+  ## parameter order and original `nnkSym` constraints.
+  if impl[2].kind != nnkGenericParams or impl[2].len == 0:
+    return newEmptyNode()
+  var keep = newSeq[bool](impl[2].len)
+  var roots = @nodes
+  var changed = true
+  while changed:
+    changed = false
+    for idx, def in impl[2]:
+      if keep[idx]:
+        continue
+      var used = false
+      if def.kind in {nnkIdent, nnkSym}:
+        let nm = $def
+        for root in roots:
+          if mentionsAnyIdent(root, [nm]):
+            used = true
+            break
+      else:
+        for i in 0 ..< def.len - 2:
+          if def[i].kind in {nnkIdent, nnkSym}:
+            let nm = $def[i]
+            for root in roots:
+              if mentionsAnyIdent(root, [nm]):
+                used = true
+                break
+            if used:
+              break
+      if used:
+        keep[idx] = true
+        changed = true
+        if def.kind notin {nnkIdent, nnkSym} and def.len >= 2:
+          roots.add(def[^2])
+          roots.add(def[^1])
+  result = newNimNode(nnkGenericParams)
+  for idx, def in impl[2]:
+    if keep[idx]:
+      if def.kind in {nnkIdent, nnkSym}:
+        result.add(def)
+      else:
+        result.add(def.copyNimTree)
+  if result.len == 0:
+    result = newEmptyNode()
+
+proc buildSignatureProbe(impl, hookCtx, hookArg, ctx, arg: NimNode): NimNode =
+  ## Builds a `compiles(...)` expression testing whether `(hookCtx, hookArg)`
+  ## accepts `(typeof(ctx), typeof(arg))`, preserving `impl`'s generic params
+  ## (including constrained `nnkSym` params) and template parameter matching.
+  let gp = collectReferencedGenericParams(impl, [hookCtx, hookArg])
+  let useTmpl = impl.kind == nnkTemplateDef
+  let probeSym = genSym(if useTmpl: nskTemplate else: nskProc, "probeArgs")
+  let probeDef = newNimNode(if useTmpl: nnkTemplateDef else: nnkProcDef)
+  probeDef.add(
+    probeSym,
+    newEmptyNode(),
+    gp,
+    nnkFormalParams.newTree(
+      newEmptyNode(),
+      newIdentDefs(ident"c", hookCtx.copyNimTree),
+      newIdentDefs(ident"a", hookArg.copyNimTree),
+    ),
+    newEmptyNode(),
+    newEmptyNode(),
+    newStmtList(newNimNode(nnkDiscardStmt).add(newEmptyNode())),
+  )
+  quote do:
+    compiles(
+      (
+        proc(cv: typeof(`ctx`), av: typeof(`arg`)) =
+          `probeDef`
+          `probeSym`(cv, av)
+      )
+    )
+
+proc signatureTakes(
+    impl: NimNode,
+    types: seq[NimNode],
+    genericNames: seq[string],
+    ctx, arg: NimNode,
+): NimNode =
+  ## Code that is true when the first two parameters of a hook take `ctx` and
+  ## `arg`. An error in the body of the hook, or an event that it does not take,
+  ## changes nothing here. For non-template routines, returns false when `ctx`
+  ## or `arg` is open or generic so duck-typed generic hooks for other contexts
+  ## do not false-positive.
+  let hookCtx = if types[0].kind == nnkVarTy: types[0][0] else: types[0]
+  let hookArg = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
+  if impl.kind != nnkTemplateDef:
+    for param in [hookCtx, hookArg]:
+      if isOpenParamType(param) or mentionsAnyIdent(param, genericNames):
+        return newLit(false)
+  buildSignatureProbe(impl, hookCtx, hookArg, ctx, arg)
+
+proc otherEventChecks(
+    hooks, ctx, arg, event: NimNode, what: string, givesValue: bool
+): NimNode =
+  ## Code that stops at each 3-argument hook that takes `ctx` and `arg`, but
+  ## cannot be called for `event`. The compiler matches the context, so a hook
+  ## of a base type, of a generic type, or of a type class counts too, and so
+  ## does a `method` or `template`. A hook whose event type is open or generic
+  ## counts by its `(ctx, arg)` signature or by probing a relaxed call when the
+  ## call does not compile.
+  result = newStmtList()
+  let argType = arg.getTypeInst
+  for routine in symChoices(hooks):
+    let impl = routine.getImpl
+    if impl.kind notin {nnkProcDef, nnkFuncDef, nnkMethodDef, nnkTemplateDef}:
+      continue
+    let types = threeArgParamTypes(impl)
+    if types.len != 3:
+      continue
+    let hookEvent = if types[2].kind == nnkVarTy: types[2][0] else: types[2]
+    let genericNames = genericNamesOf(impl)
+    let fits = signatureTakes(impl, types, genericNames, ctx, arg)
+    if isOpenParamType(hookEvent) or mentionsAnyIdent(hookEvent, genericNames):
+      let openText = newLit(
+        what & " takes this context and argument, but it does not compile for event type `" &
+          event.getTypeInst.repr & "` (check event constraint, var mutability, raises, or hook body)"
+      )
+      let openStop =
+        nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", openText)).withPlace(impl)
+      let takesCurrent =
+        if givesValue:
+          quote do:
+            compiles(
+              (
+                proc(
+                    c: typeof(`ctx`), a: typeof(`arg`), ev: typeof(`event`)
+                ) {.raises: [Exception].} =
+                  discard `routine`(c, a, ev)
+              )
+            ) or compiles(
+              (
+                proc(
+                    c: var typeof(`ctx`), a: var typeof(`arg`), ev: var typeof(`event`)
+                ) {.raises: [Exception].} =
+                  discard `routine`(c, a, ev)
+              )
+            )
+        else:
+          quote do:
+            compiles(
+              (
+                proc(
+                    c: typeof(`ctx`), a: typeof(`arg`), ev: typeof(`event`)
+                ) {.raises: [Exception].} =
+                  `routine`(c, a, ev)
+              )
+            ) or compiles(
+              (
+                proc(
+                    c: var typeof(`ctx`), a: var typeof(`arg`), ev: var typeof(`event`)
+                ) {.raises: [Exception].} =
+                  `routine`(c, a, ev)
+              )
+            )
+      result.add quote do:
+        when `fits` or `takesCurrent`:
+          `openStop`
+      continue
+    # An enum has no subtype, so a hook of another machine needs no probe.
+    let second = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
+    if impl.kind != nnkTemplateDef and impl[2].kind == nnkEmpty and
+        not sameType(second, argType):
+      continue
+    let message = newLit(
+      what & " expects event type `" & hookEvent.repr & "`, got `" &
+        event.getTypeInst.repr & "`"
+    )
+    let refusal = nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", message))
+    let stop = refusal.withPlace(impl)
+    let unfitText = newLit(
+      what & " takes this context and this event, but the call cannot use it. A guard " &
+        "hook takes the context by value, `unhandled` takes the state by value, each " &
+        "hook takes the event by value, and a hook with a `var` context needs a " &
+        "mutable context variable (also check raises and hook body)"
+    )
+    let unfit =
+      nnkPragma.newTree(nnkExprColonExpr.newTree(ident"error", unfitText)).withPlace(impl)
+    # Guard with `sizeof(hookEvent)` so typeclasses (e.g. `A | B`) never turn the
+    # probe lambda generic, while concrete `{.requiresInit.}` event types pass.
+    let takes =
+      if givesValue:
+        quote do:
+          compiles(sizeof(`hookEvent`)) and (
+            compiles(
+              (
+                proc(
+                    c: typeof(`ctx`), a: typeof(`arg`), ev: `hookEvent`
+                ) {.raises: [Exception].} =
+                  discard `routine`(c, a, ev)
+              )
+            ) or compiles(
+              (
+                proc(
+                    c: var typeof(`ctx`), a: var typeof(`arg`), ev: var `hookEvent`
+                ) {.raises: [Exception].} =
+                  discard `routine`(c, a, ev)
+              )
+            )
+          )
+      else:
+        quote do:
+          compiles(sizeof(`hookEvent`)) and (
+            compiles(
+              (
+                proc(
+                    c: typeof(`ctx`), a: typeof(`arg`), ev: `hookEvent`
+                ) {.raises: [Exception].} =
+                  `routine`(c, a, ev)
+              )
+            ) or compiles(
+              (
+                proc(
+                    c: var typeof(`ctx`), a: var typeof(`arg`), ev: var `hookEvent`
+                ) {.raises: [Exception].} =
+                  `routine`(c, a, ev)
+              )
+            )
+          )
+    result.add quote do:
+      when `fits` or `takes`:
+        when typeof(`event`) isnot `hookEvent`:
+          `stop`
+        else:
+          `unfit`
+
+macro refuseWrongHookEvent*(
+    hooks: typed, ctx, arg, event: typed, hookName: static string, isGuard: static bool
+): untyped =
+  ## Fails compilation when a hand-written 3-argument `runEffect` or `holds`
+  ## takes `(ctx, arg)` with a different event type instead of silently
+  ## falling back to the 2-argument overload (`P01-09`).
+  let role = if isGuard: "guard hook" else: "transition effect hook"
+  otherEventChecks(hooks, ctx, arg, event, role & " `" & hookName & "`", isGuard)
+
+macro refuseOtherUnhandled(hooks: typed, ctx, state, event: typed): untyped =
+  ## The same for an `unhandled` hook in which `refuseUnfit` finds no fault.
+  otherEventChecks(hooks, ctx, state, event, "`unhandled`", givesValue = false)
+
 macro refuseMissingLifecycleEffect*(hooks: typed, ctx, effect: typed): untyped =
   ## Fails compilation when no 2-arg `runEffect(ctx, effect)` compiles AND no
   ## 3-arg `runEffect(ctx, effect, _)` matches `(ctx, effect)` — preventing
@@ -168,65 +461,38 @@ macro refuseMissingLifecycleEffect*(hooks: typed, ctx, effect: typed): untyped =
   var checks: seq[NimNode]
   for routine in procs:
     let impl = routine.getImpl
-    if impl.kind notin {nnkProcDef, nnkFuncDef, nnkTemplateDef}:
+    if impl.kind notin {nnkProcDef, nnkFuncDef, nnkMethodDef, nnkTemplateDef}:
       continue
-    let types = parameterTypes(impl)
-    if types.len != 3 or types[0].isNil or types[1].isNil or types[2].isNil:
+    let types = threeArgParamTypes(impl)
+    if types.len != 3:
       continue
-    var genericNames: seq[string]
-    if impl[2].kind == nnkGenericParams:
-      for def in impl[2]:
-        for i in 0 ..< def.len - 2:
-          if def[i].kind in {nnkIdent, nnkSym}:
-            genericNames.add($def[i])
+    let genericNames = genericNamesOf(impl)
     let hookCtx = if types[0].kind == nnkVarTy: types[0][0] else: types[0]
     let hookEffect = if types[1].kind == nnkVarTy: types[1][0] else: types[1]
-    let takeCtx = genSym(nskProc, "probeCtx")
-    let takeEffect = genSym(nskProc, "probeEff")
-    let ctxFits =
-      if isOpenParamType(hookCtx) or mentionsAnyIdent(hookCtx, genericNames):
-        newLit(true)
-      else:
-        quote do:
-          compiles(
-            (
-              block:
-                proc `takeCtx`(x: `hookCtx`) = discard
-                `takeCtx`(`ctx`)
-            )
-          )
-    let effectFits =
-      if isOpenParamType(hookEffect) or mentionsAnyIdent(hookEffect, genericNames):
-        newLit(true)
-      else:
-        quote do:
-          compiles(
-            (
-              block:
-                proc `takeEffect`(x: `hookEffect`) = discard
-                `takeEffect`(`effect`)
-            )
-          )
-    let argsFit = infix(ctxFits, "and", effectFits)
-    let hookEvent = types[2]
+    let argsFit = buildSignatureProbe(impl, hookCtx, hookEffect, ctx, effect)
+    let hookEvent = if types[2].kind == nnkVarTy: types[2][0] else: types[2]
     if impl.kind != nnkTemplateDef and not isOpenParamType(hookEvent) and
         not mentionsAnyIdent(hookEvent, genericNames):
       checks.add quote do:
         (
-          compiles((proc(ev: `hookEvent`) = discard)) and (
+          compiles(sizeof(`hookEvent`)) and (
             compiles(
               (
-                proc(c: typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`) {.raises: [Exception].} =
+                proc(
+                    c: typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`
+                ) {.raises: [Exception].} =
                   `routine`(c, e, ev)
               )
             ) or compiles(
               (
-                proc(c: var typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`) {.raises: [Exception].} =
+                proc(
+                    c: var typeof(`ctx`), e: typeof(`effect`), ev: `hookEvent`
+                ) {.raises: [Exception].} =
                   `routine`(c, e, ev)
               )
             )
           )
-        ) or (not compiles((proc(ev: `hookEvent`) = discard)) and (`argsFit`))
+        ) or (not compiles(sizeof(`hookEvent`)) and (`argsFit`))
     else:
       checks.add argsFit
   let message =
@@ -256,6 +522,7 @@ template refuseUnfitUnhandled*(ctx, state, event: typed) =
         event,
         compiles((proc(x: var typeof(ctx)) = discard)(ctx)),
       )
+      refuseOtherUnhandled(unhandled, ctx, state, event)
 
 macro refuseUnsafe(probe: typed, hook: static string, ctxType: typed) =
   ## Stops at the hook that `probe`, a proc with one call of the hook, calls.

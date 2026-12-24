@@ -1,7 +1,7 @@
 ## Tests for rendering (`$`, `lines`, `diff`, `toMermaid`, `toDot`) and
 ## `FsmCoverage` with its LCOV export.
 
-import std/[importutils, sequtils, strutils, unittest]
+import std/[importutils, random, sequtils, strutils, unittest]
 import fefsm, fefsm/fsm_erasure
 
 type
@@ -124,21 +124,24 @@ suite "Rendering and FsmCoverage":
 
     let c = CovCtx(state: Idle)
 
-    var cov1 = FsmCoverage.init(m)
+    var cov1 = initCoverage(m)
     cov1.record(m.step(c, c.state, Start))
     check cov1.missed(m).len == 2 # Ok on row 0, Fail on row 1
 
     c.state = Idle
-    var cov2 = FsmCoverage[S, T].init(m)
+    var cov2 = initCoverage(m)
     cov2.record(m.step(c, c.state, Fail))
     cov1.merge(cov2)
+    let rep = cov1.report(m)
     check:
       cov1.missed(m).len == 1
       cov1.missed(m)[0].triggers == {Ok}
       "never fired on {Ok}" in $cov1.missed(m)
       m.totalTransitions() == 2
-      cov1.missedCount(m) == 1
-      cov1.hitCount(m) == 1
+      rep.rows == 2
+      rep.rowsComplete == 1
+      rep.rowsTouched == 2
+      rep.missed.len == 1
       cov1.summary(m) == "1/2"
       cov1.summary(m, "demo") == "demo=1/2"
 
@@ -212,8 +215,8 @@ suite "Rendering and FsmCoverage":
       "test_render.nim(" in $misses[0]
 
     # A table rejects another machine on merge and missed.
-    let covA = FsmCoverage[S, T].init(m1)
-    var covB = FsmCoverage[S, T].init(m2)
+    let covA = initCoverage(m1)
+    var covB = initCoverage(m2)
     expect AssertionDefect:
       covB.merge(covA)
     expect AssertionDefect:
@@ -248,6 +251,25 @@ suite "Rendering and FsmCoverage":
       sized.record(firedFx)
     expect AssertionDefect:
       discard sized.missed(m1Fx)
+
+    # An internal row of the first state is not an arrow from it to the second
+    # state, even though `ord(target)` and `ord(internal)` swap (L18A-01).
+    let stays = M.build(initial = Idle, final = {Done}):
+      Idle -- Tick / {Log}
+      Idle -- Ok --> Done
+    let moves = M.build(initial = Idle, final = {Done}):
+      Idle -- Tick / {Log} --> Wait
+      Idle -- Ok --> Done
+    let cMove = CovCtx(state: Idle)
+    let moved = moves.step(cMove, cMove.state, Tick)
+    check moved.handled and cMove.state == Wait
+    var ofStays = initCoverage(stays)
+    expect AssertionDefect:
+      ofStays.record(moved)
+    expect AssertionDefect:
+      ofStays.merge(initCoverage(moves))
+    expect AssertionDefect:
+      discard ofStays.missed(moves)
 
   test "toMermaid escapes expanded Mermaid reserved words (end, direction, fork, join, choice, default, href, root, stateDiagram)":
     let m = FsmMachine[ResS, ResT, FsmNoGuard, FsmNoEffect].build(initial = direction, final = {`end`}):
@@ -288,6 +310,109 @@ suite "Rendering and FsmCoverage":
       "Retry #quot;ok#quot;#58;x#59;y" in mmd
       "Log #quot;fx#quot;#58;p#59;q" in mmd
 
+  test "toMermaid escapes HTML characters in names while preserving line breaks":
+    let m = M.build(initial = Idle, final = {Done}):
+      group active = {Wait}
+      Wait.entry / {Log}
+      Idle -- Start --> Wait
+      Wait -- Ok[CanRetry] / {Open} --> Done
+    var model = toModel(m)
+    model.states[ord(Wait)] = "List<int>"
+    model.guards[ord(CanRetry)] = "size<limit&x"
+    model.effects[ord(Log)] = "<b>log"
+    model.groups[0].name = "a<b"
+    let mmd = model.toMermaid()
+    check:
+      "state \"List#lt;int><br>entry / #lt;b>log\" as s_List_int_" in mmd
+      "s_List_int_ --> Done : Ok [size#lt;limit#amp;x] / Open" in mmd
+      "state \"a#lt;b\" as g_a_b {" in mmd
+
+  test "toMermaid gives no text that Mermaid reads as a `direction` statement (L19A-01)":
+    # The state diagram lexer of Mermaid 11 has `/^(?:.*direction\s+LR[^\n]*)/i`, and
+    # the same rule for `RL`, `TB` and `BT`. Its `\s+` takes a line break too.
+    func readsDirection(text: string): bool =
+      const word = "direction"
+      let lower = text.toLowerAscii
+      for at in 0 .. lower.len - word.len:
+        if lower.continuesWith(word, at):
+          let rest = lower[at + word.len .. ^1]
+          let value = rest.strip(trailing = false)
+          if value.len < rest.len:
+            for way in ["lr", "rl", "tb", "bt"]:
+              if value.startsWith(way):
+                return true
+      false
+    check:
+      readsDirection("A --> B : FlipDirection\n  LR --> A : Go")
+      not readsDirection("A --> B : FlipDirection\n  C --> A : Go")
+
+    var belt = toModel(M.build(initial = Idle) do:
+      Idle -- Start --> Wait
+      Wait -- Tick --> Retry
+      Wait -- Fail --> Idle
+      Retry -- Tick --> Wait
+      Retry -- Fail --> Idle)
+    belt.states = @["Stopped", "LR", "RL", "Done"]
+    belt.triggers = @["StartBelt", "FlipDirection", "Halt", "Ok"]
+    let flips = belt.toMermaid()
+    check:
+      "  LR --> RL : FlipDirectio#110;\n  LR --> Stopped : Halt" in flips
+      not readsDirection(flips)
+    # A custom enum string can hold the whole statement.
+    belt.triggers[ord(Start)] = "direction LR"
+    check not readsDirection(belt.toMermaid())
+
+    # The name of a state ends a line after `[*] -->` and in a group.
+    var turn = toModel(M.build(initial = Wait) do:
+      group turning = {Wait, Retry}
+      Idle -- Start --> Wait
+      Wait -- Tick --> Retry
+      Retry -- Tick --> Idle)
+    turn.states = @["LR", "SetDirection", "RL", "Done"]
+    let named = turn.toMermaid()
+    check:
+      "    state \"SetDirectio#110;\" as s_SetDirection_\n    RL\n" in named
+      "  [*] --> s_SetDirection_\n  LR --> s_SetDirection_ : Start" in named
+      not readsDirection(named)
+
+  test "two states with one name stay two boxes in Mermaid and DOT (L23A-02)":
+    # Two values of an enum can have one string, so two states can have one name.
+    var link = toModel(M.build(initial = Idle, final = {Done}) do:
+      Idle -- Start --> Wait
+      Wait -- Tick --> Retry
+      Retry -- Ok --> Done)
+    link.states = @["Idle", "Busy", "Busy", "Done"]
+    let mmd = link.toMermaid()
+    let dot = link.toDot()
+    check:
+      "  state \"Busy\" as s_Busy" in mmd
+      "  Idle --> Busy : Start" in mmd
+      "  Busy --> s_Busy : Tick" in mmd
+      "  s_Busy --> Done : Ok" in mmd
+      "\"Busy\" -> \"Busy_2\" [label=\"Tick\"];" in dot
+      "\"Busy_2\" -> \"Done\" [label=\"Ok\"];" in dot
+      dot.count("[label=\"Busy\"];") == 2
+    # A state named `__initial` does not merge with the DOT start point.
+    link.states[0] = "__initial"
+    check "\"__initial\" -> \"__initial_2\";" in link.toDot()
+
+  test "a state or a group cannot take an id that Mermaid gives to `[*]` (L29A-03)":
+    var model = toModel(M.build(initial = Idle, final = {Done}) do:
+      group zone = {Wait}
+      Idle -- Start --> Wait
+      Wait -- Ok --> Done)
+    model.states[ord(S.Idle)] = "root_start"
+    model.states[ord(S.Done)] = "root_end"
+    let mmd = model.toMermaid()
+    check:
+      "  state \"root_start\" as s_root_start\n" in mmd
+      "  [*] --> s_root_start\n" in mmd
+      "  s_root_start --> Wait : Start" in mmd
+      "  Wait --> s_root_end : Ok" in mmd
+      mmd.endsWith("  s_root_end --> [*]")
+    model.groups[0].name = "root_end"
+    check "  state \"root_end\" as g_root_end {" in model.toMermaid()
+
   test "every use of an FsmCoverage that no machine initialized raises":
     let m = M.build(initial = Idle, final = {Done}):
       Idle -- Start --> Done
@@ -315,14 +440,12 @@ suite "Rendering and FsmCoverage":
     refuses:
       discard blank.missed(m)
     refuses:
-      discard blank.missedCount(m)
-    refuses:
-      discard blank.hitCount(m)
+      discard blank.report(m)
     refuses:
       discard blank.summary(m)
     refuses:
       discard blank.toLcov(m)
-    check ready.missedCount(m) == 2
+    check ready.report(m).missed.len == 2
 
   test "bare single-effect `/` shorthand on transitions, guards, entry/exit, and initial":
     let m = M.build(initial = Idle / Open, final = {Done}):
@@ -335,7 +458,7 @@ suite "Rendering and FsmCoverage":
     var cov = initCoverage(m)
     let ctx = CovCtx(state: Idle)
     cov.record(m.step(ctx, ctx.state, Start))
-    check cov.hitCount(m) == 1
+    check cov.report(m).rowsComplete == 1
     check cov.summary(m, "bare") == "bare=1/2"
 
   test "toMermaid and toDot reject malformed FsmModel via validateModel":
@@ -610,3 +733,208 @@ end_of_record
       else:
         "test_render.nim"
     check ("SF:" & source & "\n") in initCoverage(built).toLcov(built)
+
+  test "equal short lines mean equal steps only for verified machines (L4A-04)":
+    let accepting = M.build(initial = Idle, final = {Done}):
+      Idle -- Start --> Done
+    var refusing = accepting
+    refusing.setTriggers(Idle, {})
+    check:
+      diff(accepting, refusing, full = false).len == 0
+      diff(accepting, refusing) == @["+ triggers Idle, {}"]
+      accepting.resolve(CovCtx(), Idle, Start).handled
+      not refusing.resolve(CovCtx(), Idle, Start).handled
+      refusing.verify().anyIt(it.kind == FsmFindingKind.Undeclared)
+
+  test "bit-packed 2-row LCS diff matches reference LCS on random models (P03-09)":
+    proc refLcsLen(a, b: seq[string]): int =
+      var dp = newSeqWith(a.len + 1, newSeq[int](b.len + 1))
+      for i in countdown(a.high, 0):
+        for j in countdown(b.high, 0):
+          if a[i] == b[j]:
+            dp[i][j] = dp[i + 1][j + 1] + 1
+          else:
+            dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+      dp[0][0]
+
+    proc randModel(rng: var Rand, count: int): FsmModel =
+      const alpha = ["A", "B", "C", "D"]
+      result = FsmModel(
+        states: @["S0", "S1", "S2", "Done"],
+        triggers: @["T0", "T1", "T2", "T3"],
+        guards: @["G0", "G1", "G2"],
+        effects: @["E0", "E1", "E2"],
+        initial: 0,
+        final: toBits([3]),
+      )
+      result.transitions.setLen(4)
+      result.entries.setLen(4)
+      result.exits.setLen(4)
+      result.stateTriggers.setLen(4)
+      result.ambient.setLen(4)
+      for _ in 0 ..< count:
+        let src = rng.rand(0 .. 2)
+        let dst = rng.rand(0 .. 3)
+        let trig = rng.rand(0 .. 3)
+        var gs: seq[int]
+        if rng.rand(1) == 1:
+          gs.add(rng.rand(0 .. 2))
+        var fx: seq[int]
+        if rng.rand(1) == 1:
+          fx.add(rng.rand(0 .. 2))
+        result.transitions[src].add(
+          FsmModelTransition(triggers: toBits([trig]), guards: gs, target: dst, effects: fx)
+        )
+        result.stateTriggers[src].incl(trig)
+      discard alpha
+
+    var rng = initRand(20261225)
+    for trial in 0 ..< 40:
+      let a = randModel(rng, rng.rand(0 .. 25))
+      let b = randModel(rng, rng.rand(0 .. 25))
+      let la = a.lines(full = false)
+      let lb = b.lines(full = false)
+      let d = diff(a, b, full = false)
+      var removed, added: seq[string]
+      for line in d:
+        if line.startsWith("- "):
+          removed.add(line[2 ..^ 1])
+        elif line.startsWith("+ "):
+          added.add(line[2 ..^ 1])
+        else:
+          check false
+      let keptA = la.len - removed.len
+      let keptB = lb.len - added.len
+      checkpoint("trial " & $trial)
+      check:
+        keptA == keptB
+        keptA == refLcsLen(la, lb)
+      # Verify removed is a subsequence of la and added is a subsequence of lb,
+      # and removing them yields identical common subsequences.
+      var remA, remB: seq[string]
+      var rIdx = 0
+      for line in la:
+        if rIdx < removed.len and line == removed[rIdx]:
+          inc rIdx
+        else:
+          remA.add(line)
+      var aIdx = 0
+      for line in lb:
+        if aIdx < added.len and line == added[aIdx]:
+          inc aIdx
+        else:
+          remB.add(line)
+      check:
+        rIdx == removed.len
+        aIdx == added.len
+        remA == remB
+
+  test "a diff of two large models needs no table of all pairs of lines (L26A-01)":
+    const N = 40_000
+    func ring(trigger: string): FsmModel =
+      result = FsmModel(
+        states: (0 ..< N).toSeq().mapIt("S" & $it),
+        triggers: @[trigger, "Skip"],
+        initial: 0,
+        transitions: newSeq[seq[FsmModelTransition]](N),
+        entries: newSeq[seq[int]](N),
+        exits: newSeq[seq[int]](N),
+        stateTriggers: newSeq[FsmBits](N),
+        ambient: newSeq[FsmBits](N),
+      )
+      for s in 0 ..< N:
+        result.transitions[s].add(
+          FsmModelTransition(triggers: toBits([0]), target: (s + 1) mod N)
+        )
+
+    let before = ring("Next")
+    let renamed = ring("Step")
+    var oneRow = before
+    oneRow.transitions[0][0].triggers = toBits([1])
+    let peak = getMaxMem()
+    let all = diff(before, renamed, full = false)
+    check:
+      all.len == 2 * N
+      all[0] == "- S0 -- Next --> S1"
+      all[^1] == "+ S39999 -- Step --> S0"
+      # The equal lines at the end are skipped, so this diff is the shortest one.
+      diff(before, oneRow, full = false) ==
+        @["- S0 -- Next --> S1", "+ S0 -- Skip --> S1"]
+      getMaxMem() - peak < 100_000_000
+
+  test "toDot deduplicates identical group names into distinct cluster ids (L33A3-05)":
+    let m = FsmModel(
+      states: @["A", "B", "C"],
+      triggers: @["Go"],
+      initial: 0,
+      groups: @[
+        FsmModelGroup(name: "grp", states: toBits([0])),
+        FsmModelGroup(name: "grp", states: toBits([1])),
+      ],
+      transitions: @[
+        @[FsmModelTransition(triggers: toBits([0]), target: 1)],
+        @[FsmModelTransition(triggers: toBits([0]), target: 2)],
+        @[],
+      ],
+      entries: @[@[], @[], @[]],
+      exits: @[@[], @[], @[]],
+      stateTriggers: @[toBits([0]), toBits([0]), FsmBits()],
+      ambient: @[FsmBits(), FsmBits(), FsmBits()],
+      final: toBits([2]),
+    )
+    let dot = m.toDot()
+    check:
+      "subgraph \"cluster_grp\" {" in dot
+      "subgraph \"cluster_grp_2\" {" in dot
+
+  test "Mermaid and DOT escape CR and CRLF in names (L33A3-06)":
+    let m = FsmModel(
+      states: @["A\r\n1", "B\r2"],
+      triggers: @["Go\r\nNow"],
+      effects: @["Ping\rOut"],
+      initial: 0,
+      transitions: @[
+        @[FsmModelTransition(triggers: toBits([0]), target: 1, effects: @[0])],
+        @[],
+      ],
+      entries: @[@[], @[]],
+      exits: @[@[], @[]],
+      stateTriggers: @[toBits([0]), FsmBits()],
+      ambient: @[FsmBits(), FsmBits()],
+      final: toBits([1]),
+    )
+    let mer = m.toMermaid()
+    let dot = m.toDot()
+    check:
+      '\r' notin mer
+      "A<br>1" in mer
+      "B<br>2" in mer
+      "Go<br>Now" in mer
+      '\r' notin dot
+      "A\\n1" in dot
+      "B\\r2" in dot
+
+  test "FsmCoverage rowHash distinguishes trigger ordinal 0 on arrows targeting state 0 (L35A3-01)":
+    type
+      CovS = enum cs0, cs1
+      CovT = enum ct0, ct1
+      CovM = FsmMachine[CovS, CovT, FsmNoGuard, FsmNoEffect]
+      CovCtx = object
+    let m1 = CovM.build(initial = cs0):
+      cs0 -- ct0 --> cs1
+      cs1 -- ct1 --> cs0
+    let m2 = CovM.build(initial = cs0):
+      cs0 -- ct0 --> cs1
+      cs1 -- {ct0, ct1} --> cs0
+    var c1 = initCoverage(m1)
+    let c2 = initCoverage(m2)
+    var st = cs1
+    let fired = m2.step(CovCtx(), st, ct0)
+    expect AssertionDefect:
+      c1.record(fired)
+    expect AssertionDefect:
+      c1.merge(c2)
+    expect AssertionDefect:
+      discard c1.missed(m2)
+    expect AssertionDefect:
+      discard c1.report(m2)

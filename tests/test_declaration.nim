@@ -1,6 +1,6 @@
 ## Tests for fixed and parameterized `machine` blocks.
 
-import std/unittest
+import std/[sequtils, strformat, sugar, unittest]
 import fefsm
 import ./private_machines
 
@@ -237,18 +237,200 @@ machine setExprAndOneof(flag: bool):
 func pickNamedFx[E: enum](Mark: E): set[E] =
   {Mark}
 
-machine chainedSlash(flag: bool):
-  initial Idle / Mark / Open
+machine dynamicEffects(flag: bool):
+  initial Idle / {Mark, Open}
   final Done
   effects Mark, Open
   group work = {Busy}
-  work.entry / Mark / Open
-  work.exit / Open / Mark
-  Busy.entry / Mark / Open
-  Busy.exit / Open / Mark
+  work.entry / {Mark, Open}
+  work.exit / {Open, Mark}
+  Busy.entry / {Mark, Open}
+  Busy.exit / {Open, Mark}
   Idle -- Go / (if flag: {Mark} else: {Open}) --> Busy
   Busy -- Finish / pickNamedFx(Mark = Open) --> Done
   triggers Idle, Go
+  triggers Busy, Finish
+
+machine signaller(loud: bool):
+  initial Idle
+  final Done
+  effects Beep, Blink
+  let signal = if loud: Beep else: Blink
+  Idle -- Go / (if loud: Beep else: Blink) --> Busy
+  Busy -- Ping / signal
+  Busy -- Finish / {Blink, signal} --> Done
+  triggers Idle, Go
+  triggers Busy, {Ping, Finish}
+
+type Vault {.used.} = object
+
+machine computedNames(loud: bool):
+  initial Idle
+  final Done
+  states Vault, Hall
+  effects Mark, Open
+  let flip = proc(Idle: bool): bool {.noSideEffect.} = not Idle
+  Idle -- Go --> Vault
+  Vault -- Pass --> Hall
+  for st in [Vault, Hall]:
+    st -- Finish / (if st == Vault: {Mark} else: {Open}) --> Done
+  if flip(loud):
+    Idle -- Skip --> Done
+  else:
+    Idle -- Skip --> Hall
+  triggers Idle, {Go, Skip}
+  triggers Vault, {Pass, Finish}
+  triggers Hall, Finish
+
+machine nestedRoutine(tries: int):
+  initial Idle
+  final Done
+  effects Mark
+  func mayRetry(n: int): bool =
+    const most = 3
+    n < most
+  func flip(Idle: bool): bool = not Idle
+  func atLeastZero(n: int): int =
+    if n < 0:
+      return # Ends only this nested routine (L8B-01).
+    n
+  let doubled = proc(n: int): int {.noSideEffect.} =
+    let Mark = n + 1
+    Mark * 2
+  for i in 0 .. 1:
+    if i == 0:
+      break # Breaks only this loop (L8B-01).
+  Idle -- Go / Mark --> Done
+  if mayRetry(atLeastZero(tries)) and flip(false) and doubled(1) == 4:
+    Idle -- Skip --> Done
+    triggers Idle, {Go, Skip}
+  else:
+    triggers Idle, Go
+
+# Locals shadowing top-level aliases and groups (L13B-01).
+machine hiddenAliases(wide: bool):
+  initial Idle
+  final Done
+  states Wait, Run
+  effects Mark
+  group active = {Wait, Run}
+  const stops = {Halt}
+
+  Idle -- Go --> Wait
+  Wait -- Go --> Run
+  Run -- Go --> Done
+  if wide:
+    for active in [Wait]: # One state shadowing group `active`.
+      {active, Run} -- stops --> Done
+    for stops in [Idle]: # One state shadowing trigger alias `stops`.
+      stops -- Skip --> Done
+    block:
+      const active = {Wait} # Set shadowing group `active`.
+      {active, Run}.entry / {Mark}
+    block:
+      let active = {Go, Halt} # Trigger set shadowing group `active`.
+      triggers Wait, active
+  else:
+    active -- stops --> Idle
+    Idle -- Skip --> Wait
+    triggers Wait, {Go, Halt}
+
+  triggers Idle, {Go, Skip}
+  triggers Run, {Go, Halt}
+
+# Condition-bound locals and pragma-block locals stay locals, not phantom states (L14B-01).
+machine conditionLocals(fast: bool):
+  initial Idle
+  final Done
+  states Quick, Slow
+  if (let first = (if fast: Quick else: Slow); first != Idle):
+    {.cast(noSideEffect).}:
+      let via = first
+    Idle -- Go --> via
+    via -- Stop --> Done
+    triggers via, Stop
+  triggers Idle, Go
+
+type Depot = object
+  slots: int
+
+# An object constructor keeps its type even when a state has the same name (L14B-02).
+machine stocked(count: int):
+  initial Idle
+  final Done
+  let depot = Depot(slots: count)
+  Idle -- Go --> Depot
+  Depot -- Leave --> Done
+  if depot.slots > 1:
+    Depot -- Again --> Depot
+    triggers Depot, {Leave, Again}
+  else:
+    triggers Depot, Leave
+  triggers Idle, Go
+
+# A local bound in a condition below `.` stays a local, not a state (L15B-01).
+machine dottedCondition(tries: int):
+  initial Idle
+  final Done
+  states Quick, Slow
+  if (let first = (if tries > 1: Slow else: Quick); first).ord > 0:
+    Idle -- Go --> first
+    first -- Stop --> Done
+    triggers first, Stop
+  triggers Idle, Go
+
+# A local bound in the header of a `for` or left operand of `and` stays a local (L26B-01).
+machine loopHeader(fast: bool):
+  initial Idle
+  final Done
+  states Quick, Slow
+  if (let Quick = 1; Quick > 0) and Quick < 2:
+    discard
+  for source in (let next = (if fast: Quick else: Slow); [Idle]):
+    source -- Go --> next
+    next -- Stop --> Done
+    triggers next, Stop
+  triggers Idle, Go
+
+# A template with no parameter and a local of a `(;)` expression are names of the
+# block for the lines after them, and no states of the machine (L27B-01).
+machine statementLocals(fast: bool):
+  initial Idle
+  final Done
+  states Quick, Slow
+  let
+    label = (let first = (if fast: Quick else: Slow); $first)
+    sameFirst = first
+  doAssert label.len > 0 and sameFirst == first
+  template second: untyped = (if fast: Slow else: Quick)
+  Idle -- Go --> first
+  first -- Next --> second
+  second -- Stop --> Done
+  triggers Idle, Go
+  triggers first, Next
+  triggers second, Stop
+
+# A top-level pragma block is not control flow; its group, aliases, and ambient hoist (L15B-02).
+machine pragmaLevel(direct: bool):
+  initial Idle
+  effects Mark
+  {.cast(noSideEffect).}:
+    let skips = direct
+    ambient Reset
+    const
+      both = {Idle, Busy}
+      ends = {Done}
+    group work = {Busy}
+  final ends
+  work.entry / {Mark}
+  Idle -- Go --> Busy
+  if skips:
+    Idle -- Skip --> Done
+    triggers Idle, {Go, Skip}
+  else:
+    triggers Idle, Go
+  Busy -- Finish --> Done
+  both -- Reset --> Done
   triggers Busy, Finish
 
 machine perStateAmbientFixed:
@@ -320,6 +502,30 @@ machine shadowAmbientLine(overrideIdle: bool):
     Idle -- {A, B} --> Done
   triggers Idle, Go
   triggers Busy, Finish
+
+# The type parameters of a nested routine, `=>` lambda parameters, local types,
+# and `except ... as` bindings hide machine names (L18B-03).
+machine genericHelper(wide: bool):
+  initial Idle
+  final Done
+  states Wide
+  func pick[Wide](yes: bool, first, second: Wide): Wide =
+    if yes: first else: second
+  let rest = [Wide, Done].filter(Wide => Wide != Done)
+  doAssert rest.len == 1
+  if true:
+    type Wide = tuple[a: int]
+    doAssert default(Wide).a == 0
+  try:
+    discard
+  except ValueError as Wide:
+    doAssert Wide.msg.len == 0
+  let target = pick(wide, Wide, Done)
+  Idle -- Go --> target
+  triggers Idle, Go
+  if wide:
+    Wide -- Go --> Done
+    triggers Wide, Go
 
 # The letter case of a directive head does not matter. Each `Group` below
 # must put its name in scope, also inside control flow and inside `when`.
@@ -451,20 +657,28 @@ suite "FsmMachine declaration macro":
         m.exclusives.len == 1
         m.exhaustives.len == 1
 
-  test "chained `/` works on initial, state/group entry & exit, and parameterized dynamic effect expressions":
-    let mTrue = chainedSlash(true)
-    let mFalse = chainedSlash(false)
+  test "dynamic effect expressions and computed single effects work in parameterized machines (A03-01)":
+    let mTrue = dynamicEffects(true)
+    let mFalse = dynamicEffects(false)
     check:
       mTrue.verify().len == 0
       mFalse.verify().len == 0
-      mTrue.startEffects == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.groups[0].entries == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.groups[0].exits == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.entryEffects(ChainedSlashState.Busy) == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.exitEffects(ChainedSlashState.Busy) == {ChainedSlashEffect.Mark, ChainedSlashEffect.Open}
-      mTrue.transitions(ChainedSlashState.Idle)[0].effects == {ChainedSlashEffect.Mark}
-      mFalse.transitions(ChainedSlashState.Idle)[0].effects == {ChainedSlashEffect.Open}
-      mTrue.transitions(ChainedSlashState.Busy)[0].effects == {ChainedSlashEffect.Open}
+      mTrue.startEffects == {DynamicEffectsEffect.Mark, DynamicEffectsEffect.Open}
+      mTrue.groups[0].entries == {DynamicEffectsEffect.Mark, DynamicEffectsEffect.Open}
+      mTrue.groups[0].exits == {DynamicEffectsEffect.Mark, DynamicEffectsEffect.Open}
+      mTrue.entryEffects(DynamicEffectsState.Busy) == {DynamicEffectsEffect.Mark, DynamicEffectsEffect.Open}
+      mTrue.exitEffects(DynamicEffectsState.Busy) == {DynamicEffectsEffect.Mark, DynamicEffectsEffect.Open}
+      mTrue.transitions(DynamicEffectsState.Idle)[0].effects == {DynamicEffectsEffect.Mark}
+      mFalse.transitions(DynamicEffectsState.Idle)[0].effects == {DynamicEffectsEffect.Open}
+      mTrue.transitions(DynamicEffectsState.Busy)[0].effects == {DynamicEffectsEffect.Open}
+    for loud in [false, true]:
+      let m = signaller(loud)
+      let signal = if loud: SignallerEffect.Beep else: SignallerEffect.Blink
+      check:
+        m.verify().len == 0
+        m.transitions(SignallerState.Idle)[0].effects == {signal}
+        m.transitions(SignallerState.Busy)[0].effects == {signal}
+        m.transitions(SignallerState.Busy)[1].effects == {signal, SignallerEffect.Blink}
 
   test "machine supports per-state ambient overrides and sequential let/const shadowing":
     # Regression 1: `machine` previously accepted only machine-wide `ambient` despite
@@ -604,3 +818,434 @@ suite "FsmMachine declaration macro":
     check:
       PrivateMachine is FsmMachine[PrivateState, PrivateTrigger, FsmNoGuard, FsmNoEffect]
       private.initial == PrivateState.Off
+
+  test "computed effect qualifies states and lambda parameters shadow machine names (L6B-02)":
+    for loud in [false, true]:
+      let m = computedNames(loud)
+      check:
+        m.verify().len == 0
+        m.transitions(ComputedNamesState.Vault)[1].effects == {ComputedNamesEffect.Mark}
+        m.transitions(ComputedNamesState.Hall)[0].effects == {ComputedNamesEffect.Open}
+        m.transitions(ComputedNamesState.Idle)[1].target ==
+          (if loud: ComputedNamesState.Hall else: ComputedNamesState.Done)
+
+  test "nested routines inside parameterized machines keep their own local scope (L7B-02)":
+    for (tries, rows) in [(1, 2), (5, 1)]:
+      let m = nestedRoutine(tries)
+      check:
+        m.verify().len == 0
+        m.transitions(NestedRoutineState.Idle).len == rows
+        m.transitions(NestedRoutineState.Idle)[0].effects == {NestedRoutineEffect.Mark}
+
+  test "a local hiding a top-level alias works in set literals, arrows, and triggers (L13B-01)":
+    type St = HiddenAliasesState
+    for wide in [false, true]:
+      let m = hiddenAliases(wide)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[1].target == (if wide: St.Done else: St.Wait)
+        m.transitions(St.Wait)[1].target == (if wide: St.Done else: St.Idle)
+        m.transitions(St.Run)[1].target == (if wide: St.Done else: St.Idle)
+        (HiddenAliasesEffect.Mark in m.entryEffects(St.Run)) == wide
+
+  test "a local bound in an `if` condition or pragma block is no state of the machine (L14B-01)":
+    type St = ConditionLocalsState
+    check St.high.ord == 3 # Idle, Quick, Slow, Done.
+    for fast in [false, true]:
+      let m = conditionLocals(fast)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[0].target == (if fast: St.Quick else: St.Slow)
+
+  test "an object constructor keeps its type when a state has the same name (L14B-02)":
+    for count in [1, 2]:
+      let m = stocked(count)
+      check:
+        m.verify().len == 0
+        m.transitions(StockedState.Idle)[0].target == StockedState.Depot
+        m.transitions(StockedState.Depot).len == count
+
+  test "a local bound in a condition below `.` is no state of the machine (L15B-01)":
+    type St = DottedConditionState
+    check St.high.ord == 3 # Idle, Quick, Slow, Done.
+    for tries in [1, 2]:
+      let m = dottedCondition(tries)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[0].target == (if tries > 1: St.Slow else: St.Quick)
+
+  test "a pragma block at top level keeps its group, aliases, and ambient line (L15B-02)":
+    type St = PragmaLevelState
+    for direct in [false, true]:
+      let m = pragmaLevel(direct)
+      check:
+        m.verify().len == 0
+        m.final == {St.Done}
+        m.ambient == {PragmaLevelTrigger.Reset}
+        m.groups.len == 1 and m.groups[0].name == "work"
+        m.groups[0].states == {St.Busy}
+        m.groups[0].entries == {PragmaLevelEffect.Mark}
+        m.transitions(St.Idle).len == (if direct: 3 else: 2)
+
+  test "generic type params, `=>` lambdas, local types, and `except as` hide machine names (L18B-03)":
+    type St = GenericHelperState
+    for wide in [false, true]:
+      let m = genericHelper(wide)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[0].target == (if wide: St.Wide else: St.Done)
+
+  test "a local bound in a `for` header or left `and` operand is no state of the machine (L26B-01)":
+    type St = LoopHeaderState
+    check St.high.ord == 3 # Idle, Quick, Slow, Done.
+    for fast in [false, true]:
+      let m = loopHeader(fast)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[0].target == (if fast: St.Quick else: St.Slow)
+
+  test "a nested template and a local of a `(;)` statement are no states of the machine (L27B-01)":
+    type St = StatementLocalsState
+    check St.high.ord == 3 # Idle, Quick, Slow, Done.
+    for fast in [false, true]:
+      let m = statementLocals(fast)
+      check:
+        m.verify().len == 0
+        m.transitions(St.Idle)[0].target == (if fast: St.Quick else: St.Slow)
+        m.transitions(St.Quick)[0].target == (if fast: St.Slow else: St.Done)
+
+  test "single-line control-flow directives, local ambient target, OneOf, and advanced expressions (L33B1)":
+    func pick[X](s: enum, v: X): X = v
+    func getHandler[S](s: S): proc(x: int): int {.noSideEffect.} =
+      proc(x: int): int {.noSideEffect.} = ord(s) + x
+    func pair(a, b: int): int = a + b
+    func f1(x: int): int = x + 1
+    func f2(x: int): int = x + 2
+
+    machine private adv(flag: bool):
+      initial A
+      states B
+      final Done
+      guards G1, G2
+      effects Ping
+      OneOf G1, G2
+      {.cast(noSideEffect).}:
+        const allActive = {A, B}
+      {.cast(noSideEffect).}: triggers A, Go
+      triggers B, Back
+      if flag: triggers B, Back, Extra
+      let s = B
+      ambient A, Cancel
+      ambient s, Cancel
+      let e = Ping
+      if (let a = (let Go = 1; Go); a > 0):
+        let y = Go + 1
+        discard y
+      if (
+        when true:
+          let Go = 1
+        Go > 0
+      ):
+        let z = Go + 1
+        discard z
+      func helper(): int =
+        const (Go, Back) = (1, 2)
+        const (sa, sb) = (A, B)
+        Go + Back + ord(sa) + ord(sb)
+      let _ = helper()
+      let _ = A.pick[:int](1) + getHandler(A)(1) + (if flag: f1 else: f2)(1)
+      let handlers = [A: f1, B: f2, Done: f1]
+      let _ = handlers[A](1)
+      block:
+        let _ = ((let Go = 1; Go) == Go)
+        let _ = pair((let Back = 2; Back), Back)
+      A -- Go[G1] / (e) --> B
+      A -- Go[G2] / (block: (let e2 = Ping; {e2})) --> B
+      B -- Back / (e) --> Done
+      if flag:
+        B -- Extra --> Done
+      {allActive} -- Cancel --> Done
+
+    for flag in [false, true]:
+      let m = adv(flag)
+      check:
+        m.verify().len == 0
+        m.exclusives.len == 1 and m.exhaustives.len == 1
+        (AdvTrigger.Extra in m.triggers(AdvState.B)) == flag
+        AdvTrigger.Cancel in m.ambientOf(AdvState.B)
+
+  test "parameterized expression hygiene, alias expansion, dynamic startEffects, empty sets, and non-value positions (L34B1-01..09)":
+    proc useInt(x: int) =
+      discard
+    proc final(x: int): int =
+      x
+    func `--`(a, b: int): int =
+      a - b
+    type CustomErr = object of CatchableError
+
+    machine private lex(extra: bool, s: bool):
+      states B
+      final Done
+      effects Ping, Pong
+      const myTrigs = {Go, Stop}
+      let Go = true
+      discard Go
+      triggers A, myTrigs
+      triggers B, Stop
+      let extra = not extra
+      let hasBonus = extra
+      initial A / (if hasBonus: {Ping} else: {})
+      useInt(
+        block:
+          const k = 2
+          k
+      )
+      discard final 1
+      let arr = [10, 20]
+      let _ = 5 -- arr[0]
+      let s = B
+      ambient s, Cancel
+      func pick(b: bool): LexEffect =
+        if b: Ping else: Pong
+      func isCustom(e: ref Exception): bool =
+        e of CustomErr
+      func helper(): int =
+        result = 42
+      let _ = isCustom(nil)
+      let _ = helper()
+      when defined(release):
+        discard
+      if true:
+        const (src, dst) = (A, B)
+        const srcUsed {.used.} = A
+        src -- (myTrigs - {Stop}) / {Ping, pick(hasBonus)} --> dst
+      A -- Stop / ({}) --> B
+      {}.entry / {Ping}
+      ({}).exit / {Pong}
+      B -- Stop --> Done
+      B -- Cancel --> Done
+
+    let mTrue = lex(extra = true, s = false)
+    let mFalse = lex(extra = false, s = true)
+    check:
+      mTrue.verify().len == 0
+      mFalse.verify().len == 0
+      mTrue.startEffects == {} # shadowed `let extra = not extra` evaluated `false`
+      mFalse.startEffects == {LexEffect.Ping}
+      LexTrigger.Go in mTrue.triggers(LexState.A)
+      LexTrigger.Cancel in mTrue.ambientOf(LexState.B)
+
+    # Empty trigger sets with guards/effects in `machine unchecked`.
+    machine private unchecked emptyTrig(flag: bool):
+      initial A
+      states B
+      effects Ping
+      guards Ready
+      triggers A, Go
+      triggers B, Go
+      A -- {} / {Ping} --> B
+      A -- {}[Ready] --> B
+      A -- Go --> B
+      B -- Go --> A
+
+    let em = emptyTrig(true)
+    check em.transitions(EmptyTrigState.A).len == 3
+
+    # Nested value-returning proc with state literally named `result` and `defined(release)`.
+    machine private resMach(flag: bool):
+      initial Idle
+      states result
+      triggers Idle, release
+      triggers result, Done
+      func calc(): int =
+        result = 7
+      func calcAuto(): auto =
+        result = 9
+      var chk = calc() + calcAuto()
+      when defined(release):
+        inc chk
+      discard chk
+      Idle -- release --> result
+      result -- Done --> Idle
+
+    check resMach(true).verify().len == 0
+
+  test "backticked idents, pragmas, callStrLit, ambient collisions, intersections, when-groups, paren locals, sugar result, and objConstr scoping (L35B1-01..07, 10, 12)":
+    type
+      BoxCounter = object
+        val: int
+      TwoFields = object
+        a, b: int
+    proc `done=`(c: var BoxCounter, v: int) =
+      c.val = v
+    proc merge(a, b: int): int =
+      a + b
+
+    # L35B1-01, 02, 03, 10, 12
+    machine private syntaxEdge(flag: bool):
+      initial off
+      states on, done, merge, fmt, result
+      triggers off, go
+      triggers on, go
+      triggers done, go
+      triggers merge, go
+      triggers fmt, go
+      triggers result, go
+
+      {.push warnings: off.}
+      let unusedFlag = flag
+      {.pop.}
+      var bc = BoxCounter()
+      `done=`(bc, 1)
+      let n = `merge`(1, 2)
+      block:
+        let `done` = 1
+        let y = `done` + done
+        discard y
+      let label = fmt"flag={flag}"
+      let fn = (x: int) -> int => (result = x + 1)
+      let fnAuto = (x: int) -> auto => (result = x + 2)
+      block:
+        let p = TwoFields(a: (let off = 1; off), b: off)
+        var arr = [0, 0]
+        arr[(let on = 0; on)] = on
+        discard (p, arr)
+      discard (bc, n, label, fn(1), fnAuto(1))
+      off -- go --> on
+      on -- go --> done
+      done -- go --> merge
+      merge -- go --> fmt
+      fmt -- go --> result
+      result -- go --> off
+
+    check syntaxEdge(true).verify().len == 0
+
+    # L35B1-04: per-state `ambient Stop, Reset` matching machine-wide `ambient Stop, Reset`
+    machine private ambDup(flag: bool):
+      initial Idle
+      states Busy
+      triggers Idle, Go
+      triggers Busy, Go
+      ambient Stop, Reset
+      Idle -- Go --> Busy
+      Idle -- Stop --> Idle
+      Idle -- Reset --> Idle
+      Busy -- Go --> Idle
+      Busy -- Reset --> Busy
+      let Stop = Busy
+      ambient Stop, Reset
+
+    let am = ambDup(true)
+    check:
+      am.verify().len == 0
+      am.ambientOf(AmbDupState.Busy) == {AmbDupTrigger.Reset}
+
+    # L35B1-05: intersection alias in `ambient common, Stop`
+    machine private ambInter:
+      initial Idle
+      states A, B
+      triggers Idle, Go
+      triggers A, Go
+      triggers B, Go
+      const s1 = {Idle, A}
+      const s2 = {A, B}
+      const common = s1 * s2
+      ambient common, Stop
+      Idle -- Go --> A
+      A -- Go --> B
+      A -- Stop --> Idle
+      B -- Go --> Idle
+
+    check:
+      ambInter.verify().len == 0
+      ambInter.ambientOf(AmbInterState.A) == {AmbInterTrigger.Stop}
+
+    # L35B1-06 & L35B1-07: when-declared group in top-level `ambient g, Stop` + paren locals in sets
+    machine private whenAmbParen(flag: bool):
+      states A, B
+      triggers Idle, Go
+      triggers B, Go
+      effects Ping
+      when true:
+        group g = {A}
+      ambient g, Stop
+      let s = A
+      let e = Ping
+      let t = Go
+      triggers A, {(t)}
+      initial Idle / {(e)}
+      {(s), B} -- Go / {(e)} --> Idle
+      A -- Stop --> B
+      Idle -- Go --> A
+
+    let wm = whenAmbParen(true)
+    check:
+      wm.verify().len == 0
+      wm.startEffects == {WhenAmbParenEffect.Ping}
+      WhenAmbParenTrigger.Stop in wm.ambientOf(WhenAmbParenState.A)
+
+  test "parameterized local set/single lifting, top-level var triggers, FsmNoEffect start guard, and state-typed ambient param (L36B1-01..04)":
+    # L36B1-01 & L36B1-02
+    machine private setLift(flag: bool):
+      initial A
+      states B, C
+      effects Ping
+      const all = {A, B, C}
+      let subset = {A, B}
+      let tSingle = Go
+      let sSingle = A
+      if flag:
+        group gSingle = sSingle
+        group gMix = {subset, C}
+      var cur = A
+      triggers cur, {tSingle, Hop}
+      cur = B
+      triggers cur, {Go, Hop}
+      triggers C, {tSingle, Hop}
+      {subset, C} -- Go / {Ping} --> B
+      let skip = B
+      (all - skip) -- Hop --> C
+      B -- Hop --> A
+    let sl = setLift(true)
+    check:
+      sl.verify().len == 0
+      sl.groups.len == 2
+
+    # L36B1-03: parameterized initial startEffects enforces FsmNoEffect guard
+    machine private unchecked badNoFx(flag: bool):
+      initial Idle / (if flag: {FsmNoEffect.noEffect} else: {})
+      final Done
+      Idle -- Go --> Done
+      triggers Idle, Go
+    check badNoFx(false).verify().len == 0
+    expect AssertionDefect:
+      discard badNoFx(true)
+
+    # L36B1-04: state-typed parameter in top-level per-state `ambient`
+    machine private ambParam(target: AmbParamState, extra: set[AmbParamTrigger]):
+      initial Idle
+      states Active
+      ambient target, extra
+      Idle -- Go --> Active
+      Active -- Go --> Idle
+      Active -- Stop --> Idle
+      triggers Idle, Go
+      triggers Active, {Go, Stop}
+    let ap = ambParam(AmbParamState.Active, {AmbParamTrigger.Stop})
+    check:
+      ap.verify().len == 0
+      ap.ambientOf(AmbParamState.Active) == {AmbParamTrigger.Stop}
+
+    machine private ambParamLit(target: AmbParamLitState):
+      initial Idle
+      states Active
+      ambient target, Stop
+      Idle -- Go --> Active
+      Active -- Go --> Idle
+      Active -- Stop --> Idle
+      triggers Idle, Go
+      triggers Active, Go
+    let apl = ambParamLit(AmbParamLitState.Active)
+    check:
+      apl.verify().len == 0
+      apl.ambientOf(AmbParamLitState.Active) == {AmbParamLitTrigger.Stop}

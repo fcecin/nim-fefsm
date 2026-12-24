@@ -72,6 +72,63 @@ suite "README":
       "nim" in langs
       "" in langs
       "mermaid" in langs
+      # Regression (A05-02, R03-01, C02-05): accurate `full = false` and shared-machine constructor advice.
+      "for the arrows alone" notin readme
+      "without `initial`, `final`, or trigger contracts" notin readme
+      "omits `initial`, `final`, and trigger contracts" notin readme
+      "and pass it to `newFsmDriver`" notin readme
+      # Regression (L3A-02, L3C-02, L3C-03): exact equivalence, view-clash, and alloc wording.
+      "a `view` that merges two names" notin readme
+      "true when the two machines accept identical triggers" notin readme
+      "true when the two machines have equivalent guard constraints" in readme
+      readme.count("must branch on an `exhaustive` or `oneOf` clause") == 2
+
+  test "the README and the site count steps and not events in unhandledEvents (L6C-01)":
+    let page = readFile(root / "docs" / "src" / "index.html")
+    check:
+      "Every event that fires no transition increments" notin readme
+      "Every step that fires no transition increments `unhandledEvents`" in readme
+      "Events that fire no transition" notin page
+      "Steps that fire no transition" in page
+
+  test "the README and the site say that equivalence compares finality (L9C-01)":
+    let page = readFile(root / "docs" / "src" / "index.html")
+    check:
+      "equivalent guard constraints, agree on which states are final, accept identical triggers" in readme
+      "compares guard constraints, finality, accepted trigger unions" in page
+
+  test "no document calls outcomes, reachable and path total (L18C-01)":
+    let page = readFile(root / "docs" / "src" / "index.html")
+    let source = readFile(root / "fefsm" / "fsm_verification.nim")
+    check:
+      "`verified`, `outcomes`, `reachable`, `path`)" notin readme
+      "<code>outcomes</code>, <code>path</code>, <code>reachable</code>)" notin page
+      "Unlike `verify`, this is not total" in source
+
+  test "the README and the site give the numbers of suites and examples that the tasks run (L23C-01)":
+    var suites = 0
+    for kind, path in walkDir(root / "tests"):
+      let (_, name, ext) = path.splitFile()
+      # The same files as the task `test` of `fefsm.nimble`.
+      if kind == pcFile and ext == ".nim" and name.startsWith("test_"):
+        inc suites
+    let page = readFile(root / "docs" / "src" / "index.html")
+    check:
+      ("run all " & $suites & " unit, ") in readme
+      ("All " & $suites & " unit, ") in page
+      ("run all " & $names().len & " examples") in readme
+      ("all " & $names().len & " standalone examples") in page
+
+  test "no document tells the owner to `restore` a driver that a livelock paused (L3B-03)":
+    for file in [
+      "README.md", "CHANGELOG.md", "ARCHITECTURE.md", "fefsm/fsm_driver.nim",
+      "fefsm/private/scheduler.nim", "docs/src/index.html",
+    ]:
+      checkpoint(file)
+      let text = readFile(root / file).multiReplace(
+        ("`", ""), ("<code>", ""), ("</code>", "")
+      )
+      check "resume, restore, or close" notin text
 
   test "each nim block is a part of an example":
     let sources = examples()
@@ -139,3 +196,9 @@ suite "README":
       not source.holdsLines("coins and 2 alarms")
       not source.holdsLines("Open")
       not source.holdsLines("")
+
+  test "the README tells in which hooks start and resume run at once (L29C-01)":
+    check:
+      "In a `cascade` closure or a hook, `start` and `resume` only queue" notin readme
+      "in a hook that a running cascade calls, `start` and `resume` only queue" in readme
+      "there each `start` and `resume` runs at once" in readme

@@ -4,6 +4,7 @@
 
 import std/[sequtils, strutils, unittest]
 import fefsm, fefsm/fsm_composition
+import fefsm/private/layout
 import ./circuits
 
 type
@@ -24,6 +25,72 @@ type
   Server = FsmMachine[SState, STrig, SGuard, SFx]
 
 suite "Composition":
+  test "a deep cascade does not copy its failed rows into each step (L29A-01)":
+    const (gates, steps, guards) = (60, 440, 16)
+    # One row for each pair of guards. It needs all guards but these two, so it can
+    # fire when no earlier row did. The last row has no guard and sends `Out`.
+    var gate = FsmModel(
+      states: @["Idle"],
+      triggers: @["In"],
+      guards: (0 ..< guards).toSeq().mapIt("R" & $it),
+      effects: @["Out"],
+      initial: 0,
+      transitions: @[newSeq[FsmModelTransition]()],
+      entries: @[newSeq[int]()],
+      exits: @[newSeq[int]()],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    for a in 0 ..< guards:
+      for b in a + 1 ..< guards:
+        gate.transitions[0].add(
+          FsmModelTransition(
+            triggers: toBits([0]),
+            guards: (0 ..< guards).toSeq().filterIt(it != a and it != b),
+            target: 0,
+          )
+        )
+    gate.transitions[0].add(
+      FsmModelTransition(triggers: toBits([0]), target: 0, effects: @[0])
+    )
+
+    var walk = FsmModel(
+      states: (0 ..< steps).toSeq().mapIt("S" & $it),
+      triggers: @["Next"],
+      effects: @["Step"],
+      initial: 0,
+    )
+    walk.transitions.setLen(steps)
+    walk.entries.setLen(steps)
+    walk.exits.setLen(steps)
+    walk.stateTriggers.setLen(steps)
+    walk.ambient.setLen(steps)
+    for s in 0 ..< steps:
+      walk.stateTriggers[s] = toBits([0])
+      walk.declared.incl(s)
+      walk.transitions[s].add(
+        if s < steps - 1:
+          FsmModelTransition(triggers: toBits([0]), target: s + 1, effects: @[0])
+        else:
+          FsmModelTransition(triggers: toBits([0]), target: s)
+      )
+
+    var net = initCircuit()
+    for i in 0 ..< gates:
+      net.addPart("g" & $i, gate)
+      net.wires.add(FsmWire(fromPart: i, effect: 0, toPart: i + 1, trigger: 0))
+    net.addPart("walk", walk)
+    net.wires.add(FsmWire(fromPart: gates, effect: 0, toPart: gates, trigger: 0))
+    check checkCircuit(net).len == 0
+
+    let peak = getMaxMem()
+    let p = compose(net)
+    check:
+      p.findings.len == 0
+      p.partStates.len == 2
+      getMaxMem() - peak < 100_000_000
+
   test "basic client-server request/reply cascade produces clean product":
     let client = Client.build(initial = CIdle, final = {CDone}):
       CIdle -- CGo / {CAsk} --> CWait
@@ -39,9 +106,7 @@ suite "Composition":
 
     let p = compose(net)
     check:
-      p.findings.len == 0
-      p.traps().len == 0
-      p.deadEnds().len == 0
+      p.verify().ok
       p.finals.len == 1
       "(CIdle, SIdle) -- c.CGo / {c.CAsk} --> (CWait, SBusy)" in $p
       "(CWait, SBusy) -- s.SDone / {c.CLog, s.SAns} --> (CDone, SIdle)" in $p
@@ -178,8 +243,7 @@ suite "Composition":
     deadNet.wire(1, quietS, SAns, 0, stuckC, CReply)
     let dp = compose(deadNet)
     check:
-      dp.traps().len > 0
-      dp.deadEnds().len > 0
+      FsmFindingKind.Trap in dp.verify().model.mapIt(it.kind)
 
   test "start cascade advances parts before first external trigger":
     let startA = Client.build(initial = CIdle / {CAsk}, final = {CDone}):
@@ -390,7 +454,6 @@ suite "Composition":
     let outerModel = toModel(outerProd)
     check:
       outerProd.finals.len == 0
-      outerProd.traps().len == 1
       outerModel.expectFinal
       FsmFindingKind.Trap in verify(outerModel).mapIt(it.kind)
 
@@ -433,7 +496,7 @@ suite "Composition":
       uniqueNames.add(gn)
     check uniqueNames.len == outer.guardNames.len
 
-  test "deadEnds ignores ambient triggers and works on circuits without final parts while traps stays empty":
+  test "verify(product) catches DeadEnd ignoring ambient triggers on circuits without final parts":
     # Circuit with NO final parts; state 1 accepts only ambient trigger `CReset`, no local triggers!
     let noFinal = Client.build(initial = CIdle, ambient = {CReset}):
       CIdle -- CGo --> CWait
@@ -442,12 +505,12 @@ suite "Composition":
       triggers CIdle, CGo
       triggers CWait, {}
     let p = compose(FsmCircuit(names: @["c"], parts: @[toModel(noFinal)]))
+    let rep = p.verify()
     check:
       p.findings.len == 0
       p.finalParts.len == 0
-      p.traps().len == 0
-      p.deadEnds().len == 1
-      p.stateNames[p.deadEnds()[0]] == "(CWait)"
+      rep.model.mapIt(it.kind) == @[FsmFindingKind.DeadEnd]
+      "(CWait)" in $rep.model[0]
 
   test "compose rejects occurrences exceeding FsmMaxCascadeSteps cleanly":
     let simple = Client.build(initial = CIdle, final = {CDone}):
@@ -466,7 +529,7 @@ suite "Composition":
         FsmCircuit(names: @["c"], parts: @[toModel(simple)], occurrences: high(int))
       )
 
-  test "nested compose preserves inner atomic part provenance across toModel":
+  test "nested compose preserves laterGuards across toModel":
     let partA = Client.build(initial = CIdle, final = {CDone}):
       CIdle -- CGo --> CDone
       triggers CIdle, CGo
@@ -474,15 +537,16 @@ suite "Composition":
       SIdle -- SReq[SOk] --> SBusy
       SIdle -- SReq[!SOk] --> SBusy
       triggers SIdle, SReq
-    let flat = compose(FsmCircuit(names: @["a", "b"], parts: @[toModel(partA), toModel(partB)]))
-    let nested = compose(FsmCircuit(names: @["outer"], parts: @[toModel(flat)]))
+    let flat = compose(
+      FsmCircuit(names: @["a", "b"], parts: @[toModel(partA), toModel(partB)], occurrences: 2)
+    )
+    let nested = compose(FsmCircuit(names: @["outer"], parts: @[toModel(flat)], occurrences: 1))
     let flatM = toModel(flat)
     let nestedM = toModel(nested)
     check:
-      nestedM.triggerPart == flatM.triggerPart
-      nestedM.guardPart == flatM.guardPart
+      not flatM.laterGuards.isEmpty
+      nestedM.laterGuards == flatM.laterGuards
       nestedM.transitions[0].len == flatM.transitions[0].len
-      nestedM.transitions[0][0].partsStepped == flatM.transitions[0][0].partsStepped
 
   test "compose rejects parts with globally contradictory guard constraints":
     # Regression: compose previously only checked guard constraints during cascade step
@@ -654,6 +718,67 @@ flowchart LR
         inc refused
     check refused == 3
 
+  test "a circuit diagram gives no text that Mermaid reads as a `direction` statement (L22A-01)":
+    func readsDirection(text: string): bool =
+      const word = "direction"
+      let lower = text.toLowerAscii
+      for at in 0 .. lower.len - word.len:
+        if lower.continuesWith(word, at):
+          let rest = lower[at + word.len .. ^1]
+          let value = rest.strip(trailing = false)
+          if value.len < rest.len:
+            for way in ["lr", "rl", "tb", "bt", "td"]:
+              if value.startsWith(way):
+                return true
+      false
+
+    var light = toModel(Server.init(initial = SIdle))
+    light.effects[0] = "set direction TB"
+    light.triggers[0] = "direction TD"
+    var net = circuitOf(["direction LR", "bidirectional"], [light, light])
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 1, trigger: 0))
+    let mmd = net.toMermaid()
+    check:
+      not readsDirection(mmd)
+      "  p0[\"directio#110; LR\"]" in mmd
+      "  p1[\"bidirectional\"]" in mmd
+      "  p0 -- \"set directio#110; TB -> directio#110; TD\" --> p1" in mmd
+
+  test "the effects of the product transitions count toward maxTransitions (L23A-01)":
+    let clock = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let thermostat = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SBusy
+      SIdle -- SReq[!SOk] --> SIdle
+      SBusy -- SReq[SOk] --> SBusy
+      SBusy -- SReq[!SOk] --> SIdle
+    let choir = FsmModel(
+      states: @["Idle"],
+      triggers: @["Sing"],
+      effects: (0 ..< 320).toSeq().mapIt("Note" & $it),
+      initial: 0,
+      transitions: @[
+        @[FsmModelTransition(triggers: toBits([0]), target: 0, effects: (0 ..< 320).toSeq())]
+      ],
+      entries: @[newSeq[int]()],
+      exits: @[newSeq[int]()],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    var net = initCircuit()
+    net.addPart("clock", clock)
+    net.addPart("choir", choir)
+    net.wires.add(FsmWire(fromPart: 0, effect: ord(CAsk), toPart: 1, trigger: 0))
+    for i in 1 .. 4:
+      net.addPart("t" & $i, thermostat)
+      net.addWire("clock", clock, CAsk, "t" & $i, thermostat, SReq)
+
+    net.maxTransitions = 2_816
+    check compose(net).findings.len == 0
+    net.maxTransitions = 2_815
+    check compose(net).findings.kinds == @[FsmCompositionKind.TooManyBranches]
+
   test "a typed wire refuses an unknown part and a machine of another part":
     let client = Client.build(initial = CIdle, final = {CDone}):
       CIdle -- CGo / {CAsk} --> CDone
@@ -805,7 +930,142 @@ flowchart LR
     let net = pair(client, server)
     check net.wires.len == 1 and compose(net).problems == 0
 
-  test "verify(product) has the guard limit of verify, and guardLimitProblem finds it first":
+  test "finding texts of one compose share the FsmMaxReportHops budget (L4A-01)":
+    const N = 2_000
+    var ring = FsmModel(
+      states: (0 ..< N).toSeq().mapIt("S" & $it), triggers: @["Next", "Poke"], initial: 0
+    )
+    ring.transitions.setLen(N)
+    ring.entries.setLen(N)
+    ring.exits.setLen(N)
+    ring.stateTriggers.setLen(N)
+    ring.ambient.setLen(N)
+    var trig0: FsmBits
+    trig0.incl(0)
+    for s in 0 ..< N:
+      ring.stateTriggers[s] = trig0
+      ring.declared.incl(s)
+      ring.transitions[s].add(
+        FsmModelTransition(triggers: trig0, target: (s + 1) mod N)
+      )
+    let src = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let p = compose(
+      FsmCircuit(
+        names: @["ring", "src"],
+        parts: @[ring, toModel(src)],
+        wires: @[FsmWire(fromPart: 1, effect: ord(CAsk), toPart: 0, trigger: 1)],
+      )
+    )
+    var steps, omitted = 0
+    for finding in p.findings:
+      let path = finding.text.split(". Path: ")[^1]
+      steps += path.count(" --> ")
+      if path == "omitted; report hop budget reached":
+        inc omitted
+    check:
+      p.findings.len == N
+      p.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+      p.findings[1].text.endsWith(". Path: (S0, CIdle) -- ring.Next --> (S1, CIdle)")
+      steps <= FsmMaxReportHops
+      omitted > 0
+
+  test "compose stops with TooManyBranches when the product exceeds maxTransitions (L5A-01)":
+    let clock = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let thermostat = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SBusy
+      SIdle -- SReq[!SOk] --> SIdle
+      SBusy -- SReq[SOk] --> SBusy
+      SBusy -- SReq[!SOk] --> SIdle
+    var net = initCircuit()
+    net.addPart("clock", clock)
+    for i in 1 .. 4:
+      net.addPart("t" & $i, thermostat)
+      net.addWire("clock", clock, CAsk, "t" & $i, thermostat, SReq)
+
+    let whole = compose(net)
+    var rows = 0
+    for list in toModel(whole).transitions:
+      rows += list.len
+    check:
+      whole.verify().ok
+      whole.partStates.len == 16
+      rows == 256
+
+    net.maxTransitions = 256
+    check compose(net).findings.len == 0
+    net.maxTransitions = 255
+    let cut = compose(net)
+    check:
+      cut.findings.mapIt(it.kind) == @[FsmCompositionKind.TooManyBranches]
+      "exceeded 255 transitions" in $cut.findings[0]
+      not cut.verify().ok
+    net.maxTransitions = -1
+    expect AssertionDefect:
+      discard compose(net)
+
+  test "a public import cannot forge FsmVerifiedCircuit via module symbol `circuit` (L6A-01)":
+    check:
+      not compiles(makeVerifiedCircuit(initCircuit()))
+      not compiles(circuit.makeVerifiedCircuit(initCircuit()))
+      not isVerified(FsmVerifiedCircuit())
+      compiles(circuitOf(FsmVerifiedCircuit()))
+      declared(checkCircuit) and declared(validateCircuit) and declared(partIndex)
+      declared(FsmMaxProductStates) and declared(FsmMaxProductTransitions)
+
+  test "compose counts branches that give no transition toward maxTransitions (L7A-01)":
+    let clock = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let thermostat = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SBusy
+      SIdle -- SReq[!SOk] --> SIdle
+      SBusy -- SReq[SOk] --> SBusy
+      SBusy -- SReq[!SOk] --> SIdle
+    let switched = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SBusy
+      SIdle -- SReq[!SOk] --> SIdle
+      SBusy -- SReq[SOk] --> SBusy
+      SBusy -- SReq[!SOk] --> SIdle
+      SIdle -- SDone --> SBusy
+      SBusy -- SDone --> SIdle
+    let looper = Server.build(initial = SIdle):
+      SIdle -- SReq / {SAns} --> SIdle
+
+    var looped = initCircuit()
+    looped.addPart("clock", clock)
+    for i in 1 .. 4:
+      looped.addPart("t" & $i, switched)
+      looped.addWire("clock", clock, CAsk, "t" & $i, switched, SReq)
+    looped.addPart("loop", looper)
+    looped.addWire("clock", clock, CAsk, "loop", looper, SReq)
+    looped.addWire("loop", looper, SAns, "loop", looper, SReq)
+
+    looped.maxTransitions = 320
+    let whole = compose(looped)
+    check:
+      whole.reached.len == 16
+      whole.findings.len == 16
+      whole.findings.allIt(it.kind == FsmCompositionKind.Livelock)
+
+    looped.maxTransitions = 100
+    let cut = compose(looped)
+    check:
+      cut.reached.len == 6
+      cut.findings[^1].kind == FsmCompositionKind.TooManyBranches
+      "exceeded 100 transitions" in $cut.findings[^1]
+
+    var capped = initCircuit(maxStates = 2)
+    capped.addPart("clock", clock)
+    for i in 1 .. 4:
+      capped.addPart("t" & $i, thermostat)
+      capped.addWire("clock", clock, CAsk, "t" & $i, thermostat, SReq)
+    capped.maxTransitions = 16
+    check compose(capped).findings.mapIt(it.kind) == @[
+      FsmCompositionKind.TooManyStates, FsmCompositionKind.TooManyBranches
+    ]
+
+  test "verify(product) reports TooManyGuards instead of raising on 18-guard cascade":
     # Each part has 9 guards on its trigger, which `verify` takes. One cascade
     # of the two evaluates 18.
     type
@@ -822,18 +1082,352 @@ flowchart LR
     wide.add(FsmTransition[WideState, WideTrigger, WideGuard, WideEffect](
       source: WideIdle, triggers: {WideGo}, target: WideIdle, effects: {WideNext},
       internal: true))
-    check wide.verify().len == 0 and guardLimitProblem(toModel(wide)) == ""
+    check wide.verify().len == 0
     var net = initCircuit()
     net.addPart("a", wide)
     net.addPart("b", wide)
     net.addWire("a", wide, WideNext, "b", wide, WideGo)
     let product = compose(net)
+    let rep = product.verify()
     check:
       product.findings.len == 0
-      "has 18 distinct guards on trigger a.WideGo (verification limit is 16)" in
-        guardLimitProblem(toModel(product))
-    expect AssertionDefect:
-      discard product.verify()
+      not rep.ok
+      rep.model.mapIt(it.kind) == @[FsmFindingKind.TooManyGuards]
+      "exceeds 16 distinct guards on trigger a.WideGo" in $rep.model[0]
+
+  test "compose reports TooManyGuards on a 17-guard part instead of raising (A02-05)":
+    type
+      ManyState = enum ManyIdle
+      ManyTrigger = enum ManyGo
+      ManyGuard = enum
+        N0, N1, N2, N3, N4, N5, N6, N7, N8, N9, N10, N11, N12, N13, N14, N15, N16
+      Many = FsmMachine[ManyState, ManyTrigger, ManyGuard, FsmNoEffect]
+    var many = Many.init(initial = ManyIdle)
+    for guard in ManyGuard:
+      many.add(FsmTransition[ManyState, ManyTrigger, ManyGuard, FsmNoEffect](
+        source: ManyIdle, triggers: {ManyGo}, guards: {guard}, target: ManyIdle))
+    many.add(FsmTransition[ManyState, ManyTrigger, ManyGuard, FsmNoEffect](
+      source: ManyIdle, triggers: {ManyGo}, target: ManyIdle))
+    var net = initCircuit()
+    net.addPart("many", many)
+    check checkCircuit(net).len == 0
+    let p = compose(net)
+    check FsmCompositionKind.TooManyGuards in p.findings.mapIt(it.kind)
+    check not p.verify().ok
+
+  test "compose caps guard-branch explosion at 65,536 outcomes with TooManyBranches (P03-06)":
+    let bcast = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] / {SAns} --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+
+    # 10 workers = 1,024 branches -> clean
+    var small = initCircuit()
+    small.addPart("b", bcast)
+    for i in 1 .. 10:
+      small.addPart("w" & $i, worker)
+      small.addWire("b", bcast, CAsk, "w" & $i, worker, SReq)
+    let pSmall = compose(small)
+    check pSmall.findings.len == 0
+
+    # 17 workers = 131,072 branches on at most 1 product state -> TooManyBranches!
+    var big = initCircuit()
+    big.addPart("b", bcast)
+    for i in 1 .. 17:
+      big.addPart("w" & $i, worker)
+      big.addWire("b", bcast, CAsk, "w" & $i, worker, SReq)
+    let pBig = compose(big)
+    check:
+      FsmCompositionKind.TooManyBranches in pBig.findings.mapIt(it.kind)
+      not pBig.verify().ok
+
+  test "compose reports TooManyGuards when no row follows the 17th guard (R01-01)":
+    type
+      LastState = enum LastIdle
+      LastTrigger = enum LastGo
+      LastGuard = enum
+        L0, L1, L2, L3, L4, L5, L6, L7, L8, L9, L10, L11, L12, L13, L14, L15, L16
+      Last = FsmMachine[LastState, LastTrigger, LastGuard, FsmNoEffect]
+      LastArrow = FsmTransition[LastState, LastTrigger, LastGuard, FsmNoEffect]
+
+    var rows = Last.init(initial = LastIdle)
+    for guard in LastGuard:
+      rows.add(LastArrow(source: LastIdle, triggers: {LastGo}, guards: {guard}, target: LastIdle))
+
+    var one = Last.init(initial = LastIdle)
+    one.add(LastArrow(source: LastIdle, triggers: {LastGo}, guards: {L0 .. L16}, target: LastIdle))
+
+    for part in [rows, one]:
+      var net = initCircuit()
+      net.addPart("p", part)
+      check checkCircuit(net).len == 0
+      let p = compose(net)
+      check FsmCompositionKind.TooManyGuards in p.findings.mapIt(it.kind)
+      check not p.verify().ok
+
+  test "compose caps branches ending in findings, not only outcomes (R01-02)":
+    let bcast = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+    let looper = Server.build(initial = SIdle):
+      SIdle -- SReq / {SAns} --> SIdle
+
+    var net = initCircuit()
+    net.addPart("b", bcast)
+    for i in 1 .. 17:
+      net.addPart("w" & $i, worker)
+      net.addWire("b", bcast, CAsk, "w" & $i, worker, SReq)
+    net.addPart("loop", looper)
+    net.addWire("b", bcast, CAsk, "loop", looper, SReq)
+    net.addWire("loop", looper, SAns, "loop", looper, SReq)
+
+    let p = compose(net)
+    check:
+      FsmCompositionKind.TooManyBranches in p.findings.mapIt(it.kind)
+      FsmCompositionKind.Livelock in p.findings.mapIt(it.kind)
+      p.findings.len <= 65_538
+
+  test "compose caps the Incompatible findings of one cascade (L8A-01)":
+    let bcast = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+    let quiet = Server.build(initial = SIdle):
+      SIdle -- SDone --> SIdle
+
+    proc fanOut(workers, quiets: int): FsmCircuit =
+      result = initCircuit()
+      result.addPart("b", bcast)
+      for i in 1 .. workers:
+        result.addPart("w" & $i, worker)
+        result.addWire("b", bcast, CAsk, "w" & $i, worker, SReq)
+      for i in 1 .. quiets:
+        result.addPart("q" & $i, quiet)
+        result.addWire("b", bcast, CAsk, "q" & $i, quiet, SReq)
+
+    var small = fanOut(4, 10)
+    let whole = compose(small)
+    check:
+      whole.findings.len == 160
+      whole.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+
+    small.maxTransitions = 100
+    check FsmCompositionKind.TooManyBranches in compose(small).findings.mapIt(it.kind)
+
+    let big = compose(fanOut(12, 20))
+    check:
+      FsmCompositionKind.TooManyBranches in big.findings.mapIt(it.kind)
+      big.findings.len <= 65_538
+      # The same 12 guards with no ignored deliveries stay well under the bound (L11A-02).
+      compose(fanOut(12, 0)).findings.len == 0
+
+  test "the cascade steps in finding texts share the FsmMaxReportHops budget (L12A-01)":
+    const N = 480
+    var walk = FsmModel(
+      states: (0 .. N).toSeq().mapIt("S" & $it),
+      triggers: @["Go", "Next"],
+      effects: @["Step", "Fan"],
+      initial: 0,
+    )
+    walk.transitions.setLen(N + 1)
+    walk.entries.setLen(N + 1)
+    walk.exits.setLen(N + 1)
+    walk.stateTriggers.setLen(N + 1)
+    walk.ambient.setLen(N + 1)
+    for s in 0 ..< N:
+      let trigger = toBits([(if s == 0: 0 else: 1)])
+      walk.stateTriggers[s] = trigger
+      walk.declared.incl(s)
+      walk.transitions[s].add(
+        FsmModelTransition(
+          triggers: trigger, target: s + 1, effects: @[(if s == N - 1: 1 else: 0)]
+        )
+      )
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+    let quiet = Server.build(initial = SIdle):
+      SIdle -- SDone --> SIdle
+
+    var net = initCircuit()
+    net.addPart("walk", walk)
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 0, trigger: 1))
+    for i in 1 .. 12:
+      net.addPart("w" & $i, worker)
+      net.wires.add(FsmWire(fromPart: 0, effect: 1, toPart: i, trigger: ord(SReq)))
+    net.addPart("quiet", quiet)
+    net.wires.add(FsmWire(fromPart: 0, effect: 1, toPart: 13, trigger: ord(SReq)))
+
+    let p = compose(net)
+    var steps, omitted = 0
+    for finding in p.findings:
+      let trail = finding.text.split(" Steps: ")[^1].split(". Path: ")[0]
+      if trail == "omitted; report hop budget reached":
+        inc omitted
+      else:
+        steps += trail.count("; ") + 1
+    check:
+      p.findings.len == 4_096
+      p.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+      "walk: S0 -- Go --> S1; walk: S1 -- Next --> S2" in p.findings[0].text
+      steps <= FsmMaxReportHops
+      omitted > 0
+
+  test "the guard facts of one cascade count toward TooManyBranches (L13A-01)":
+    const (steps, checks) = (300, 8)
+    var walk = FsmModel(
+      states: (0 .. steps).toSeq().mapIt("S" & $it),
+      triggers: @["Go", "Next"],
+      guards: (0 ..< checks).toSeq().mapIt("R" & $it),
+      effects: @["Step", "Fan"],
+      initial: 0,
+    )
+    walk.transitions.setLen(steps + 1)
+    walk.entries.setLen(steps + 1)
+    walk.exits.setLen(steps + 1)
+    walk.stateTriggers.setLen(steps + 1)
+    walk.ambient.setLen(steps + 1)
+    for s in 0 ..< steps:
+      let trigger = toBits([(if s == 0: 0 else: 1)])
+      walk.stateTriggers[s] = trigger
+      walk.declared.incl(s)
+      for guard in 0 ..< checks:
+        walk.transitions[s].add(
+          FsmModelTransition(triggers: trigger, guards: @[guard], target: 0)
+        )
+      walk.transitions[s].add(
+        FsmModelTransition(
+          triggers: trigger, target: s + 1, effects: @[(if s == steps - 1: 1 else: 0)]
+        )
+      )
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+    let quiet = Server.build(initial = SIdle):
+      SIdle -- SDone --> SIdle
+
+    var net = initCircuit(occurrences = steps)
+    net.addPart("walk", walk)
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 0, trigger: 1))
+    for i in 1 .. 10:
+      net.addPart("w" & $i, worker)
+      net.wires.add(FsmWire(fromPart: 0, effect: 1, toPart: i, trigger: ord(SReq)))
+    net.addPart("quiet", quiet)
+    net.wires.add(FsmWire(fromPart: 0, effect: 1, toPart: 11, trigger: ord(SReq)))
+    check checkCircuit(net).len == 0
+
+    let p = compose(net)
+    var facts = 0
+    for finding in p.findings:
+      facts += finding.guards.len + finding.negated.len
+      for fail in finding.fails:
+        facts += fail.guards.len + fail.negated.len
+    check:
+      FsmCompositionKind.TooManyBranches in p.findings.mapIt(it.kind)
+      p.findings.anyIt("exceeded 2097152 guard facts" in it.text)
+      facts < 2_100_000
+
+  test "a path with long labels takes more of the hop budget (L13A-01)":
+    const (gates, chainLen) = (16, 300)
+    let gate = FsmModel(
+      states: @["Idle"],
+      triggers: @["In"],
+      guards: (0 ..< 16).toSeq().mapIt("R" & $it),
+      effects: @["Out"],
+      initial: 0,
+      transitions: @[
+        @[
+          FsmModelTransition(
+            triggers: toBits([0]), negated: (0 ..< 16).toSeq(), target: 0, effects: @[0]
+          ),
+          FsmModelTransition(triggers: toBits([0]), target: 0),
+        ]
+      ],
+      entries: @[newSeq[int]()],
+      exits: @[newSeq[int]()],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    var chain = FsmModel(
+      states: (0 ..< chainLen).toSeq().mapIt("S" & $it),
+      triggers: @["Next", "Poke"],
+      initial: 0,
+    )
+    chain.transitions.setLen(chainLen)
+    chain.entries.setLen(chainLen)
+    chain.exits.setLen(chainLen)
+    chain.stateTriggers.setLen(chainLen)
+    chain.ambient.setLen(chainLen)
+    for s in 0 ..< chainLen - 1:
+      chain.stateTriggers[s] = toBits([0])
+      chain.declared.incl(s)
+      chain.transitions[s].add(FsmModelTransition(triggers: toBits([0]), target: s + 1))
+
+    var net = initCircuit()
+    for i in 1 .. gates:
+      net.addPart("g" & $i, gate)
+      net.wires.add(FsmWire(fromPart: i - 1, effect: 0, toPart: i, trigger: 0))
+    net.addPart("chain", chain)
+    net.wires.add(FsmWire(fromPart: gates - 1, effect: 0, toPart: gates, trigger: 1))
+
+    let p = compose(net)
+    check:
+      p.findings.len == chainLen
+      p.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+      p.findings[1].text.endsWith(" --> (" & "Idle, ".repeat(gates) & "S1)")
+      p.findings.anyIt(it.text.endsWith(". Path: omitted; report hop budget reached"))
+
+  test "a path with long state names takes more of the hop budget (L14A-01)":
+    const (chainLen, idlers) = (700, 32)
+    var ring = FsmModel(
+      states: (0 ..< chainLen).toSeq().mapIt("S" & $it),
+      triggers: @["Next", "Poke"],
+      initial: 0,
+    )
+    ring.transitions.setLen(chainLen)
+    ring.entries.setLen(chainLen)
+    ring.exits.setLen(chainLen)
+    ring.stateTriggers.setLen(chainLen)
+    ring.ambient.setLen(chainLen)
+    for s in 0 ..< chainLen:
+      ring.stateTriggers[s] = toBits([0])
+      ring.declared.incl(s)
+      ring.transitions[s].add(
+        FsmModelTransition(triggers: toBits([0]), target: (s + 1) mod chainLen)
+      )
+    let src = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    let idle = FsmModel(
+      states: @["Listening"],
+      triggers: @["Ping"],
+      initial: 0,
+      transitions: @[newSeq[FsmModelTransition]()],
+      entries: @[newSeq[int]()],
+      exits: @[newSeq[int]()],
+      stateTriggers: @[FsmBits()],
+      ambient: @[FsmBits()],
+    )
+
+    var net = initCircuit()
+    net.addPart("ring", ring)
+    net.addPart("src", src)
+    net.wires.add(FsmWire(fromPart: 1, effect: ord(CAsk), toPart: 0, trigger: 1))
+    for i in 1 .. idlers:
+      net.addPart("idle" & $i, idle)
+
+    let p = compose(net)
+    check:
+      p.findings.len == chainLen
+      p.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+      p.findings[1].text.endsWith(
+        " -- ring.Next --> (S1, CIdle" & ", Listening".repeat(idlers) & ")"
+      )
+      p.findings[^1].text.endsWith(". Path: omitted; report hop budget reached")
 
   test "verify(product) reports what verify of the product model cannot see":
     let client = Client.build(initial = CIdle, final = {CDone}):
@@ -888,3 +1482,216 @@ flowchart LR
       not aloneReport.ok
       aloneReport.composition.len == 0
       $aloneReport == $aloneReport.model
+
+  test "the failed rows and guard/header names that findings keep count toward maxTransitions (L25A-01)":
+    const turns = 8
+
+    proc router(guards: seq[string]): FsmModel =
+      ## One row for each guard, and then a row with no guard that sends `Out`.
+      result = FsmModel(
+        states: @["Idle"],
+        triggers: @["In"],
+        guards: guards,
+        effects: @["Out"],
+        initial: 0,
+        transitions: @[newSeq[FsmModelTransition]()],
+        entries: @[newSeq[int]()],
+        exits: @[newSeq[int]()],
+        stateTriggers: @[toBits([0])],
+        ambient: @[FsmBits()],
+        declared: toBits([0]),
+      )
+      for g in 0 ..< guards.len:
+        result.transitions[0].add(
+          FsmModelTransition(triggers: toBits([0]), guards: @[g], target: 0)
+        )
+      result.transitions[0].add(
+        FsmModelTransition(triggers: toBits([0]), target: 0, effects: @[0])
+      )
+
+    let worker = Server.build(initial = SIdle):
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[!SOk] --> SIdle
+    # No state of the ring takes `Poke`.
+    var ring = FsmModel(
+      states: (0 ..< turns).toSeq().mapIt("S" & $it), triggers: @["Tick", "Poke"], initial: 0
+    )
+    ring.transitions.setLen(turns)
+    ring.entries.setLen(turns)
+    ring.exits.setLen(turns)
+    ring.stateTriggers.setLen(turns)
+    ring.ambient.setLen(turns)
+    for s in 0 ..< turns:
+      ring.stateTriggers[s] = toBits([0])
+      ring.declared.incl(s)
+      ring.transitions[s].add(
+        FsmModelTransition(triggers: toBits([0]), target: (s + 1) mod turns)
+      )
+
+    proc netOf(guards: seq[string], maxTransitions: int): FsmCircuit =
+      result = initCircuit()
+      for i in 0 .. 3:
+        result.addPart("r" & $i, router(guards))
+      for i in 1 .. 6:
+        result.addPart("w" & $i, worker)
+      result.addPart("ring", ring)
+      for i in 0 .. 2:
+        result.wires.add(FsmWire(fromPart: i, effect: 0, toPart: i + 1, trigger: 0))
+      for part in 4 .. 10:
+        let trigger = if part == 10: 1 else: ord(SReq)
+        result.wires.add(FsmWire(fromPart: 3, effect: 0, toPart: part, trigger: trigger))
+      result.maxTransitions = maxTransitions
+
+    let short = (0 ..< 16).toSeq().mapIt("R" & $it)
+    let long = short.mapIt(it & "x".repeat(640))
+    let whole = compose(netOf(short, 12_000))
+    check:
+      whole.findings.len == turns * 64
+      whole.findings.allIt(it.kind == FsmCompositionKind.Incompatible)
+      compose(netOf(short, 2_000)).findings[^1].kind == FsmCompositionKind.TooManyBranches
+      compose(netOf(long, 12_000)).findings[^1].kind == FsmCompositionKind.TooManyBranches
+
+  test "a conflict in one part is not searched again for each choice in another part (L32A-01)":
+    type
+      RoomState = enum RoomIdle
+      RoomTrigger = enum RoomTick
+      RoomGuard = enum HeatLow, HeatHigh, HeatOff, FanSlow, FanFast, FanOff
+      Room = FsmMachine[RoomState, RoomTrigger, RoomGuard, FsmNoEffect]
+      RoomArrow = FsmTransition[RoomState, RoomTrigger, RoomGuard, FsmNoEffect]
+
+    # The heater and the fan never run together, so one of them is always off.
+    var room = Room.init(initial = RoomIdle)
+    room.addOneOf({HeatLow, HeatHigh, HeatOff})
+    room.addOneOf({FanSlow, FanFast, FanOff})
+    for heat in [HeatLow, HeatHigh]:
+      for fan in [FanSlow, FanFast]:
+        room.addExclusive({heat, fan})
+    for guard in [HeatOff, FanOff]:
+      room.add(
+        RoomArrow(source: RoomIdle, triggers: {RoomTick}, guards: {guard}, target: RoomIdle)
+      )
+    check room.verify().len == 0
+
+    # One event for eight rooms gives 16 guards on one trigger, which `verify` takes.
+    let clock = Client.build(initial = CIdle):
+      CIdle -- CGo / {CAsk} --> CIdle
+    var net = initCircuit()
+    net.addPart("clock", clock)
+    for i in 1 .. 8:
+      net.addPart("room" & $i, room)
+      net.addWire("clock", clock, CAsk, "room" & $i, room, RoomTick)
+    let report = compose(net).verify()
+    check:
+      report.ok
+      $report == ""
+
+    # The clauses of `lamp` come before the ones of `room`, one time per occurrence.
+    let lamp = Server.build(initial = SIdle):
+      oneOf {SOk, SAlt}
+      SIdle -- SReq[SOk] --> SIdle
+      SIdle -- SReq[SAlt] --> SIdle
+    proc product(occurrences: int): FsmModel =
+      var pair = initCircuit(occurrences = occurrences)
+      pair.addPart("lamp", lamp)
+      pair.addPart("room", room)
+      let made = compose(pair)
+      doAssert made.verify().ok, $made.verify()
+      toModel(made)
+    for occurrences in [1, 15, 40]:
+      checkpoint("occurrences = " & $occurrences)
+      let model = product(occurrences)
+      check:
+        compare(model, model).message == ""
+        compare(model, product(1)).message == ""
+
+  test "merged self-loop transitions still count pre-merge work toward maxTransitions (L33A3-02)":
+    var m = FsmModel(
+      states: @["S0", "S1"],
+      triggers: (0 ..< 20).toSeq().mapIt("T" & $it),
+      initial: 0,
+      transitions: newSeq[seq[FsmModelTransition]](2),
+      entries: @[@[], @[]],
+      exits: @[@[], @[]],
+      stateTriggers: @[toBits((0 ..< 20).toSeq()), toBits((0 ..< 20).toSeq())],
+      ambient: @[FsmBits(), FsmBits()],
+      declared: toBits([0, 1]),
+    )
+    # 19 self-loops + 1 move to S1 (and 20 self-loops on S1): merged collapses to 2 rows on S0
+    # and 1 row on S1 (3 merged rows total), but pre-merge transitions = 40.
+    for t in 0 ..< 19:
+      m.transitions[0].add(FsmModelTransition(triggers: toBits([t]), target: 0))
+    m.transitions[0].add(FsmModelTransition(triggers: toBits([19]), target: 1))
+    for t in 0 ..< 20:
+      m.transitions[1].add(FsmModelTransition(triggers: toBits([t]), target: 1))
+    var net = initCircuit()
+    net.addPart("m", m)
+    net.maxTransitions = 25
+    let product = compose(net)
+    check:
+      product.findings.len == 1
+      product.findings[0].kind == FsmCompositionKind.TooManyBranches
+
+  test "initial product state name length is charged against FsmMaxReportHops (L33A3-03)":
+    # Initial state name of 64 KB => weight 1024 per finding; 1100 distinct
+    # findings exceed FsmMaxReportHops (1,048,576) and omit later paths.
+    let huge = "A".repeat(65_536)
+    const Count = 1100
+    let sender = FsmModel(
+      states: @[huge],
+      triggers: (0 ..< Count).toSeq().mapIt("T" & $it),
+      effects: (0 ..< Count).toSeq().mapIt("E" & $it),
+      initial: 0,
+      transitions: @[
+        (0 ..< Count).toSeq().mapIt(
+          FsmModelTransition(triggers: toBits([it]), target: 0, effects: @[it])
+        )
+      ],
+      entries: @[@[]],
+      exits: @[@[]],
+      stateTriggers: @[toBits((0 ..< Count).toSeq())],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    let sink = FsmModel(
+      states: @["S"],
+      triggers: (0 ..< Count).toSeq().mapIt("R" & $it),
+      initial: 0,
+      transitions: @[@[]],
+      entries: @[@[]],
+      exits: @[@[]],
+      stateTriggers: @[FsmBits()],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    var net = initCircuit()
+    net.addPart("a", sender)
+    net.addPart("b", sink)
+    for i in 0 ..< Count:
+      net.wires.add(FsmWire(fromPart: 0, effect: i, toPart: 1, trigger: i))
+    let product = compose(net)
+    check:
+      product.findings.len == Count
+      "Path: (" & huge in product.findings[0].text
+      "Path: omitted; report hop budget reached" in product.findings[^1].text
+
+  test "circuit toMermaid escapes CR and CRLF in part and wire names (L33A3-06)":
+    let p = FsmModel(
+      states: @["S"],
+      triggers: @["In\r\nEv"],
+      effects: @["Out\rFx"],
+      initial: 0,
+      transitions: @[@[FsmModelTransition(triggers: toBits([0]), target: 0, effects: @[0])]],
+      entries: @[@[]],
+      exits: @[@[]],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+      declared: toBits([0]),
+    )
+    var net = initCircuit()
+    net.addPart("part\r\n1", p)
+    net.wires.add(FsmWire(fromPart: 0, effect: 0, toPart: 0, trigger: 0))
+    let mer = net.toMermaid()
+    check:
+      '\r' notin mer
+      "part<br>1" in mer
+      "Out<br>Fx -> In<br>Ev" in mer

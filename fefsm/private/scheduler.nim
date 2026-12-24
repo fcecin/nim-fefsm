@@ -13,42 +13,31 @@
 ## * A job raises nothing but a defect. A defect ends the cascade: `drain`
 ##   drops each queued job with no callback.
 ## * `lostStartGen` counts up when queued starts are lost: a defect in a cascade,
-##   an exception that leaves a `cascade` block with a start, or a recovery that
-##   does not finish. A livelock keeps the queued starts, so it does not count. While
-##   `onLivelock` runs, these starts are in no queue. A loss in the hook has a
-##   count of its own then (`lostInReport`), and they stay safe. A driver keeps a
-##   `StartStamp` to see that its start is lost. `abortGen` counts each interrupted
-##   cascade, with a livelock too.
-## * No job runs while an exception leaves a `cascade` block. The block drops what
-##   is queued (`cancelHold`), as a defect in a job does, or it would start a part
-##   of a batch, and start asynchronous code in the middle of the unwinding.
-## * A `finally` cannot ask if an exception is in flight: `getCurrentException` also
-##   gives one that a handler around the block handles, or one of long ago. So
-##   `cascade` marks each `return`, `break` and `continue` that leaves its body
-##   (`BlockExit`), and takes each way out with no mark for an exception.
+##   a defect leaving a `cascade` closure, or a livelock that drops queued starts.
+##   A driver keeps a `StartStamp` to see that its start is lost. `abortGen`
+##   counts each interrupted cascade, including livelocks.
+## * `cascade` takes a `proc() {.gcsafe, raises: [].}` closure, so recoverable
+##   exceptions, `break`/`continue`, `?` early returns, and `await` are rejected
+##   at compile time. Only a `Defect` can unwind out of `batch`. `cancelHold` then
+##   drops the batch with no callback, but inside a running job it keeps the batch.
 ## * A cascade over a bound raises nothing. `failure` marks it, the driver refuses
 ##   the step, and `drain` hands the refused job and each queued event to its
-##   `onDrop`. The scheduler stays `busy` until it is clean again, so nothing that
-##   a drop callback posts can run.
-## * Starts and settle jobs carry no event, and each of them does nothing when its
-##   driver does not need it any more. So a livelock drops none: `drain` runs them
-##   again after the report. A driver of the failed cascade gets its start, its
-##   timers and its activity back with no call of the user.
-## * `droppedJobs` counts the work of the cascade that failed: `drain` takes all
-##   queued jobs before the first drop callback runs, so a job that a callback
-##   adds is not in the count.
-## * A livelock is handled one time. A cascade that goes over a bound in
-##   `onLivelock`, or in the work that runs again, raises. Else two livelocks
-##   could take turns for ever, or go deeper until the stack is full.
+##   `onDrop`, drops any queued starts (`loseStarts`), pauses every running driver
+##   that stepped in the failed cascade (via `onPause`, leaving no driver running
+##   from a half-executed joint state), and calls `onLivelock`.
+## * `droppedJobs` counts the queued events of the cascade that failed: `drain`
+##   takes all queued jobs before the first drop callback runs, so anything a drop
+##   callback posts is not counted.
+## * A second livelock triggered inside `onPause` or `onLivelock` raises
+##   `AssertionDefect` instead of recursing unboundedly.
 ## * `limit` is positive in each scheduler that `new` makes. An object
 ##   construction leaves it at zero, and `drain` and `countStep` refuse that
 ##   before they run a job or a step.
 
 {.push raises: [].}
 
-import std/[deques, macros]
+import std/deques
 import ../fsm_core
-import ./nodes
 
 type
   FsmSchedulerJob* = proc() {.gcsafe, raises: [].}
@@ -65,29 +54,19 @@ type
     count*: int ## The count that went over it.
     droppedJobs*: int
       ## The queued events that the scheduler dropped, with the refused one.
-
-  LivelockStage = enum
-    ## What the scheduler does about a cascade that went over a bound.
-    lsNone
-    lsReport ## `onLivelock` runs.
-    lsRecovery ## The starts and the settle jobs of the cascade run again.
+    refused*: string
+      ## The refused step as `State -- Trigger`, or `""` for `Jobs`.
 
   StartStamp* = object
     ## When a start was queued. `isStartLost` tells if it was lost since then.
     gen: uint64
-    inReport: bool ## `onLivelock` ran at that time.
 
-  BlockWay = enum
-    ## A way out of a `cascade` block.
-    bwUnknown ## No mark: an exception, or a way out that a template hides.
-    bwEnd ## The block came to its end, or its `finally` ran.
-    bwJump ## A `break` or a `continue`.
-    bwReturn ## A `return`.
-
-  BlockExit = object
-    ## How a `cascade` block ends, as far as its marks tell.
-    way: BlockWay
-    handled: ref Exception ## The current exception at the mark.
+  SteppedHook* = object
+    ## Hooks for a driver that stepped in the active cascade, so all stepped
+    ## drivers pause before any user hook runs and deferred flags clear on unwind.
+    pauseState*: FsmSchedulerJob
+    fireHook*: FsmSchedulerJob
+    clearHook*: FsmSchedulerJob
 
   QueuedJob = object
     run: FsmSchedulerJob
@@ -101,32 +80,32 @@ type
     ## which in turn settle before visits open (`settle`) and subsequent
     ## external events (`external`).
     starts, internal, startEvents, settle, external: Deque[QueuedJob]
+    stepped: seq[SteppedHook]
     busy: bool
     inStart: bool
     inSettle: bool
+    inLivelockHook: bool
     held: int
     steps: int
+    jobGen: uint64
+    cascadeGen: uint64
     abortGen: uint64
     lostStartGen: uint64
-    lostInReport: uint64
     limit: int
     incidents: int
     failure: FsmLivelock
-    stage: LivelockStage
     onLivelock*: proc(info: FsmLivelock) {.gcsafe, raises: [].}
-      ## Called when a cascade goes over a bound, for a log line or a metric. It
-      ## can be nil.
+      ## Called when a cascade exceeds a bound, for a log line, metric, or recovery
+      ## decision. Can be nil.
       ##
-      ## A livelock raises nothing. The refused step does not run, and the
-      ## scheduler drops each queued event: its driver counts it in `dropped` and
-      ## calls `onDrop`. Then the scheduler is clean, and the hook runs. It can
-      ## `pause` or `close` a driver, or post an event. After the hook the drivers
-      ## recover: a queued start runs, and each running driver opens the timers and
-      ## the activity of its state. An activity whose own event began the livelock
-      ## halts instead when it would run again in the same state
-      ## (`FsmDriverSnapshot.activityHalted`).
+      ## A livelock raises nothing. The refused step does not run, queued events are
+      ## dropped through `onDrop`, queued starts are taken back, and every running
+      ## driver that stepped in the failed cascade is paused (`onPause` runs and no
+      ## visit or activity re-opens). Then `onLivelock` runs with the scheduler
+      ## clean; the owner decides whether to `resume` or `close` each driver.
+      ## `restore` takes a fresh driver only, so it raises for a paused one.
       ##
-      ## A second livelock in the hook or in the recovery raises `AssertionDefect`.
+      ## A second livelock inside `onPause` or `onLivelock` raises `AssertionDefect`.
 
 const
   jobsPerStep = 4
@@ -139,7 +118,9 @@ func checkLimit(limit: int) =
 
 func limit*(s: FsmScheduler): int {.inline.} =
   ## The most counted steps of one cascade. A step counts when a transition can
-  ## take the trigger. The queued jobs have a bound too, which follows from it.
+  ## take the trigger. A fan-out across many drivers shares this budget; size
+  ## `limit` above the largest step count one event can trigger across all drivers
+  ## on `s`.
   s.limit
 
 proc `limit=`*(s: FsmScheduler, value: int) =
@@ -164,59 +145,67 @@ proc newFsmScheduler*(limit = FsmMaxCascadeSteps): FsmScheduler =
 
 proc new*(T: type FsmScheduler, limit = FsmMaxCascadeSteps): FsmScheduler =
   ## Creates a scheduler. A cascade with more than `limit` counted steps is a
-  ## livelock: the scheduler ends it, counts it in `livelocks` and calls
-  ## `onLivelock`. `limit` must be positive.
+  ## livelock: the scheduler ends it, pauses the stepped drivers, counts it in
+  ## `livelocks`, and calls `onLivelock`. `limit` must be positive.
   newFsmScheduler(limit)
 
 func inStart*(s: FsmScheduler): bool {.inline.} =
   ## True while the start transition or the resume hooks of a driver run.
   s.inStart
 
+func jobGen*(s: FsmScheduler): uint64 {.inline.} =
+  ## Monotonic counter incremented before each job runs; equal values mean the
+  ## same active job.
+  s.jobGen
+
+func isInJob*(s: FsmScheduler, gen: uint64): bool {.inline.} =
+  ## True while the job with the counter `gen` runs (see `jobGen`).
+  s.busy and s.jobGen == gen
+
+func batchesInJob*(s: FsmScheduler): bool {.inline.} =
+  ## True in a `cascade` closure that a hook of the running job calls.
+  s.busy and s.held > 0
+
+func cascadeGen*(s: FsmScheduler): uint64 {.inline.} =
+  ## Monotonic generation of the active cascade, used by drivers to deduplicate
+  ## per-cascade registration (`registerStepped`). Never zero (the unregistered
+  ## sentinel on a fresh driver), even on a plain `FsmScheduler()`.
+  s.cascadeGen + 1
+
 func abortGen*(s: FsmScheduler): uint64 {.inline.} =
   ## Counts drains interrupted by a defect or livelock, even on the last job.
   s.abortGen
 
 func lostStartGen*(s: FsmScheduler): uint64 {.inline.} =
-  ## Counts the times that the queued starts were lost, without the losses in
-  ## `onLivelock`.
+  ## Counts the times that queued starts were lost.
   s.lostStartGen
 
 func startStamp*(s: FsmScheduler): StartStamp =
   ## The stamp for a start that is queued now.
-  if s.stage == lsReport:
-    StartStamp(gen: s.lostInReport, inReport: true)
-  else:
-    StartStamp(gen: s.lostStartGen)
+  StartStamp(gen: s.lostStartGen)
 
 func isStartLost*(s: FsmScheduler, stamp: StartStamp): bool =
   ## True when the start that was queued at the time of `stamp` never runs.
-  stamp.gen != (if stamp.inReport: s.lostInReport else: s.lostStartGen)
+  stamp.gen != s.lostStartGen
 
 proc loseStarts(s: FsmScheduler) =
-  ## Counts a loss of the starts in the queue. The starts of a cascade that went
-  ## over a bound are not in the queue while `onLivelock` runs.
-  if s.stage == lsReport:
-    inc s.lostInReport
-  else:
-    inc s.lostStartGen
-
-func recovering*(s: FsmScheduler): bool {.inline.} =
-  ## True while the starts and the settle jobs of a livelock run again.
-  s.stage == lsRecovery
+  inc s.lostStartGen
 
 func hasStartEvents*(s: FsmScheduler): bool {.inline.} =
   s.startEvents.len > 0
 
+proc registerStepped*(s: FsmScheduler, hook: SteppedHook) =
+  ## Records a driver that stepped in the active cascade so a livelock pauses it.
+  s.stepped.add(hook)
+
 proc endCascade(s: FsmScheduler, kind: FsmLivelockKind, limit, count: int) =
-  ## Marks the running cascade for `drain` to end. Raises when the scheduler is
-  ## not done with another livelock.
+  ## Marks the running cascade for `drain` to end. Raises when a second livelock
+  ## occurs while handling an earlier livelock.
   inc s.incidents
-  if s.stage != lsNone:
+  if s.inLivelockHook:
     let unit = if kind == FsmLivelockKind.Steps: "steps" else: "queued jobs"
-    let place =
-      if s.stage == lsReport: "in `onLivelock`"
-      else: "in the recovery from another livelock"
-    raiseAssert "cascade exceeded " & $limit & " " & unit & " (livelock) " & place
+    raiseAssert "cascade exceeded " & $limit & " " & unit &
+      " (livelock) while handling another livelock"
   s.failure = FsmLivelock(kind: kind, limit: limit, count: count)
 
 proc countStep*(s: FsmScheduler): bool =
@@ -230,6 +219,10 @@ proc countStep*(s: FsmScheduler): bool =
   s.endCascade(FsmLivelockKind.Steps, s.limit, s.steps)
   false
 
+proc nameRefused*(s: FsmScheduler, step: string) =
+  ## Records `State -- Trigger` for the refused step in the active livelock report.
+  s.failure.refused = step
+
 func pending(s: FsmScheduler): int =
   s.starts.len + s.internal.len + s.startEvents.len + s.settle.len + s.external.len
 
@@ -241,32 +234,28 @@ proc takeAll(list: var seq[QueuedJob], queue: var Deque[QueuedJob]) =
 type FailedCascade = object
   ## What stays of a cascade that went over a bound.
   report: FsmLivelock
-  starts, settles: seq[QueuedJob] ## The jobs that run again.
+  stepped: seq[SteppedHook]
 
 proc discardCascade(s: FsmScheduler, refused: QueuedJob): FailedCascade =
-  ## Drops the refused job and each queued event, and keeps the starts and the
-  ## settle jobs. A drop callback is code of the user. It runs with no job in the
-  ## queues and outside of a start or settle job, and `drain` clears what it adds,
-  ## or two drop hooks that post to each other would never end.
+  ## Drops the refused job and each queued event, marks queued starts lost, and
+  ## collects the stepped drivers to pause once the scheduler exits `busy`.
   var dropped: seq[QueuedJob]
-  # Over the bound of the jobs, the refused job did not begin. Over the bound of
-  # the steps it is the event that takes one step too many.
   let unbegun = s.failure.kind == FsmLivelockKind.Jobs
-  if unbegun and s.inStart:
-    result.starts.add(refused)
-  elif unbegun and s.inSettle:
-    result.settles.add(refused)
-  else:
+  let hadStarts = s.starts.len > 0 or (unbegun and s.inStart)
+  if not (unbegun and (s.inStart or s.inSettle)):
     dropped.add(refused)
   s.inStart = false
   s.inSettle = false
-  result.starts.takeAll(s.starts)
-  result.settles.takeAll(s.settle)
+  if hadStarts:
+    s.loseStarts()
+  s.starts.clear()
+  s.settle.clear()
   dropped.takeAll(s.internal)
   dropped.takeAll(s.startEvents)
   dropped.takeAll(s.external)
   result.report = s.failure
   result.report.droppedJobs = dropped.len
+  result.stepped = move(s.stepped)
   for job in dropped:
     if not job.onDrop.isNil:
       job.onDrop()
@@ -277,19 +266,18 @@ proc clearQueues(s: FsmScheduler) =
   s.startEvents.clear()
   s.settle.clear()
   s.external.clear()
+  s.stepped.setLen(0)
 
 proc runJobs(s: FsmScheduler, failed: var FailedCascade): bool =
   ## Runs the queued jobs until each queue is empty. False when a cascade went
-  ## over a bound: `failed` then holds what `recover` needs.
+  ## over a bound: `failed` then holds the report and stepped drivers to pause.
   s.busy = true
   var jobLimit = 0
   var totalJobs = 0
   var finished = false
-  var startsLost = true # Until the loop ends, or `failed` has the queued starts.
+  var startsLost = true
   var entry: QueuedJob
   try:
-    # Here and not before the `try`: a refused `limit` drops the queued jobs as
-    # each defect does, so a later cascade does not run them.
     checkLimit(s.limit)
     jobLimit =
       if s.limit > int.high div jobsPerStep: int.high
@@ -310,6 +298,8 @@ proc runJobs(s: FsmScheduler, failed: var FailedCascade): bool =
       elif s.external.len > 0:
         entry = s.external.popFirst()
         s.steps = 0
+        inc s.cascadeGen
+        s.stepped.setLen(0)
       else:
         finished = true
         startsLost = false
@@ -321,6 +311,7 @@ proc runJobs(s: FsmScheduler, failed: var FailedCascade): bool =
           break
       elif not s.inSettle:
         totalJobs = 0
+      inc s.jobGen
       entry.run()
       s.inStart = false
       s.inSettle = false
@@ -328,7 +319,6 @@ proc runJobs(s: FsmScheduler, failed: var FailedCascade): bool =
       failed = s.discardCascade(entry)
       startsLost = false
   finally:
-    # A defect can interrupt the last job after it has left the queue.
     if not finished:
       inc s.abortGen
     if startsLost:
@@ -336,37 +326,44 @@ proc runJobs(s: FsmScheduler, failed: var FailedCascade): bool =
     s.clearQueues()
     s.failure = default(FsmLivelock)
     s.steps = 0
+    inc s.cascadeGen
     s.inStart = false
     s.inSettle = false
     s.busy = false
   finished
 
-proc recover(s: FsmScheduler, failed: var FailedCascade) =
-  ## Reports a livelock, and then runs the starts and the settle jobs of the
-  ## failed cascade again. The hook comes first, so a driver that it pauses or
-  ## closes opens nothing.
-  var recovered = false
+proc heldCallback*[P: proc](callback: P): P {.inline.} =
+  ## A reference to `callback` for the time of a call. The code of a callback can
+  ## clear the field that holds it, as a `close` does. Without this reference the
+  ## closure would be freed while it runs. A `let` of the field does not hold the
+  ## closure, because the compiler can make the `let` a cursor.
+  callback
+
+proc finishLivelock(s: FsmScheduler, failed: var FailedCascade) =
+  ## Pauses every running driver that stepped in the failed cascade (transitioning
+  ## all of them to `Paused` before running any user `onPause` hook), then reports
+  ## the livelock to `onLivelock`.
+  s.inLivelockHook = true
+  var hooksDone = false
   try:
-    s.stage = lsReport
-    let notify = s.onLivelock # The hook can clear the field that holds it.
-    if not notify.isNil:
-      notify(failed.report)
-    s.stage = lsRecovery
-    for job in failed.starts:
-      s.starts.addLast(QueuedJob(run: job.run, fresh: true))
-    for job in failed.settles:
-      s.settle.addLast(QueuedJob(run: job.run, fresh: true))
-    discard s.runJobs(failed) # A second livelock raises, so this one is over.
-    recovered = true
+    for hook in failed.stepped:
+      hook.pauseState()
+    for hook in failed.stepped:
+      hook.fireHook()
+    hooksDone = true
+    if not s.onLivelock.isNil:
+      heldCallback(s.onLivelock)(failed.report)
   finally:
-    if not recovered: # `onLivelock` raised, and `failed` still has the starts.
-      inc s.lostStartGen
-    s.stage = lsNone
+    if not hooksDone:
+      for hook in failed.stepped:
+        if not hook.clearHook.isNil:
+          hook.clearHook()
+    s.inLivelockHook = false
 
 proc drain*(s: FsmScheduler) =
   ## Runs the queued jobs until each queue is empty. Does nothing in a job,
   ## because the `drain` that runs the job takes the new jobs too, and nothing
-  ## in a `cascade` block, whose end drains.
+  ## in a `cascade` closure, whose end drains.
   if s.busy or s.held > 0 or s.pending == 0:
     return
   # The caller can be in an exception handler. Before Nim 2.2.6, a job that starts an
@@ -375,7 +372,7 @@ proc drain*(s: FsmScheduler) =
   let current = getCurrentException()
   var failed: FailedCascade
   if not s.runJobs(failed):
-    s.recover(failed)
+    s.finishLivelock(failed)
   setCurrentException(current)
 
 proc postSettle*(s: FsmScheduler, job: FsmSchedulerJob) {.inline.} =
@@ -407,7 +404,7 @@ proc postInternal*(s: FsmScheduler, job: FsmSchedulerJob, onDrop: FsmSchedulerJo
   s.drain()
 
 proc schedule*(s: FsmScheduler, job: FsmSchedulerJob, onDrop: FsmSchedulerJob = nil) =
-  ## Queues an event by where the caller is: in a `cascade` block, in a job, or
+  ## Queues an event by where the caller is: in a `cascade` batch, in a job, or
   ## outside.
   if s.held > 0:
     s.postStartEvent(job, onDrop)
@@ -428,11 +425,11 @@ proc release*(s: FsmScheduler) =
   s.drain()
 
 proc cancelHold*(s: FsmScheduler) =
-  ## Ends a hold that an exception leaves. The outermost one drops each queued job,
-  ## as a defect in a job does. It runs no job and no callback, because the
-  ## exception is still in flight. An inner one drops nothing: its jobs belong to
-  ## the batch of the outermost one, which can catch the exception and go on. In a
-  ## job it drops nothing either: the queues belong to the cascade that runs it.
+  ## Ends a hold that a defect leaves. The outermost one drops each queued job
+  ## with no callback. An inner one drops nothing: its jobs belong to the batch
+  ## of the outermost one. Inside a running job (`busy`), it drops nothing too
+  ## because the queues hold other jobs of the active cascade; `drain` clears
+  ## all queues if the defect leaves the job uncaught.
   dec s.held
   if s.held == 0 and not s.busy and s.pending > 0:
     inc s.abortGen
@@ -440,101 +437,33 @@ proc cancelHold*(s: FsmScheduler) =
       s.loseStarts()
     s.clearQueues()
 
-proc enterBlock(s: FsmScheduler): BlockExit =
-  ## Begins a `cascade` block.
-  s.hold()
-
-proc mark(exit: var BlockExit, way: BlockWay) =
-  ## The next statement leaves the block by `way`. For `bwUnknown` it raises. That
-  ## takes back a mark that was wrong, such as the one of a `break` in a loop that a
-  ## template hides.
-  exit = BlockExit(way: way, handled: getCurrentException())
-
-func isLeaving(exit: BlockExit, current: ref Exception): bool =
-  ## True when the last mark still tells how the block ends, with `current` as the
-  ## current exception. A cleanup on the way out can raise, and code can go on behind
-  ## a wrong mark and raise.
-  case exit.way
-  of bwUnknown, bwEnd:
-    false
-  of bwJump:
-    current == exit.handled
-  of bwReturn:
-    # In a closure iterator, Nim 2.2.6 puts another exception here before the
-    # `finally` of a `return` runs. A defect is no such one: it comes from a job of a
-    # block inside of this one, which the same `return` ended.
-    current == exit.handled or not (current of Defect)
-
-proc takeMark(exit: var BlockExit): BlockWay =
-  ## Takes the mark off for the time of a cleanup, which can raise.
-  result = if exit.isLeaving(getCurrentException()): exit.way else: bwUnknown
-  exit.way = bwUnknown
-
-proc leaveBlock(s: FsmScheduler, exit: var BlockExit) =
-  ## The `finally` of a `cascade` block: runs the batch for a marked way out, and
-  ## drops it for an exception. At the end of the block it does nothing: `cascade`
-  ## calls `release` behind the `finally` then. A second call does nothing either.
-  ## Before Nim 2.2.6, a `break` in a handler of a closure iterator runs a `finally`
-  ## two times.
-  if exit.way == bwEnd:
-    return
-  let leaving = exit.isLeaving(getCurrentException())
-  exit.way = bwEnd
-  if leaving:
-    s.release()
-  else:
-    s.cancelHold()
-
-template markedCleanup(exit, cleanup: untyped) =
-  ## A `finally` or a `defer` in a `cascade` block. The mark comes back when it ends.
-  let way = scheduler.takeMark(exit)
-  if true: # As in `cascade`.
-    cleanup
-  scheduler.mark(exit, way)
-
-macro markExits(exit, body: untyped): untyped =
-  ## `body` with a mark in `exit` before each way out of it.
-  let mark = bindSym"mark"
-  nodes.withExitMarks(
-    body,
-    ExitMarks(
-      jump: newCall(mark, exit, bindSym"bwJump"),
-      leave: newCall(mark, exit, bindSym"bwReturn"),
-      fail: newCall(mark, exit, bindSym"bwUnknown"),
-      cleanup: newCall(bindSym"markedCleanup", exit),
-    ),
-  )
-
-template cascade*(s: FsmScheduler, body: untyped) =
-  ## Batches starts and posts inside `body` into a single cascade.
-  ## All new drivers started in `body` execute their start transitions before
+proc cascade*(s: FsmScheduler, batch: proc() {.gcsafe, raises: [].}) =
+  ## Batches starts and posts inside `batch` into a single FIFO cascade:
+  ##
+  ## ```nim
+  ## sched.cascade do ():
+  ##   a.start()
+  ##   b.start()
+  ## ```
+  ##
+  ## All new drivers started in `batch` execute their start transitions before
   ## any events posted by start effects are processed, matching circuit start
   ## in `fefsm/fsm_composition`.
-  ## `body` must be synchronous and must not `await` (holding the scheduler
-  ## pauses all driver cascades on `s` until `body` exits).
   ##
-  ## The cascade runs when `body` ends, also with a `return`, a `break` or a
-  ## `continue`. An exception that leaves `body` takes the batch back: no start and
-  ## no event of it runs, a driver that `body` started is `Fresh` or `Paused` again,
-  ## and the exception goes on to the caller. So does one in the value of a
-  ## `return`.
-  ##
-  ## Blocks nest, and the outermost one owns the batch. An exception that leaves an
-  ## inner block takes nothing back by itself: if the outer block catches it, the
-  ## starts and the events of the inner block stay in the batch and run with it. In a
-  ## hook of a driver the running cascade owns the batch in the same way, and it runs
-  ## what `body` queued before the exception. `onLivelock` runs between two cascades,
-  ## so a block in it has a batch of its own.
-  ##
-  ## Write each `return`, `break` and `continue` out in `body`. One that a template or
-  ## a macro hides, such as the `return` in the operator `?` of `results`, looks like
-  ## an exception here, and takes the batch back.
-  let held = s
-  var exit = scheduler.enterBlock(held)
+  ## Because `batch` is a synchronous `raises: []` closure, recoverable
+  ## exceptions, `await`, `break`/`continue`, and `?` early returns are rejected
+  ## at compile time instead of partially running or silently dropping the batch.
+  ## A `Defect` that leaves the outermost `cascade` drops its queued starts and
+  ## events without running callbacks. In a hook that a running cascade calls, it
+  ## does so only if the defect leaves the hook uncaught: such a hook that catches
+  ## the defect keeps what the batch queued. `onLivelock` is no such hook.
+  doAssert not batch.isNil, "cascade batch must not be nil"
+  s.hold()
+  var ended = false
   try:
-    if true: # The compiler warns of code after a body that ends with `return`.
-      markExits(exit, body)
-    scheduler.mark(exit, bwEnd)
+    batch()
+    ended = true
   finally:
-    scheduler.leaveBlock(held, exit)
-  scheduler.release(held)
+    if not ended:
+      s.cancelHold()
+  s.release()

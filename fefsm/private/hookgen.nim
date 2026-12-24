@@ -17,16 +17,20 @@
 ## * The order of the emitted statements is a part of the behavior: forward
 ##   declarations come before the bodies, so that an effect that steps a peer
 ##   instance of the same machine sees every hook.
+## * One module of a program binds one machine type to one context type. The compiler
+##   keeps one instance of `step`, `start` and `newFsmDriver` for each set of types, so
+##   a block in a second module would run the hooks of the first one. `fefsmBindOnce`
+##   stops at that block.
 
-import std/[macros, strutils]
+import std/[macrocache, macros, strutils]
 import ../fsm_core
 import ./[identuse, nodes, parts]
 
 func eventEffectProblem*[S, T, G, E](m: FsmMachine[S, T, G, E], effect: E): string =
   ## Checks that an effect referencing the event payload is never attached to
   ## start, state entry/exit, or group entry/exit (which run without an event).
-  if effect in m.lifecycleEffects():
-    "effect `" & $effect &
+  if system.contains(fsm_core.lifecycleEffects(m), effect):
+    "effect `" & system.`$`(effect) &
       "` reads the event, so it cannot be used as a start, state, or group entry/exit effect"
   else:
     ""
@@ -71,8 +75,74 @@ template fefsmCheckBinding*(problem: string, place: untyped) =
     fefsmRefuse(problem, place)
   else:
     let text = problem
-    if text.len > 0:
+    if system.len(text) > 0:
       raiseAssert text
+
+const bindings = CacheTable"fefsm.bindings"
+  ## The types and then the place of each block that binds hooks, by a number (see
+  ## `slotOf`). The compiler keeps one table for the whole program.
+
+const hookless = CacheTable"fefsm.hookless"
+  ## The same for the first `drive` block that binds no hooks (including
+  ## `hooks external`). Its constructor makes the instance of `newFsmDriver` and
+  ## `step` for these types, so the hooks of a later block would never run.
+
+proc slotOf(table: CacheTable, types: openArray[NimNode]): string =
+  ## The slot of `table` that has these `types`, or the first free one. Only
+  ## `sameType` decides, because the compiler compares types too when it looks for
+  ## an instance of `step`. One type can have many names: a plain, a qualified or a
+  ## generic alias, and an equal tuple type of another module.
+  var slot = 0
+  while table.hasKey($slot):
+    let entry = table[$slot]
+    var same = entry.len == types.len + 1 # The last child is the place.
+    for i, known in types:
+      if same and not sameType(entry[i], known):
+        same = false
+    if same:
+      break
+    inc slot
+  $slot
+
+macro fefsmBindOnce*(
+    machineName: static string,
+    machineType, ctxType, eventType: typed,
+    byEvent, hasHooks: static bool,
+    place: untyped,
+): untyped =
+  ## Stops at a second hooked block for types already bound (whether in another
+  ## module, via `include`, or in the same module, e.g. `var Ctx` vs `Ctx`).
+  ## A `drive` block without `hasHooks` (including `hooks external`) is only
+  ## recorded, and any later hooked `drive` or `implement` block for the same
+  ## types stops because the constructor already cached `newFsmDriver` / `step`.
+  result = newStmtList()
+  var types = @[machineType, ctxType]
+  if byEvent:
+    types.add(eventType)
+  let entry = nnkBracket.newTree(types)
+  entry.add(place)
+  let bound = bindings.slotOf(types)
+  let quiet = hookless.slotOf(types)
+  if not hasHooks:
+    if not bindings.hasKey(bound) and not hookless.hasKey(quiet):
+      hookless[quiet] = entry
+    return
+  if hookless.hasKey(quiet):
+    error(
+      "`" & machineName & "` has a `drive` that binds no hooks for the context `" &
+        ctxType.repr & "` at " & $hookless[quiet][^1].lineInfoObj &
+        " already, so the hooks of this block would never run; put this block before that one, or give it a context type of its own",
+      place,
+    )
+  if not bindings.hasKey(bound):
+    bindings[bound] = entry
+  else:
+    error(
+      "`" & machineName & "` has its hooks for the context `" & ctxType.repr & "` at " &
+        $bindings[bound][^1].lineInfoObj &
+        " already; one module can bind them, so give this block a context type of its own (or use `hooks external`)",
+      place,
+    )
 
 func lastExpression(n: NimNode): NimNode =
   result = n
@@ -151,6 +221,29 @@ proc checkHead*(head: NimNode, macroName: string) =
       head,
     )
 
+proc freshParamIdent(base: string, avoid: openArray[NimNode]): NimNode =
+  var name = base
+  var suffix = 0
+  while true:
+    var clash = false
+    for taken in avoid:
+      if taken.kind in {nnkIdent, nnkSym} and eqIdent($taken, name):
+        clash = true
+        break
+    if not clash:
+      return ident(name)
+    inc suffix
+    name = base & $suffix
+
+proc headName(param: NimNode, unnamed: string, avoid: openArray[NimNode]): NimNode =
+  ## The name of a head parameter in the generated code. That code passes the
+  ## parameter on, and Nim does not let it read `_`, so `_` gets a fresh name.
+  let name = $param
+  if name == "_":
+    freshParamIdent(unnamed, avoid)
+  else:
+    ident(name)
+
 proc hookTargetOf*(
     machine, context, eventArg: NimNode,
     macroName: string,
@@ -162,6 +255,10 @@ proc hookTargetOf*(
   ## code of the macro uses, so the context and the event cannot have them.
   ## `implement` has no use for the trigger names, and it does not ask for them.
   let args = machineArgs(machine)
+  let withData = eventArg.kind == nnkExprColonExpr
+  let ctxName =
+    if withData: headName(context[0], "fefsmContext", [eventArg[0]])
+    else: headName(context[0], "fefsmContext", [])
   result = HookTarget(
     machine: machine,
     machineName: machine.repr,
@@ -170,19 +267,20 @@ proc hookTargetOf*(
     triggerType: args[1],
     guardType: args[2],
     effectType: args[3],
-    ctxName: ident($context[0]),
+    ctxName: ctxName,
     ctxType: context[1],
-    withData: eventArg.kind == nnkExprColonExpr,
+    withData: withData,
   )
   result.states = enumNames(result.stateType, machine)
   if withTriggers:
     result.triggers = enumNames(result.triggerType, machine)
   result.guards = enumNames(result.guardType, machine)
   result.effects = enumNames(result.effectType, machine)
-  result.eventParam = if result.withData: ident($eventArg[0]) else: ident"event"
+  result.eventParam =
+    if result.withData: headName(eventArg[0], "fefsmEvent", [result.ctxName])
+    else: ident"event"
   result.eventType = if result.withData: eventArg[1] else: result.triggerType
 
-  let ctxName = result.ctxName
   if reserved.hasName($ctxName) or (not result.withData and ctxName.eqIdent("event")):
     error(
       "`" & $ctxName & "` is reserved in `" & macroName & "`; choose another context name",
@@ -385,18 +483,6 @@ proc definitionOf(forward, body: NimNode): NimNode =
     `body`
   result = forward.copyNimTree
   result[^1] = newStmtList(code)
-
-proc freshParamIdent(base: string, avoid: openArray[NimNode]): NimNode =
-  var name = base
-  while true:
-    var clash = false
-    for taken in avoid:
-      if taken.kind in {nnkIdent, nnkSym} and eqIdent($taken, name):
-        clash = true
-        break
-    if not clash:
-      return ident(name)
-    name &= "_"
 
 proc stripTrailingComments(body: NimNode): NimNode =
   result = body.copyNimTree
@@ -628,6 +714,27 @@ proc emitUnhandledHook(target: HookTarget, body: NimNode, gcsafe: bool): NimNode
     )
   result.add(forward.definitionOf(newCall(bindSym"fefsmNoValue", body)))
 
+proc emitBindOnce*(
+    target: HookTarget, bodyPlace: NimNode, hasHooks: bool
+): NimNode =
+  ## The call of `fefsmBindOnce` for the block. `start` takes no event, so a
+  ## machine with effects has one binding for all event types.
+  let place = newLit(0)
+  place.copyLineInfo(bodyPlace)
+  newCall(
+    bindSym"fefsmBindOnce",
+    newLit(target.machineName),
+    nnkBracketExpr.newTree(
+      bindSym"FsmMachine", target.stateType, target.triggerType, target.guardType,
+      target.effectType,
+    ),
+    immutableType(target.ctxType),
+    target.eventType.copyNimTree,
+    newLit(target.effects.len == 0),
+    newLit(hasHooks),
+    place,
+  )
+
 proc emitContextHooks*(
     target: HookTarget,
     clauses: HookClauses,
@@ -641,6 +748,8 @@ proc emitContextHooks*(
   ## is a value that a check can read when the module compiles.
   checkComplete(target, clauses, bodyPlace)
   result = newStmtList()
+  if target.guards.len > 0 or target.effects.len > 0 or not clauses.unhandled.isNil:
+    result.add(emitBindOnce(target, bodyPlace, hasHooks = true))
   if target.guards.len > 0:
     result.add(emitGuardHook(target, clauses, gcsafe))
   if target.effects.len > 0:

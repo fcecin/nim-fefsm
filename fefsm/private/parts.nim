@@ -24,17 +24,33 @@ proc substGeneric(n: NimNode, params: seq[NimNode], args: seq[NimNode]): NimNode
   ## A copy of the type `n` with each generic parameter replaced by its argument.
   if n.kind in {nnkSym, nnkIdent}:
     for i, p in params:
-      if n.eqIdent(p):
+      let matches =
+        if n.kind == nnkSym and p.kind == nnkSym:
+          n == p
+        else:
+          n.eqIdent(p)
+      if matches:
         return args[i].copyNimTree
     return n
+  if n.kind == nnkDotExpr and n.len == 2:
+    # A qualified symbol (`mod.Type`) never names a generic parameter on its RHS.
+    result = copyNimNode(n)
+    result.add(substGeneric(n[0], params, args), n[1])
+    return result
   result = copyNimNode(n)
   for child in n:
     result.add(substGeneric(child, params, args))
 
+proc unwrapDot(n: NimNode): NimNode =
+  ## Unwraps module qualifiers (`mod.Sym` -> `Sym`) on resolved symbols.
+  result = n
+  while result.kind == nnkDotExpr and result.len == 2 and result[1].kind == nnkSym:
+    result = result[1]
+
 proc instantiatedAlias(n: NimNode): NimNode =
   ## The right side of the generic alias that `n` (`Alias[A, B]`) names, with
   ## the arguments of `n` in place. `nil` when `n` names no generic alias.
-  let impl = n[0].getImpl
+  let impl = unwrapDot(n[0]).getImpl
   if impl.kind != nnkTypeDef or impl[1].kind != nnkGenericParams:
     return nil
   var params: seq[NimNode]
@@ -53,7 +69,7 @@ proc instantiatedAlias(n: NimNode): NimNode =
 
 proc isMachineExpr(n: NimNode): bool =
   ## True for `FsmMachine[S, T, G, E]`.
-  n.kind == nnkBracketExpr and n[0].eqIdent("FsmMachine") and n.len == 5
+  n.kind == nnkBracketExpr and unwrapDot(n[0]).eqIdent("FsmMachine") and n.len == 5
 
 proc machineType*(t: NimNode): NimNode =
   ## Resolves `t` (a machine value or type, possibly through plain or generic
@@ -73,7 +89,7 @@ proc machineType*(t: NimNode): NimNode =
         n = n.getTypeInst
     elif n.kind == nnkDotExpr and n.len == 2 and n[1].kind == nnkSym:
       n = n[1]
-    elif n.kind == nnkBracketExpr and n[0].kind == nnkSym:
+    elif n.kind == nnkBracketExpr and unwrapDot(n[0]).kind == nnkSym:
       let target = instantiatedAlias(n)
       if target.isNil:
         break
@@ -109,7 +125,7 @@ proc machineArgs*(t: NimNode): seq[NimNode] =
       t,
     )
   for i in 1 .. 4:
-    result.add(n[i])
+    result.add(unwrapDot(n[i]))
 
 proc enumNames*(t: NimNode, place: NimNode): seq[string] =
   ## Returns the value names of enum type `t` (empty for `FsmNoGuard`/`FsmNoEffect`).
@@ -214,6 +230,40 @@ proc topLevelCheck*(macroName: string, place: NimNode): NimNode =
       {.error: `message`.}
   check.withPlace(place)
 
+# --- Exits from the block of a builder --------------------------------------------
+
+proc refuseEarlyExit*(n: NimNode, canBreak = false, canReturn = false) =
+  ## Stops at an unlabelled `break` outside any loop or block of `n`, and at a
+  ## bare `return` unless `canReturn`. `machine` and `build` wrap `n` in a block
+  ## whose last expression is the machine; either statement would leave that
+  ## block early and return an empty machine silently. Nested routines have
+  ## their own control flow.
+  case n.kind
+  of nnkReturnStmt:
+    if n[0].kind != nnkEmpty:
+      refuseEarlyExit(n[0], canBreak, canReturn)
+    elif not canReturn:
+      error(
+        "a bare `return` would give an empty machine; put the lines after it in an `else` branch",
+        n,
+      )
+  of nnkBreakStmt:
+    if n[0].kind == nnkEmpty and not canBreak:
+      error("a bare `break` outside a loop or block would give an empty machine", n)
+  of nnkForStmt, nnkWhileStmt, nnkBlockStmt, nnkBlockExpr:
+    for i, child in n:
+      refuseEarlyExit(child, canBreak or i == n.len - 1, canReturn)
+  of nnkProcDef, nnkFuncDef, nnkIteratorDef, nnkTemplateDef, nnkMethodDef,
+      nnkConverterDef, nnkMacroDef, nnkLambda, nnkDo:
+    discard
+  of nnkInfix:
+    if not (n.len == 3 and n[0].eqIdent("=>")):
+      for child in n:
+        refuseEarlyExit(child, canBreak, canReturn)
+  else:
+    for child in n:
+      refuseEarlyExit(child, canBreak, canReturn)
+
 # --- Spellings of 1.x -----------------------------------------------------------
 
 proc refuseRegion*(line: NimNode, inText = false) =
@@ -230,13 +280,15 @@ proc refuseRegion*(line: NimNode, inText = false) =
         " = ...`",
       line,
     )
-  let mark = slashRoot(definition)
-  if mark.kind == nnkDotExpr:
-    error(
-      "`region` was renamed to `group` in 2.0.0; write `" &
-        (if inText: "group " else: "") & mark.repr & " / ...`",
-      line,
-    )
+  if definition.kind == nnkInfix and definition[0].eqIdent("/"):
+    let mark = slashRoot(definition)
+    if mark.kind == nnkDotExpr and
+        (mark[1].eqIdent("entry") or mark[1].eqIdent("exit")):
+      error(
+        "`region` was renamed to `group` in 2.0.0; write `" &
+          (if inText: "group " else: "") & mark.repr & " / ...`",
+        line,
+      )
 
 proc refuseNotGuard*(guard: NimNode) =
   ## Stops at `not Guard`. The negation of a guard has the one form `!Guard`.

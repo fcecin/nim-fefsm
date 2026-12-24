@@ -18,49 +18,73 @@
 ## * A check runs when the module compiles if the machine is a constant, and
 ##   when a driver is constructed if it is not.
 
-import std/[macros, strutils]
+import std/macros
 import chronos/[asyncloop, timer]
 import ../fsm_core
-import ./[hookgen, identuse, nodes, parts]
-import ./scheduler
+import ./[hookgen, identuse, nodes, parts, scheduler, shared, subsets]
 
 const constructorPrefix* = "new" ## `drive send(...)` declares `newSend`.
 
 # --- Validators and conversions that the generated code calls -------------------
 
+func timerStatesProblem*[S, T, G, E](
+    m: FsmMachine[S, T, G, E], states: set[S]
+): string =
+  ## Validates only the target states of a state timer (independent of its trigger).
+  for state in setMembers(states):
+    if fsm_core.isFinal(m, state):
+      return "state `" & system.`$`(state) &
+        "` is final and has no visit, so this timer can never fire"
+  ""
+
 func timerProblem*[S, T, G, E](
     m: FsmMachine[S, T, G, E], states: set[S], trigger: T
 ): string =
   ## Validates a state timer emitting `trigger` in `states`. Returns `""` if valid.
-  for state in states:
-    if m.isFinal(state):
-      return "state `" & $state & "` is final and has no visit, so this timer can never fire"
-    if trigger notin m.accepts(state):
-      return "timer emits `" & $trigger & "`, which state `" & $state & "` does not accept"
+  for state in setMembers(states):
+    if fsm_core.isFinal(m, state):
+      return "state `" & system.`$`(state) &
+        "` is final and has no visit, so this timer can never fire"
+    if not has(fsm_core.accepts(m, state), trigger):
+      return "timer emits `" & system.`$`(trigger) & "`, which state `" &
+        system.`$`(state) & "` does not accept"
   ""
 
 func unknownGroupText*[S, T, G, E](m: FsmMachine[S, T, G, E], name: string): string =
   ## The message for a group name that `m` does not have, with the names it has.
   result = "unknown group `" & name & "`"
-  for i, group in m.groups:
+  let groups = fsm_core.groups(m)
+  for i, group in system.pairs(groups):
     system.add(result, (if i == 0: " (groups: " else: ", ") & group.name)
-  if system.len(m.groups) > 0:
+  if system.len(groups) > 0:
     system.add(result, ")")
+
+func groupSubjectProblem*[S, T, G, E](
+    m: FsmMachine[S, T, G, E], groupName: string
+): string =
+  ## Validates only the group name and final-state membership of a group timer.
+  let idx = fsm_core.groupIndex(m, groupName)
+  if idx < 0:
+    return drivegen.unknownGroupText(m, groupName)
+  for state in setMembers(fsm_core.groups(m)[idx].states):
+    if fsm_core.isFinal(m, state):
+      return "group `" & groupName & "` contains final state `" & system.`$`(state) & "`"
+  ""
 
 func groupTimerProblem*[S, T, G, E](
     m: FsmMachine[S, T, G, E], groupName: string, trigger: T
 ): string =
   ## Validates a group timer emitting `trigger` in `groupName`.
-  let idx = m.groupIndex(groupName)
+  let idx = fsm_core.groupIndex(m, groupName)
   if idx < 0:
-    return unknownGroupText(m, groupName)
-  let states = m.groups[idx].states
-  for state in states:
-    if m.isFinal(state):
-      return "group `" & groupName & "` contains final state `" & $state & "`"
-    if trigger notin m.accepts(state):
-      return "group timer emits `" & $trigger & "`, which state `" & $state &
-        "` of group `" & groupName & "` does not accept"
+    return drivegen.unknownGroupText(m, groupName)
+  let states = fsm_core.groups(m)[idx].states
+  for state in setMembers(states):
+    if fsm_core.isFinal(m, state):
+      return "group `" & groupName & "` contains final state `" & system.`$`(state) & "`"
+    if not has(fsm_core.accepts(m, state), trigger):
+      return "group timer emits `" & system.`$`(trigger) & "`, which state `" &
+        system.`$`(state) & "` of group `" & groupName & "` does not accept"
   ""
 
 func groupInStateTimer*[S, T, G, E](
@@ -69,7 +93,7 @@ func groupInStateTimer*[S, T, G, E](
   ## Refuses the name of a group in `after` and `at`. The group has a set of
   ## states with its name, so the clause would compile and give each state a timer
   ## of its own, which starts again at each move inside the group.
-  if m.groupIndex(name) < 0:
+  if fsm_core.groupIndex(m, name) < 0:
     ""
   else:
     "`" & name & "` is a group; write `" & clause & "Group " & name &
@@ -78,10 +102,12 @@ func groupInStateTimer*[S, T, G, E](
 
 func activityProblem*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): string =
   ## Validates an async activity attached to `state`.
-  if m.isFinal(state):
-    "state `" & $state & "` is final and has no visit, so this activity can never run"
-  elif m.triggers(state) == {}:
-    "state `" & $state & "` has no local triggers, so this activity cannot emit a valid event"
+  if fsm_core.isFinal(m, state):
+    "state `" & system.`$`(state) &
+      "` is final and has no visit, so this activity can never run"
+  elif setEmpty(fsm_core.triggers(m, state)):
+    "state `" & system.`$`(state) &
+      "` has no local triggers, so this activity cannot emit a valid event"
   else:
     ""
 
@@ -100,6 +126,8 @@ func asTimerStates*[S: enum](states: set[S]): set[S] {.inline.} =
 func asTimerEvent*[Ev, V](val: V, _: typedesc[Ev]): Ev {.inline.} =
   when V is Ev:
     val
+  elif Ev is tuple:
+    result.trigger = val
   else:
     Ev(trigger: val)
 
@@ -120,6 +148,7 @@ type
     handoffMode*: NimNode ## `FsmHandoffMode`
     newDriver*: NimNode ## `newFsmDriver`
     liveCtxBox*: NimNode ## `fefsmLiveCtxBox`
+    activityStates*: NimNode ## `fefsmActivityStates`
     after*, at*, afterGroup*, atGroup*: NimNode
 
   MachineForm = enum
@@ -434,18 +463,14 @@ proc callbackProc(params, code: NimNode): NimNode =
   result.params = params.copyNimTree
 
 proc withLiveCtx(spec: DriveSpec, body: NimNode): NimNode =
-  ## Runs `body` with the context that the driver holds now. A hook can replace
-  ## a value context, so a closure reads it from the live cell. A `ref` context
-  ## is one object, and the parameter of the constructor is as good.
+  ## Runs `body` with the context that the driver holds now. A hook that takes the
+  ## context as `var` can replace it, also when it is a `ref`. So a closure reads it
+  ## from the live cell, and not from the parameter of the constructor.
   let ctxName = spec.target.ctxName
-  let ctxType = spec.target.ctxType
   let held = newDotExpr(spec.liveBox, ident"value")
   quote:
-    when `ctxType` is ref:
-      `body`
-    else:
-      let `ctxName` = `held`
-      `body`
+    let `ctxName` {.used.} = `held`
+    `body`
 
 proc runtimeCheck(problem: NimNode): NimNode =
   ## Stops the construction of a driver when `problem` gives a text.
@@ -513,21 +538,25 @@ proc activityCheck(spec: DriveSpec, activity: ActivityClause): NimNode =
     runtimeCheck(newCall(problemOf, spec.machineValue, state))
   of mfType:
     # A machine of the type can leave the state out.
-    let states = newCall(bindSym"states", spec.machineValue)
+    let isPart =
+      newCall(bindSym"has", newCall(bindSym"states", spec.machineValue), state)
     let check = runtimeCheck(newCall(problemOf, spec.machineValue, state.copyNimTree))
     quote:
-      if `state` in `states`:
+      if `isPart`:
         `check`
 
 proc emitActivityDispatch(spec: DriveSpec): NimNode =
   ## Sets the `activity` of the driver to a proc that starts the activity of a state.
   let stateParam = ident"state"
   let dispatch = nnkCaseStmt.newTree(stateParam)
+  let covered = nnkCurly.newTree()
   for activity in spec.activities:
+    let stNode = newDotExpr(spec.target.stateType, ident(activity.state))
+    covered.add(stNode)
     let start = newCall(activity.routine, spec.target.ctxName)
     dispatch.add(
       nnkOfBranch.newTree(
-        newDotExpr(spec.target.stateType, ident(activity.state)),
+        stNode.copyNimTree,
         newStmtList(nnkReturnStmt.newTree(start)),
       )
     )
@@ -537,10 +566,12 @@ proc emitActivityDispatch(spec: DriveSpec): NimNode =
   let future = spec.activityFuture
   let body = spec.withLiveCtx(dispatch)
   let driver = spec.driver
+  let declare = newCall(spec.syms.activityStates, driver, covered)
   quote:
     proc `routine`(`stateParam`: `stateType`): `future` {.gcsafe, raises: [].} =
       `body`
     `driver`.activity = `routine`
+    `declare`
 
 # --- Timers -----------------------------------------------------------------------
 
@@ -567,11 +598,13 @@ proc timerCode(spec: DriveSpec, timer: TimerClause): TimerCode =
     time:
       case timer.kind
       of tkAfter:
-        timer.time
+        # Wrap in a block so locals in a delay expression cannot hide the context
+        # or collide with later timer clauses.
+        newBlockStmt(timer.time.copyNimTree)
       of tkAt:
         callbackProc(
           nnkFormalParams.newTree(bindSym"Moment"),
-          spec.withLiveCtx(timer.time.copyNimTree),
+          spec.withLiveCtx(newBlockStmt(timer.time.copyNimTree)),
         ),
     register:
       case timer.kind
@@ -590,30 +623,52 @@ proc triggerOf(spec: DriveSpec, event: NimNode): NimNode =
   else:
     event.copyNimTree
 
-proc checkCode(spec: DriveSpec, problem, staticProblem, place: NimNode): NimNode =
+proc checkCode(
+    spec: DriveSpec,
+    problem, staticProblem, place: NimNode,
+    staticSubjectProblem: NimNode = nil,
+): NimNode =
   ## Stops the construction of a driver when `problem` gives a text. For a
   ## constant machine the compiler stops instead, at `place`, if `staticProblem`,
   ## the same problem without the locals of the constructor, is constant too.
+  ## When `staticProblem` depends on the context (e.g. a payload event reading
+  ## it), an optional `staticSubjectProblem` still checks the subject statically.
   let check = runtimeCheck(problem)
   if spec.form != mfConst:
     return check
   let refusal = newCall(bindSym"fefsmRefuse", staticProblem.copyNimTree, place)
+  if staticSubjectProblem.isNil:
+    return quote:
+      when compiles(static(`staticProblem`)):
+        `refusal`
+      else:
+        `check`
+  let subjectRefusal =
+    newCall(bindSym"fefsmRefuse", staticSubjectProblem.copyNimTree, place)
   quote:
     when compiles(static(`staticProblem`)):
       `refusal`
     else:
+      when compiles(static(`staticSubjectProblem`)):
+        `subjectRefusal`
       `check`
 
 proc armTimer(spec: DriveSpec, code: TimerCode, subject, staticSubject: NimNode): NimNode =
   ## Evaluates the event one time, checks the timer, and gives it to the driver.
-  let event = code.event.copyNimTree
+  let event = newBlockStmt(code.event.copyNimTree)
   let eventVar = code.eventVar
+  let subjectCheck =
+    if code.timer.isGroup:
+      newCall(bindSym"groupSubjectProblem", spec.machineValue, staticSubject.copyNimTree)
+    else:
+      newCall(bindSym"timerStatesProblem", spec.machineValue, staticSubject.copyNimTree)
   let check = spec.checkCode(
     newCall(code.problemOf, spec.machineValue, subject, spec.triggerOf(eventVar)),
     newCall(
-      code.problemOf, spec.machineValue, staticSubject.copyNimTree, spec.triggerOf(event)
+      code.problemOf, spec.machineValue, staticSubject.copyNimTree, spec.triggerOf(code.event)
     ),
     code.timer.place,
+    subjectCheck,
   )
   let registration = newCall(
     code.register, spec.driver, subject, code.time.copyNimTree, eventVar
@@ -648,18 +703,21 @@ proc armStateTimer(spec: DriveSpec, code: TimerCode): NimNode =
   let stateSet = newCall(
     bindSym"asTimerStates", qualified(subject, target.states, target.stateType)
   )
+  let stateSetExpr = newBlockStmt(stateSet.copyNimTree)
   let states = genSym(nskLet, "timerStates")
   let arm = spec.armTimer(code, states, stateSet)
   if spec.form == mfType:
     # A machine of a parameterized type can leave some of the states out.
     let known = newCall(bindSym"states", spec.machineValue)
+    let inter = newCall(bindSym"setInter", stateSetExpr, known)
+    let empty = newCall(bindSym"setEmpty", states)
     result = quote do:
-      let `states` = `stateSet` * `known`
-      if `states` != {}:
+      let `states` = `inter`
+      if not `empty`:
         `arm`
   else:
     result = quote do:
-      let `states` = `stateSet`
+      let `states` = `stateSetExpr`
       `arm`
   let name = spec.setName(subject)
   if name.len == 0:
@@ -668,7 +726,14 @@ proc armStateTimer(spec: DriveSpec, code: TimerCode): NimNode =
   let isGroup = newCall(
     bindSym"groupInStateTimer", spec.machineValue, newLit(name), newLit(clause)
   )
-  let groupCheck = spec.checkCode(isGroup, isGroup, subject)
+  var groupCheck = spec.checkCode(isGroup, isGroup, subject)
+  if subject.kind == nnkDotExpr:
+    # An object field can share a group name; a module qualifier has no type.
+    let base = subject[0]
+    let check = groupCheck
+    groupCheck = quote do:
+      when not compiles(typeof(`base`)):
+        `check`
   let message =
     "`" & subject.repr & "` is not a state or visible state set of `" &
     target.machineName & "`; name a group with `" & clause & "Group " & name & ", ...`"
@@ -698,9 +763,25 @@ proc emitTimer(spec: DriveSpec, timer: TimerClause): NimNode =
 
 # --- Callbacks --------------------------------------------------------------------
 
+func hidesContext(callback: CallbackClause, ctxName: NimNode): bool =
+  ## True when a callback parameter has the same name as the `drive` context.
+  for i in 1 ..< callback.params.len:
+    if callback.params[i][0].kind == nnkIdent and callback.params[i][0].eqIdent($ctxName):
+      return true
+  false
+
 proc emitCallback(spec: DriveSpec, kind: CallbackKind): NimNode =
   ## Sets one callback of the driver, after a probe of its code.
   let callback = spec.callbacks[kind]
+  # `withLiveCtx` introduces `let <ctxName> = ...`, which would shadow a callback
+  # parameter that reuses the context's identifier (e.g. `drive poll(s: Search):`
+  # with `onAbort s:`). Wrapping the body in its own block also lets a callback
+  # local reuse the context's name, matching `effect` and `guard` clauses.
+  let code =
+    if callback.hidesContext(spec.target.ctxName):
+      callback.body
+    else:
+      spec.withLiveCtx(newBlockStmt(callback.body))
   newStmtList(
     gcsafeCheck(
       callbackProc(callback.params, callback.body.copyNimTree),
@@ -710,7 +791,7 @@ proc emitCallback(spec: DriveSpec, kind: CallbackKind): NimNode =
     ),
     newAssignment(
       newDotExpr(spec.driver, ident($kind)),
-      callbackProc(callback.params, spec.withLiveCtx(callback.body)),
+      callbackProc(callback.params, code),
     ),
   )
 
@@ -846,6 +927,13 @@ proc emitDrive*(spec: DriveSpec, eventArg, body: NimNode): NimNode =
       gcsafe = true,
       staticChecks = not spec.form.isBuiltPerDriver,
     )
+  if not spec.externalHooks.isNil or (
+    spec.target.guards.len == 0 and spec.target.effects.len == 0 and
+    spec.clauses.unhandled.isNil
+  ):
+    # This block binds no hooks, but the constructor below makes the instance of
+    # `newFsmDriver` (and `step`) that each later block with these types gets.
+    result.add emitBindOnce(spec.target, body, hasHooks = false)
   for activity in spec.activities:
     result.add spec.emitActivityProc(activity)
   if not spec.form.isBuiltPerDriver:

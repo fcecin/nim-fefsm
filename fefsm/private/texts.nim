@@ -14,6 +14,7 @@
 
 import std/strutils
 import ../fsm_core
+import ./subsets
 
 func guardLabels*(guards, negated: openArray[string]): seq[string] =
   ## Formats positive guards as `G` and negated guards as `!G`.
@@ -26,19 +27,53 @@ func braced*(names: openArray[string]): string =
   ## Formats names as a set: `{A, B}`.
   "{" & names.join(", ") & "}"
 
+func nameOf*[X: enum](value: X): string =
+  ## The declared name of an enum value, for models and formatted text. Uses
+  ## `system.$` so a caller-defined `$` for the enum cannot hijack models,
+  ## equivalence verdicts, or rendering across build modes or module boundaries.
+  system.`$`(value)
+
 func setNames*[T](values: set[T]): seq[string] =
   ## The names of the enum values in `values`.
-  for value in values:
-    result.add($value)
+  for value in setMembers(values):
+    system.add(result, texts.nameOf(value))
 
 func bracedSet*[T](values: set[T]): string =
   ## Formats a set of enum values: `{A, B}`. Generic code calls this and not `$`,
   ## because the module of the caller can have a `$` of its own for the set.
-  texts.braced(setNames(values))
+  texts.braced(texts.setNames(values))
 
 func dotQuoted*(text: string): string =
   ## `text` as a quoted string of Graphviz DOT.
-  "\"" & text.multiReplace(("\\", "\\\\"), ("\"", "\\\""), ("\n", "\\n")) & "\""
+  "\"" &
+    text.multiReplace(
+      ("\\", "\\\\"), ("\"", "\\\""), ("\r\n", "\\n"), ("\r", "\\r"), ("\n", "\\n")
+    ) & "\""
+
+const directionWord* = "direction"
+  ## Mermaid's stateDiagram and flowchart lexers read `direction`, whitespace and
+  ## `LR`, `RL`, `TB`, `BT` (or `TD`) as one statement anywhere on a line, even
+  ## inside quotes or across a line break in state diagrams.
+
+func escapeMermaidDirection*(text: string, stateDiagram = true): string =
+  ## Escapes the last letter of `direction` as a Mermaid entity where Mermaid
+  ## could read a `direction` statement (including at line end in state diagrams).
+  result = text
+  let lower = result.toLowerAscii
+  for at in countdown(lower.len - directionWord.len, 0):
+    if not lower.continuesWith(directionWord, at):
+      continue
+    let next = at + directionWord.len
+    let rest = lower[next .. ^1]
+    let value = rest.strip(trailing = false)
+    let ends = stateDiagram and value.len == 0
+    let inside = value.len < rest.len and (
+      value.startsWith("lr") or value.startsWith("rl") or value.startsWith("tb") or
+      value.startsWith("bt") or (not stateDiagram and value.startsWith("td"))
+    )
+    if ends or inside:
+      result =
+        result[0 ..< next - 1] & "#" & $ord(result[next - 1]) & ";" & result[next .. ^1]
 
 func arrowLabel*(
     triggers, guards, negated, effects: openArray[string]
@@ -77,15 +112,41 @@ func hopText*(trigger: string, facts: openArray[string], target: string): string
     result &= "[" & facts.join(", ") & "]"
   result &= " --> " & target
 
+const hopUnit* = 64
+  ## Characters of hop names covered by one unit of `FsmMaxReportHops`.
+
+func hopWeight*(nameLen: int): int =
+  ## Weight a witness hop or cascade step charges against `FsmMaxReportHops`:
+  ## 1, plus 1 per `hopUnit` characters, so long state/label names cannot bypass
+  ## the report memory bound.
+  1 + nameLen div hopUnit
+
 # --- Verification findings ----------------------------------------------------
 
 const contradictionText* =
   "impossible: guard constraints are contradictory (no guard assignment can satisfy them)."
 
+const omittedPathText* =
+  "omitted; report hop budget reached"
+
 func guardLimitText*(state, trigger: string, count: int): string =
   ## The text of the limit of `FsmMaxCandidateGuards` on one `(state, trigger)`.
   "state " & state & " has " & $count & " distinct guards on trigger " & trigger &
     " (verification limit is " & $FsmMaxCandidateGuards & ")"
+
+func tooManyGuardsText*(state, trigger: string): string =
+  ## Text of a `TooManyGuards` finding for `(state, trigger)`.
+  "too many guards: state " & state & " exceeds " & $FsmMaxCandidateGuards &
+    " distinct guards on trigger " & trigger & "."
+
+func satLimitFindingText*(where: string): string =
+  ## Text of a `SatLimitExceeded` finding at `where` (or globally if `where == ""`).
+  if where.len > 0:
+    "sat limit exceeded: " & where & " exceeded FsmMaxSatNodes (" & $FsmMaxSatNodes &
+      ") solver nodes; simplify exhaustive guard constraints."
+  else:
+    "sat limit exceeded: guard constraints exceeded FsmMaxSatNodes (" & $FsmMaxSatNodes &
+      ") solver nodes; simplify exhaustive guard constraints."
 
 func unhandledText*(state, trigger, facts, path: string): string =
   "unhandled: state " & state & " accepts " & trigger &

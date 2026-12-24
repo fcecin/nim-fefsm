@@ -1,31 +1,31 @@
-## Tests that `build`, `buildVerified`, and `addText` work with minimal imports.
+## Tests that `build`, `verified`, and `addText` work with minimal imports
+## and without calling `notation(...)`.
 
 import std/unittest
 import fefsm/fsm_uml
 from fefsm/fsm_core import FsmMachine, FsmNoGuard, FsmNoEffect
 from fefsm/fsm_core import nil
+from fefsm/fsm_verification import verified
 
 type
   A = enum X, Y
   B = enum Go
   C = enum Ping
 
-notation(A, B, FsmNoGuard, FsmNoEffect)
 type M = FsmMachine[A, B, FsmNoGuard, FsmNoEffect]
 
 type
   P = enum P0, P1
   Q = enum Hop, Stay
 
-notation(P, Q, FsmNoGuard, C)
 type N = FsmMachine[P, Q, FsmNoGuard, C]
 
 suite "Minimal imports":
-  test "uml macros bind internal symbols without requiring full fefsm import":
+  test "uml macros bind internal symbols without requiring full fefsm import or notation":
     let built = M.build(initial = X, final = {Y}):
       X -- Go --> Y
-    const checked = M.buildVerified(initial = X, final = {Y}):
-      X -- Go --> Y
+    const checked = verified(M.build(initial = X, final = {Y}) do:
+      X -- Go --> Y)
     var added = M.build(initial = X):
       discard
     added.addText("X -- Go --> Y")
@@ -34,7 +34,7 @@ suite "Minimal imports":
       fsm_core.transitions(checked, X).len == 1
       fsm_core.transitions(added, X).len == 1
 
-  test "groups, constraints, and start arrows work with minimal imports":
+  test "groups, constraints, and start arrows work with minimal imports and no notation":
     let rich = N.build(initial = P0 / {Ping}, final = {P1}, ambient = {Stay}):
       group r = {P0}
       r.entry / {Ping}

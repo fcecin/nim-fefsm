@@ -6,7 +6,7 @@ Asking -- Got --> Done
 -- slow answer, then fast
 Idle -- Begin --> Asking
 activity 0 asks the server
-Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+Asking -- Timeout[CanRetry] --> Backoff
 driver cancels activity 0
 Backoff -- Tick --> Asking
 activity 1 asks the server
@@ -15,11 +15,11 @@ Asking -- Got --> Done
 -- retries exhausted
 Idle -- Begin --> Asking
 activity 0 asks the server
-Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+Asking -- Timeout[CanRetry] --> Backoff
 driver cancels activity 0
 Backoff -- Tick --> Asking
 activity 1 asks the server
-Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+Asking -- Timeout[CanRetry] --> Backoff
 driver cancels activity 1
 Backoff -- Tick --> Asking
 activity 2 asks the server
@@ -28,7 +28,7 @@ driver cancels activity 2
 -- one retry, no answer
 Idle -- Begin --> Asking
 activity 0 asks the server
-Asking -- Timeout[CanRetry] / {CountRetry} --> Backoff
+Asking -- Timeout[CanRetry] --> Backoff
 driver cancels activity 0
 Backoff -- Tick --> Asking
 activity 1 asks the server

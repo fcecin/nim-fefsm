@@ -131,11 +131,7 @@ suite "Erasure and FsmModel":
       b == FsmBits()
       hash(b) == hash(FsmBits())
 
-  test "validateModel rejects out-of-range declared, ambientDeclared, partsStepped, and missing guardPart":
-    # Regression: validateModel previously did not range-check `declared`, `ambientDeclared`,
-    # or per-transition `partsStepped`, and did not enforce that models carrying `triggerPart`
-    # provenance alongside guards also supply `guardPart`, allowing malformed manual FsmModels
-    # to crash downstream in verify/equivalent/compose.
+  test "validateModel rejects out-of-range declared, ambientDeclared, and laterGuards":
     let m = M.build(initial = Idle, final = {Done}):
       Idle -- Go[G1] --> Done
       Idle -- Go[!G1] --> Done
@@ -152,16 +148,10 @@ suite "Erasure and FsmModel":
     expect AssertionDefect:
       validateModel(badAmbDecl)
 
-    var badPartsStepped = base
-    badPartsStepped.transitions[0][0].partsStepped = toBits([70_000])
+    var badLaterGuards = base
+    badLaterGuards.laterGuards.incl(99)
     expect AssertionDefect:
-      validateModel(badPartsStepped)
-
-    var badGuardPart = base
-    badGuardPart.triggerPart = @[0, 0, 0]
-    badGuardPart.guardPart = @[]
-    expect AssertionDefect:
-      validateModel(badGuardPart)
+      validateModel(badLaterGuards)
 
   test "checkModel lists each error, and validateModel raises the first one":
     proc raised(m: FsmModel): string =
@@ -191,8 +181,7 @@ suite "Erasure and FsmModel":
     bad.exclusives = @[toBits([0, 30])]
     bad.exhaustives = @[toBits([31])]
     bad.implications = @[(0, 32)]
-    bad.triggerPart = @[0, 70_000]
-    bad.guardPart = @[-1]
+    bad.laterGuards.incl(35)
     bad.stateTriggers[0].incl(40)
     bad.ambient[0].incl(41)
     bad.entries[0] = @[23]
@@ -203,7 +192,6 @@ suite "Erasure and FsmModel":
     bad.transitions[0][0].guards = @[33]
     bad.transitions[0][0].negated = @[34]
     bad.transitions[0][0].effects = @[25]
-    bad.transitions[0][0].partsStepped.incl(70_001)
     let errors = checkModel(bad)
     check:
       errors == @[
@@ -218,10 +206,7 @@ suite "Erasure and FsmModel":
         "FsmModel exclusive guard 30 is out of range",
         "FsmModel exhaustive guard 31 is out of range",
         "FsmModel implication guard is out of range",
-        "FsmModel triggerPart length must be 0 or 3",
-        "FsmModel triggerPart entry 70000 is out of range (0 .. 65535)",
-        "FsmModel guardPart length must be 0 or 2",
-        "FsmModel guardPart entry -1 is out of range (0 .. 65535)",
+        "FsmModel laterGuards entry 35 is out of range",
         "FsmModel state trigger 40 is out of range",
         "FsmModel ambient trigger 41 is out of range",
         "FsmModel entry effect 23 is out of range",
@@ -232,7 +217,6 @@ suite "Erasure and FsmModel":
         "FsmModel guard 33 is out of range",
         "FsmModel negated guard 34 is out of range",
         "FsmModel effect 25 is out of range",
-        "FsmModel transition partsStepped entry 70001 is out of range (0 .. 65535)",
       ]
       raised(bad) == errors[0]
 
@@ -249,3 +233,102 @@ suite "Erasure and FsmModel":
     var long = good
     long.entries.setLen(6)
     check checkModel(long) == @["FsmModel per-state tables must have length 4"]
+
+  test "an importer of fsm_erasure can name each SatOutcome of tryIsSatisfiable (C02-03)":
+    let model = FsmModel(guards: @["A", "B"], exclusives: @[toBits([0, 1])])
+    check:
+      model.tryIsSatisfiable(toBits([0]), FsmBits()) == satPossible
+      model.tryIsSatisfiable(toBits([0, 1]), FsmBits()) == satImpossible
+      satTooLarge is SatOutcome
+
+  test "toModel accepts enums with a value named `low` not at ordinal 0 (L12B-01)":
+    type
+      Charge {.pure.} = enum
+        full, low, empty
+      Act {.pure.} = enum
+        drain, low
+      Fact {.pure.} = enum
+        worn, low
+      Sound {.pure.} = enum
+        beep, low
+      Battery = FsmMachine[Charge, Act, Fact, Sound]
+    let battery = Battery.init(initial = Charge.full, final = {Charge.empty})
+    check compiles(toModel(battery))
+    when compiles(toModel(battery)):
+      let model = toModel(battery)
+      check:
+        model.states == @["full", "low", "empty"]
+        model.triggers == @["drain", "low"]
+        model.guards == @["worn", "low"]
+        model.effects == @["beep", "low"]
+
+  test "allValidFactsCovered with empty earlier handles contradictory models (L33A1-04)":
+    let emptyEarlier: seq[tuple[guards, negated: FsmBits]] = @[]
+    var unsat = FsmModel(
+      states: @["A"],
+      triggers: @["Go"],
+      guards: @["G1"],
+      initial: 0,
+      exclusives: @[],
+      exhaustives: @[toBits([0])],
+      implications: @[],
+      transitions: @[@[]],
+      entries: @[@[]],
+      exits: @[@[]],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+    )
+    # Satisfiable (`G1 = true`): empty earlier covers nothing.
+    check:
+      unsat.tryAllValidFactsCovered(emptyEarlier) == gcFalse
+      not unsat.allValidFactsCovered(emptyEarlier)
+    # Contradictory (`G1` must hold, `G1` implies `G2`, `{G1, G2}` exclusive): 0 valid assignments.
+    unsat.guards = @["G1", "G2"]
+    unsat.exclusives = @[toBits([0, 1])]
+    unsat.implications = @[(0, 1)]
+    check:
+      unsat.tryAllValidFactsCovered(emptyEarlier) == gcTrue
+      unsat.allValidFactsCovered(emptyEarlier)
+
+  test "tryIsTransitionSatisfiable skips unconstrained global re-solve (L34A1-01)":
+    # PHP(9, 8) gated by `g0`: trivial under `g0 = true`, exponential from empty.
+    var guards: seq[string]
+    for idx in 0 .. 76:
+      guards.add("G" & $idx)
+    var exclusives: seq[FsmBits] = @[toBits([0, 73]), toBits([74, 75])]
+    var exhaustives: seq[FsmBits] = @[toBits([0, 73])]
+    for i in 0 .. 8:
+      var clause = toBits([73])
+      for j in 0 .. 7:
+        clause.incl(1 + i * 8 + j)
+      exhaustives.add(clause)
+    for j in 0 .. 7:
+      var clause = FsmBits()
+      for i in 0 .. 8:
+        clause.incl(1 + i * 8 + j)
+      exclusives.add(clause)
+    let m = FsmModel(
+      states: @["S0"],
+      triggers: @["T0"],
+      guards: guards,
+      initial: 0,
+      exclusives: exclusives,
+      exhaustives: exhaustives,
+      implications: @[],
+      transitions: @[@[]],
+      entries: @[@[]],
+      exits: @[@[]],
+      stateTriggers: @[toBits([0])],
+      ambient: @[FsmBits()],
+    )
+    let tr = FsmModelTransition(triggers: toBits([0]), guards: @[73], target: 0)
+    let earlier = @[(guards: toBits([76]), negated: FsmBits())]
+    check:
+      m.tryIsTransitionSatisfiable(tr, earlier) == gcTrue
+      m.isTransitionSatisfiable(tr, earlier)
+    # Also with an unrelated exhaustive clause outside `rc`.
+    var m2 = m
+    m2.exhaustives.add(toBits([74, 75]))
+    check:
+      m2.tryIsTransitionSatisfiable(tr, earlier) == gcTrue
+      m2.isTransitionSatisfiable(tr, earlier)

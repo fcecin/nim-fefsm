@@ -21,6 +21,10 @@ const FsmMaxProductStates* = 65_536
   ## Default upper bound on reachable product states explored by `compose` when
   ## `FsmCircuit.maxStates` is `0`.
 
+const FsmMaxProductTransitions* = 4_194_304
+  ## Default upper bound on total product transitions explored by `compose` when
+  ## `FsmCircuit.maxTransitions` is `0`. Prevents `states * branches` OOM blowups.
+
 type
   FsmWire* = object
     ## Connects `effect` of `fromPart` to `trigger` of `toPart`.
@@ -38,6 +42,34 @@ type
     maxStates*: int
       ## Upper bound on reachable product states explored by `compose`
       ## (`0` defaults to `FsmMaxProductStates`).
+    maxTransitions*: int
+      ## Upper bound on total product transitions explored by `compose`
+      ## (`0` defaults to `FsmMaxProductTransitions`). Guard branches that yield
+      ## no transition (e.g., ended by a finding or capped by `maxStates`), each
+      ## stored `Incompatible` finding, heavy guard-fact retention (>32 facts per
+      ## branch), and each full 32 effects of a transition count too.
+
+  FsmVerifiedCircuit* = object
+    ## Proof-carrying wrapper around a `FsmCircuit` that passed `verify(compose(net))`.
+    ## Construct at compile time with `verified(net)` or at runtime with
+    ## `verifyCircuit(net)`, then bind live drivers with `bindCircuit`.
+    verified: bool
+    spec: FsmCircuit
+
+func makeVerifiedCircuit*(net: FsmCircuit): FsmVerifiedCircuit =
+  ## Internal constructor used by `fefsm/fsm_composition` after `verify(compose(net)).ok`.
+  FsmVerifiedCircuit(verified: true, spec: net)
+
+func isVerified*(v: FsmVerifiedCircuit): bool {.inline.} =
+  ## True when `v` was constructed by `verified(net)` or `verifyCircuit(net)`
+  ## (false for a default-initialized zero value).
+  v.verified
+
+func circuitOf*(v: FsmVerifiedCircuit): lent FsmCircuit {.inline.} =
+  ## Read-only view of the underlying verified `FsmCircuit`.
+  if not v.verified:
+    raiseAssert "FsmVerifiedCircuit is uninitialized; construct it with `verified(net)` or `verifyCircuit(net)`"
+  v.spec
 
 func initCircuit*(
     open = false, occurrences = 1, maxStates = FsmMaxProductStates
@@ -88,19 +120,22 @@ func wire*[S1, T1, G1, E1, S2, T2, G2, E2](
 ): FsmWire =
   ## The wire from `effect` of the part `fromPart` to `trigger` of the part
   ## `toPart`. The machines are the ones of the two parts. Raises
-  ## `AssertionDefect` when `net` has no such part, or when a machine is not
-  ## the one of its part.
+  ## `AssertionDefect` when `net` has no such part, or when a part does not have the
+  ## name of `effect` or `trigger` at the same position. Another machine with that
+  ## name there passes, and the wire is the same.
   result = FsmWire(
-    fromPart: net.knownPart(fromPart),
+    fromPart: circuit.knownPart(net, fromPart),
     effect: fsm_erasure.effectIndex(fromMachine, effect),
-    toPart: net.knownPart(toPart),
+    toPart: circuit.knownPart(net, toPart),
     trigger: fsm_erasure.triggerIndex(toMachine, trigger),
   )
   checkElement(
-    "effect", fromPart, $effect, result.effect, net.parts[result.fromPart].effects
+    "effect", fromPart, texts.nameOf(effect), result.effect,
+    net.parts[result.fromPart].effects,
   )
   checkElement(
-    "trigger", toPart, $trigger, result.trigger, net.parts[result.toPart].triggers
+    "trigger", toPart, texts.nameOf(trigger), result.trigger,
+    net.parts[result.toPart].triggers,
   )
 
 func addWire*[S1, T1, G1, E1, S2, T2, G2, E2](
@@ -113,8 +148,9 @@ func addWire*[S1, T1, G1, E1, S2, T2, G2, E2](
     trigger: T2,
 ) =
   ## Adds the typed `wire` to `net.wires`.
-  net.wires.add(
-    circuit.wire(net, fromPart, fromMachine, effect, toPart, toMachine, trigger)
+  system.add(
+    net.wires,
+    circuit.wire(net, fromPart, fromMachine, effect, toPart, toMachine, trigger),
   )
 
 func partLabel(net: FsmCircuit, part: int): string =
@@ -204,6 +240,8 @@ func checkCircuit*(net: FsmCircuit): seq[string] =
     )
   if net.maxStates < 0:
     result.add("circuit maxStates must be >= 0")
+  if net.maxTransitions < 0:
+    result.add("circuit maxTransitions must be >= 0")
   result.checkWires(net)
 
 func validateCircuit*(net: FsmCircuit) =
@@ -221,11 +259,16 @@ func wireText(net: FsmCircuit, wire: FsmWire): string =
 
 func flowchartQuoted(text: string): string =
   ## `text` as a quoted label of a Mermaid flowchart. Mermaid reads such a label as
-  ## HTML, and as Markdown when it begins with a backtick.
+  ## HTML, and as Markdown when it begins with a backtick. Escapes `direction`
+  ## before `LR`/`RL`/`TB`/`BT`/`TD` because Mermaid's flowchart lexer matches
+  ## `.*direction\s+(?:LR|RL|TB|BT|TD)` even inside quotes.
   "\"" &
-    text.multiReplace(
-      ("#", "#35;"), ("&", "#amp;"), ("\"", "#quot;"), ("<", "#lt;"), ("`", "#96;"),
-      ("\n", "<br>"),
+    escapeMermaidDirection(
+      text.multiReplace(
+        ("#", "#35;"), ("&", "#amp;"), ("\"", "#quot;"), ("<", "#lt;"), ("`", "#96;"),
+        ("\r\n", "<br>"), ("\r", "<br>"), ("\n", "<br>"),
+      ),
+      stateDiagram = false,
     ) & "\""
 
 func toMermaid*(net: FsmCircuit): string =

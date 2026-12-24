@@ -46,8 +46,11 @@ proc problemOf(facts: set[GateGuard]): string =
 
   unchecked: seq[Case] = @[
     (
-      "unchecked", 0, "a violated guard constraint is not checked",
-      "doAssert problemOf({Ready, Fast}) == \"\"\n", "",
+      "unchecked", 0, "a violated guard constraint is not checked, and the step fires nothing",
+      "doAssert problemOf({Ready, Fast}) == \"\"\n" &
+        "var state = gate.initial\n" &
+        "doAssert not gate.step(Facts(holding: {Ready, Fast}), state, Go).handled\n",
+      "",
     )
   ]
 
@@ -58,8 +61,6 @@ import fefsm
 # The check of a builder is the one of the library, also when the module of the
 # caller has a more exact `verify`.
 func verify[S, T, G](m: FsmMachine[S, T, G, FsmNoEffect]): seq[string] {.used.} = @[]
-func guardLimitProblem[S, T, G](m: FsmMachine[S, T, G, FsmNoEffect]): string {.used.} =
-  "HIJACKED"
 
 machine fetch(cache: bool):
   initial Idle
@@ -100,6 +101,19 @@ machine crowded(all: bool):
   Open -- Close --> Shut
   triggers Open, Close
 
+machine early(mode: int):
+  initial Opened
+  final Closed
+  if mode == 1:
+    return EarlyMachine.init(initial = Opened, final = {Closed})
+  let picked =
+    if mode == 2:
+      return EarlyMachine.init(initial = Opened, final = {Closed})
+    else:
+      Opened
+  picked -- Latch --> Closed
+  triggers Opened, Latch
+
 proc problemOf(build: proc()): string =
   try:
     build()
@@ -127,6 +141,8 @@ doAssert fefsm.verify(invalid).len > 0
 doAssert problemOf(proc() = discard fetch(false)) == ""
 doAssert fefsm.verify(fetch(false)).len == 1
 doAssert problemOf(proc() = discard crowded(true)) == ""
+doAssert problemOf(proc() = discard early(1)) == ""
+doAssert problemOf(proc() = discard early(2)) == ""
 """ & uncheckedText,
       "",
     )
@@ -148,8 +164,11 @@ const good = fetch(true)
 doAssert fefsm.verify(good).len == 0
 doAssert problemOf(proc() = discard crowded(false)) == ""
 let tooMany = problemOf(proc() = discard crowded(true))
-doAssert tooMany.startsWith("machine `crowded` cannot be verified: state Open has 17 distinct guards")
-doAssert tooMany.endsWith("declare it as `machine unchecked crowded(...)` to skip this check")
+doAssert "machine `crowded` failed verification (" in tooMany
+doAssert "too many guards: state Open exceeds 16 distinct guards on trigger Close." in tooMany
+doAssert problemOf(proc() = discard early(0)) == ""
+doAssert "machine `early` failed verification (" in problemOf(proc() = discard early(1))
+doAssert "machine `early` failed verification (" in problemOf(proc() = discard early(2))
 """ & uncheckedText,
       "",
     ),
@@ -181,6 +200,7 @@ machine valve(two: bool):
   triggers Shut, {Turn, Burst}
 
 type DoorMachineValue = FsmMachine[DoorState, DoorTrigger, FsmNoGuard, FsmNoEffect]
+useNotation(DoorMachineValue)
 
 var byHand = DoorMachineValue.init(initial = Closed)
 byHand.add(Closed -- Open)

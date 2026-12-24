@@ -506,6 +506,42 @@ implement m(c: C):
     "`final` must be declared at the top level of `machine`, not inside control flow",
   ),
   (
+    "m_param_bare_return",
+    9,
+    "a builder rejects a bare return that would give an empty machine (L8B-01)",
+    """machine bad(cache: bool):
+  initial Idle
+  final Done
+  Idle -- Go --> Busy
+  Busy -- Finish --> Done
+  triggers Idle, Go
+  if not cache:
+    triggers Busy, Finish
+    return
+  Busy -- Miss --> Idle
+  triggers Busy, {Finish, Miss}
+""",
+    "a bare `return` would give an empty machine",
+  ),
+  (
+    "m_param_bare_break",
+    9,
+    "a builder rejects a bare break outside a loop or block (L8B-01)",
+    """machine bad(cache: bool):
+  initial Idle
+  final Done
+  Idle -- Go --> Busy
+  Busy -- Finish --> Done
+  triggers Idle, Go
+  if not cache:
+    triggers Busy, Finish
+    break
+  Busy -- Miss --> Idle
+  triggers Busy, {Finish, Miss}
+""",
+    "a bare `break` outside a loop or block would give an empty machine",
+  ),
+  (
     "m_exhaustive_empty",
     4,
     "machine exhaustive {} reports at least one guard",
@@ -839,6 +875,50 @@ discard m
     "type mismatch",
   ),
   (
+    "u_build_bare_break",
+    9,
+    "build rejects a bare break that would leave its hidden block (L10B-01)",
+    """type
+  S = enum A, B
+  T = enum Go
+  M = FsmMachine[S, T, FsmNoGuard, FsmNoEffect]
+
+proc make(short: bool): M =
+  M.build(initial = B, final = {A}):
+    if short:
+      break
+    B -- Go --> A
+
+discard make(true)
+""",
+    "a bare `break` outside a loop or block would give an empty machine",
+  ),
+  (
+    "u_build_inner_break_ok",
+    0,
+    "build keeps a break inside a user loop and a return (L10B-01)",
+    """type
+  S = enum A, B
+  T = enum Go
+  M = FsmMachine[S, T, FsmNoGuard, FsmNoEffect]
+
+proc make(early: bool): M =
+  result = M.init(initial = A)
+  let made = M.build(initial = B, final = {A}):
+    for state in [B, A]:
+      if state == A:
+        break
+      state -- Go --> A
+    if early:
+      return
+  result = made
+
+doAssert make(false).initial == B and make(false).transitions(B).len == 1
+doAssert make(true).initial == A and make(true).transitions(B).len == 0
+""",
+    "",
+  ),
+  (
     "m_cond_group_collides_state",
     5,
     "parameterized machine rejects conditional group colliding with state name",
@@ -1098,6 +1178,55 @@ drive m(c: C):
   afterGroup Asking, 10.milliseconds, Timeout
 """,
     "unknown group `Asking` (groups: active)",
+  ),
+  (
+    "d_after_group_typo_context_event",
+    18,
+    "afterGroup rejects a name that is no group when the event reads the context (L20B-02)",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  group active = {Asking}
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type
+  Ev = object
+    trigger: MTrigger
+    tag: string
+  C = ref object
+    tag: string
+
+drive m(c: C, ev: Ev):
+  afterGroup typoReg, 10.milliseconds, Ev(trigger: MTrigger.Timeout, tag: c.tag)
+""",
+    "unknown group `typoReg` (groups: active)",
+  ),
+  (
+    "d_after_final_context_event",
+    17,
+    "after rejects a final state statically even when the event reads the context (L20B-02)",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial Asking
+  final Done
+  Asking -- Timeout --> Done
+  triggers Asking, Timeout
+
+type
+  Ev = object
+    trigger: MTrigger
+    tag: string
+  C = ref object
+    tag: string
+
+drive m(c: C, ev: Ev):
+  after Done, 10.milliseconds, Ev(trigger: MTrigger.Timeout, tag: c.tag)
+""",
+    "state `Done` is final and has no visit, so this timer can never fire",
   ),
   (
     "d_unknown_clause",
@@ -1362,20 +1491,32 @@ drive m(c: C):
   ),
   (
     "u_build_verified_rejects_defect",
-    8,
-    "M.buildVerified rejects machine with verification defect at compile time",
+    7,
+    "verified(M.build(...)) rejects machine with verification defect at compile time",
     """type
   S = enum A, B
   T = enum Go
   G = enum Ok
-notation(S, T, G, FsmNoEffect)
 type M = FsmMachine[S, T, G, FsmNoEffect]
 
-const bad = M.buildVerified(initial = A, final = {B}):
-  A -- Go[Ok] --> B
+const bad = verified(M.build(initial = A, final = {B}) do:
+  A -- Go[Ok] --> B)
 discard bad
 """,
     "unhandled: state A accepts Go",
+  ),
+  (
+    "u_chained_slash_rejected",
+    5,
+    "chained `/` is rejected in machine declarations",
+    """machine m:
+  initial A
+  final B
+  effects E1, E2
+  A -- Go / E1 / E2 --> B
+  triggers A, Go
+""",
+    "chained `/` is not allowed",
   ),
   (
     "c_generic_unhandled_bad_constraint",
@@ -2326,6 +2467,933 @@ d.start(Go)
 doAssert d.isFinal and c.n == 1
 """,
     "",
+  ),
+  (
+    "d_callback_local_reuses_ctx",
+    0,
+    "a local in a drive callback or at expression can reuse the context name (L8B-02)",
+    """machine m:
+  initial A
+  final B
+  effects Ring
+  A -- Go / {Ring} --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[string]
+
+proc note(c: C, text: string) = c.log.add(text)
+
+drive m(c: C):
+  effect Ring:
+    c.note("effect")
+    let c = "local"
+    doAssert c == "local"
+  at A, (let c = Moment.high; c), Go
+  onStep fired:
+    c.note("step")
+    let c = $fired
+    doAssert c == "A -- Go / {Ring} --> B"
+
+let ctx = C()
+let d = newM(ctx)
+d.start(Go)
+doAssert d.isFinal and ctx.log == @["effect", "step"]
+""",
+    "",
+  ),
+  (
+    "d_timer_caller_dollar",
+    15,
+    "a drive error names declared state and trigger rather than caller `$` (L10B-02)",
+    """machine m:
+  initial A
+  final Done
+  A -- Go --> B
+  B -- Finish --> Done
+  triggers A, Go
+  triggers B, Finish
+
+func `$`(state: MState): string {.used.} = "state number " & $ord(state)
+func `$`(trigger: MTrigger): string {.used.} = "trigger number " & $ord(trigger)
+
+type C = ref object
+
+drive m(c: C):
+  after B, 10.milliseconds, Go
+""",
+    "timer emits `Go`, which state `B` does not accept",
+  ),
+  (
+    "d_impure_caller_dollar",
+    0,
+    "drive compiles when caller `$` for state, trigger, or effect has side effects (L10B-02)",
+    """machine m:
+  initial A
+  final B
+  effects Note
+  A -- Go / {Note} --> B
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    id: int
+  C = ref object
+    seen: int
+
+var calls = 0
+proc `$`(state: MState): string {.used.} =
+  inc calls
+  system.`$`(state)
+proc `$`(trigger: MTrigger): string {.used.} =
+  inc calls
+  system.`$`(trigger)
+proc `$`(effect: MEffect): string {.used.} =
+  inc calls
+  system.`$`(effect)
+
+drive m(c: C, ev: Ev):
+  effect Note:
+    c.seen = ev.id
+  activity A:
+    return Ev(trigger: Go, id: 7)
+  after A, 1.hours, Ev(trigger: Go, id: 1)
+
+let c = C()
+let d = newM(c)
+d.start()
+waitFor d.waitFinal().wait(2.seconds)
+doAssert c.seen == 7 and calls == 0
+waitFor d.close()
+""",
+    "",
+  ),
+  (
+    "d_after_locals_keep_scope",
+    0,
+    "locals in drive timer expressions do not leak into later clauses (L10B-03)",
+    """machine m:
+  initial A
+  final Done
+  A -- Go --> B
+  B -- Go --> Done
+  triggers A, Go
+  triggers B, Go
+
+type C = ref object
+  inner: C
+  delay: Duration
+
+drive m(c: C):
+  after (let c = c.inner; {A}), (let c = c.inner; c.delay), (let c = c.inner; Go)
+  after B, c.delay, Go
+  after B, (let d = c.delay; d), Go
+  after B, (let d = c.delay; d + d), Go
+
+let wired = newM(C(inner: C(delay: ZeroDuration), delay: 1.hours))
+wired.start()
+waitFor sleepAsync(20.milliseconds)
+doAssert wired.state == MState.B and wired.snapshot.armedTimers == 3
+waitFor wired.close()
+""",
+    "",
+  ),
+  (
+    "c_guard_caller_dollar",
+    0,
+    "a guarded step compiles and names declared guards when the caller defines `$` for them (L11A-01)",
+    """import std/strutils
+
+machine gate:
+  initial Idle
+  final Done
+  exclusive Ready, Fast
+  Idle -- Go[!Ready]
+  Idle -- Go[!Fast] --> Done
+  triggers Idle, Go
+
+# `%` can raise `ValueError`, while `resolve` is `{.raises: [].}`.
+proc `$`(guard: GateGuard): string {.used.} = "guard $1" % [$ord(guard)]
+
+type Facts = object
+  holding: set[GateGuard]
+
+proc holds(facts: Facts, guard: GateGuard): bool = guard in facts.holding
+
+var state = gate.initial
+var message = ""
+try:
+  discard gate.step(Facts(holding: {Ready, Fast}), state, Go)
+except AssertionDefect as problem:
+  message = problem.msg
+doAssert message ==
+  "guard constraint violated in state Idle on trigger Go: evaluated guards " &
+  "{Ready, Fast} with holding facts {Ready, Fast}"
+""",
+    "",
+  ),
+  (
+    "i_fmt_computed_pattern",
+    0,
+    "an effect receives the event for computed fmt patterns, named delimiters, and local const patterns (L13B-02)",
+    """import std/[strformat, strutils]
+
+machine m:
+  initial A
+  final B
+  effects Dedented, Stripped, Named, Reordered, Constant
+  A -- Go / {Dedented, Stripped, Named, Reordered, Constant} --> B
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    id: int
+  C = ref object
+    log: seq[string]
+
+implement m(c: C, ev: Ev):
+  effect Dedented = c.log.add("  id={ev.id}".dedent(2).fmt)
+  effect Stripped = c.log.add("  id={ev.id}".strip.fmt)
+  effect Named = c.log.add(fmt("id=<ev.id>", openChar = '<', closeChar = '>'))
+  effect Reordered = c.log.add(fmt(openChar = '<', closeChar = '>', pattern = "id=<ev.id>"))
+  effect Constant:
+    const line = "id={ev.id}"
+    c.log.add(line.fmt)
+
+let c = C()
+var st = MState.A
+discard m.step(c, st, Ev(trigger: MTrigger.Go, id: 7))
+doAssert c.log == @["id=7", "id=7", "id=7", "id=7", "id=7"]
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_scope_shadows_event",
+    0,
+    "a local of a pragma block or a `case` selector shadows the implicit event (L16B-01)",
+    """machine m:
+  initial A / {Boot, Count}
+  final B
+  effects Boot, Count
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[string]
+
+implement m(c: C):
+  effect Boot:
+    {.cast(gcsafe).}:
+      let event = "boot"
+    c.log.add(event)
+  effect Count:
+    case (let event = c.log.len; event)
+    of 0: c.log.add("none")
+    else: c.log.add("after " & $event)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.log == @["boot", "after 1"]
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_case_selector_reads_event",
+    11,
+    "a `case` selector reading the event still triggers lifecycle refusal (L16B-01)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+
+implement m(c: C):
+  effect Boot:
+    case (let event = ord(event); event)
+    of 0: discard
+    else: discard
+""",
+    "effect `Boot` reads the event",
+  ),
+  (
+    "i_fmt_backslash",
+    0,
+    "fmt patterns with raw backslash strings, doubled quotes, and escaped colons/braces parse like std/strformat (L17B-01)",
+    """import std/[strformat, strutils]
+
+machine m:
+  initial A / {Boot}
+  final B
+  effects Boot, Slashed, Quoted, Chosen, Braced
+  A -- Go / {Slashed, Quoted, Chosen, Braced} --> B
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    path: string
+  C = ref object
+    loud: bool
+    log: seq[string]
+
+implement m(c: C, ev: Ev):
+  effect Boot = c.log.add(fmt"{if c.loud\: (let ev = 1; ev) else\: 2}")
+  effect Slashed = c.log.add(fmt("{ev.path.replace(r\"\\\", \"/\")}"))
+  effect Quoted = c.log.add(fmt("{ev.path.replace(r\"a\"\"\\\", \"/\")}"))
+  effect Chosen = c.log.add(fmt"{if c.loud\: ev.path else\: c.log[0]}")
+  effect Braced = c.log.add(fmt"{$(\{ev.path: 1\})}")
+
+let c = C(loud: true)
+var st = MState.A
+m.start(c, st)
+discard m.step(c, st, Ev(trigger: MTrigger.Go, path: "a\"\\b"))
+doAssert c.log == @["1", "a\"/b", "/b", "a\"\\b", "[(\"a\\\"\\\\b\", 1)]"]
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_calls_event_routine",
+    0,
+    "a lifecycle effect can call a routine or bind a generic param with the name of the event (L18B-01)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot, Note
+  A -- Go / {Note} --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[string]
+
+proc event(c: C, name: string) = c.log.add(name)
+
+implement m(c: C):
+  effect Boot:
+    proc keep[event](x: event): event = x
+    event(c, keep("boot"))
+    event c, "ready"
+  effect Note = c.log.add($event)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+discard m.step(c, st, MTrigger.Go)
+doAssert c.log == @["boot", "ready", "Go"]
+""",
+    "",
+  ),
+  (
+    "i_unnamed_head_parameters",
+    0,
+    "`_` in the head of implement and fefsmEffect context name compile and run cleanly (L18B-02)",
+    """machine m:
+  initial A
+  final B
+  guards Ready
+  effects Note
+  A -- Go[Ready] / {Note} --> B
+  A -- Go[!Ready] --> A
+  triggers A, Go
+
+type
+  Ev = object
+    trigger: MTrigger
+    id: int
+  C = ref object
+    ready: bool
+    notes: int
+  Quiet = ref object
+  Dual = ref object
+  Clash = ref object
+    notes: int
+
+implement m(c: C, _: Ev):
+  guard Ready = c.ready
+  effect Note = inc c.notes
+
+implement m(_: Quiet, ev: Ev):
+  guard Ready = ev.id > 0
+  effect Note: discard
+
+implement m(_: Dual, _: Ev):
+  guard Ready = true
+  effect Note: discard
+
+implement m(fefsmEffect: Clash, _: Ev):
+  guard Ready = true
+  effect Note = inc fefsmEffect.notes
+
+let c = C(ready: true)
+var st = MState.A
+discard m.step(c, st, Ev(trigger: MTrigger.Go, id: 1))
+doAssert st == MState.B and c.notes == 1
+let quiet = Quiet()
+st = MState.A
+discard m.step(quiet, st, Ev(trigger: MTrigger.Go, id: 0))
+doAssert st == MState.A
+let dual = Dual()
+st = MState.A
+discard m.step(dual, st, Ev(trigger: MTrigger.Go, id: 0))
+doAssert st == MState.B
+let clash = Clash()
+st = MState.A
+discard m.step(clash, st, Ev(trigger: MTrigger.Go, id: 0))
+doAssert st == MState.B and clash.notes == 1
+""",
+    "",
+  ),
+  (
+    "d_unnamed_context",
+    0,
+    "`_` in the head of drive stands for a context that no clause reads (L18B-02)",
+    """machine m:
+  initial A
+  final B
+  effects Ping
+  A -- Go / {Ping} --> B
+  triggers A, Go
+
+type C = ref object
+
+drive m(_: C):
+  effect Ping: discard
+
+let d = newM(C())
+d.start(Go)
+doAssert d.isFinal
+""",
+    "",
+  ),
+  (
+    "i_const_text_is_no_pattern",
+    0,
+    "the text of a local constant reads the event only when `fmt` takes the constant (L19B-01)",
+    """import std/[strformat, strutils]
+
+machine m:
+  initial A / {Boot}
+  final B
+  effects Boot, Show, Custom
+  A -- Go / {Show, Custom} --> B
+  triggers A, Go
+
+type
+  C = ref object
+    log: seq[string]
+  D = ref object
+    log: seq[string]
+
+implement m(c: C):
+  effect Boot:
+    const topic = "jobs/{event}"
+    c.log.add(topic.replace("{event}", "boot"))
+  effect Show:
+    {.cast(gcsafe).}:
+      const part = "got {ord(event)}"
+    const line = part & "!"
+    c.log.add(line.fmt)
+  effect Custom:
+    const angle = "got <ord(event)>"
+    c.log.add(angle.fmt('<', '>'))
+
+implement MMachine(d: D):
+  effect Boot:
+    const topic = "jobs/{event}"
+    d.log.add(topic.replace("{event}", "boot"))
+  effect Show: discard
+  effect Custom: discard
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+discard m.step(c, st, MTrigger.Go)
+doAssert c.log == @["jobs/boot", "got 0!", "got 0"]
+let d = D()
+m.start(d, st)
+doAssert d.log == @["jobs/boot"]
+""",
+    "",
+  ),
+  (
+    "i_assigned_field_is_no_read",
+    0,
+    "a field that a `with` block assigns is no read of the event (L19B-02)",
+    """import std/with
+
+machine m:
+  initial A / {Boot}
+  final B
+  effects Boot, Note
+  A -- Go / {Note} --> B
+  triggers A, Go
+
+type
+  Entry = object
+    event: string
+    rank: int
+  C = ref object
+    last: Entry
+
+implement m(c: C):
+  effect Boot:
+    with c.last:
+      event = "boot"
+      rank = 1
+  effect Note:
+    with c.last:
+      event = $event
+      rank = 2
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.last == Entry(event: "boot", rank: 1)
+discard m.step(c, st, MTrigger.Go)
+doAssert c.last == Entry(event: "Go", rank: 2)
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_local_in_right_operand",
+    0,
+    "a local of a left operand hides the implicit event in the right one (L26B-01)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[int]
+
+implement m(c: C):
+  effect Boot:
+    if (let event = c.log.len; event >= 0) and event < 9:
+      c.log.add(event)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.log == @[0]
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_local_in_for_header",
+    0,
+    "a local of a `for` header hides the implicit event in the body (L26B-01)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[int]
+
+implement m(c: C):
+  effect Boot:
+    for item in (let event = @[7]; event):
+      c.log.add(item + event.len)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.log == @[8]
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_local_of_statement",
+    0,
+    "a local of a `(;)` statement hides the implicit event in the next lines (L27B-01)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+  log: seq[int]
+
+implement m(c: C):
+  effect Boot:
+    let
+      size = (let event = c.log.len; event + 1)
+      after = event + 2
+    c.log.add(size)
+    c.log.add(after)
+    c.log.add(event)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.log == @[1, 2, 0]
+""",
+    "",
+  ),
+  (
+    "m_single_line_ambient_error",
+    6,
+    "single-line `if flag: ambient Extra` reports directive error cleanly without macro crash (L33B1-01)",
+    """machine m(flag: bool):
+  initial A
+  states B
+  triggers A, Go
+  triggers B, Back
+  if flag: ambient Extra
+  A -- Go --> B
+  B -- Back --> A
+""",
+    "machine-wide `ambient` must be declared at the top level",
+  ),
+  (
+    "i_identuse_pass33_valid",
+    0,
+    "identuse handles const tuples, variant/inherit/generic types, method dedent.fmt, and const fmt delims (L33B2-02,04,05,09)",
+    """import std/[strformat, strutils]
+
+machine m:
+  initial A / {Boot}
+  final B
+  effects Boot, Run
+  A -- Go / {Run} --> B
+  triggers A, Go
+
+type
+  Ev = object of RootObj
+    trigger: MTrigger
+    id: int
+  C = ref object
+    outStr: string
+    total: int
+
+implement m(c: C, ev: Ev):
+  effect Boot:
+    const
+      (ev, b) = (1, 2)
+      s = ev + b
+    proc h1(ev: int, other: typeof(ev)): int = ev + other
+    proc h2(ev: int, p = ev): int = ev + p
+    type
+      Rec = object
+        next: ref Rec
+      Box[ev] = object
+        v: ev
+    c.outStr =
+      "  literal {ev}: <c.total>\n".dedent(2).fmt('<', '>') &
+      "  literal {ev}: <c.total>\n".strip.fmt('<', '>')
+    c.total = s + h1(1, 2) + h2(1) + sizeof(Rec) + sizeof(Box[int])
+  effect Run:
+    const msg = "  id={ev.id}\n".dedent(2)
+    when true:
+      const msg2 = "id={ev.id}"
+    else:
+      const msg2 = "ok"
+    const (a, b) = (sizeof(ev), 1)
+    const oc = '<'
+    const cc = '>'
+    type
+      Sub = object of typeof(ev)
+      Var = object
+        case ok: bool
+        of true:
+          x: typeof(ev)
+        of false:
+          discard
+      Cond = object
+        when true:
+          y: typeof(ev)
+      Gen[T: typeof(ev)] = object
+        z: T
+    c.outStr = fmt(msg) & fmt(msg2) & fmt("<ev.id>", oc, cc)
+    c.total = a + b + sizeof(Sub) + sizeof(Var) + sizeof(Cond) + sizeof(Gen[Ev])
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+discard m.step(c, st, Ev(trigger: MTrigger.Go, id: 7))
+doAssert st == MState.B and "id=7" in c.outStr
+""",
+    "",
+  ),
+  (
+    "c_template_untyped_wrong_event",
+    16,
+    "template 3-arg hook with untyped 2nd param is refused on wrong event instead of falling back (L33B2-06)",
+    """machine m:
+  initial A
+  final B
+  effects Ping
+  A -- Go / {Ping} --> B
+  triggers A, Go
+
+type
+  Ev1 = object
+    trigger: MTrigger
+  Ev2 = object
+    trigger: MTrigger
+  C = object
+
+proc runEffect(c: C, e: MEffect) = discard
+template runEffect(c: C, e: untyped, ev: Ev2) = discard
+
+let c = C()
+var st = MState.A
+discard m.step(c, st, Ev1(trigger: MTrigger.Go))
+""",
+    "expects event type `Ev2`, got `Ev1`",
+  ),
+  (
+    "c_generic_var_unhandled_immutable_ctx",
+    10,
+    "generic 3-arg unhandled with var C fails on immutable ctx instead of silently skipping (L33B2-07)",
+    """machine m:
+  initial A
+  final B
+  A -- Go --> B
+  triggers A, Go
+
+type C = object
+  n: int
+
+proc unhandled[X, Ev](c: var X, s: MState, ev: Ev) =
+  inc c.n
+
+let c = C()
+var st = MState.A
+discard m.step(c, st, MTrigger.Go)
+""",
+    "does not compile for event type",
+  ),
+  (
+    "c_unrelated_generic_box_does_not_mask_missing_lifecycle",
+    13,
+    "unrelated generic Box[T] 3-arg runEffect does not mask missing runEffect(MyCtx, effect) (L33B2-08)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type
+  Box[T] = object
+    v: T
+  MyCtx = object
+
+proc runEffect[T, Ev](c: Box[T], e: MEffect, ev: Ev) = discard
+
+var c = MyCtx()
+var st = MState.A
+m.start(c, st)
+""",
+    "missing `runEffect(ctx, effect)` hook",
+  ),
+  (
+    "d_ctx_named_fefsmState",
+    0,
+    "drive context named `fefsmState` still sees live context box in 0-arg onPause (L33B2-10)",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial A
+  final B
+  effects Bump
+  A -- Go / {Bump} --> Mid
+  Mid -- Finish --> B
+  triggers A, Go
+  triggers Mid, Finish
+
+type BoxCtx = object
+  val: int
+
+proc runEffect(c: var BoxCtx, e: MEffect) {.gcsafe, raises: [].} =
+  inc c.val
+
+var sawVal = 0
+drive m(fefsmState: BoxCtx):
+  hooks external
+  onPause:
+    sawVal = fefsmState.val
+
+let d = newM(BoxCtx())
+d.start(MTrigger.Go)
+waitFor d.pause()
+doAssert sawVal == 1
+waitFor d.close()
+""",
+    "",
+  ),
+  (
+    "i_lifecycle_type_named_event",
+    0,
+    "type section declaring `type event = object` shadows implicit `event` in lifecycle effect (L33B2-04)",
+    """machine m:
+  initial A / {Boot}
+  final B
+  effects Boot
+  A -- Go --> B
+  triggers A, Go
+
+type C = ref object
+  size: int
+
+implement m(c: C):
+  effect Boot:
+    type
+      event = object
+        next: ref event
+    c.size = sizeof(event)
+
+let c = C()
+var st = MState.A
+m.start(c, st)
+doAssert c.size > 0
+""",
+    "",
+  ),
+  (
+    "c_template_untyped_ev_start",
+    0,
+    "start accepts 3-arg template runEffect with omitted untyped event parameter (L34B2-06)",
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Log
+  MyEv = object
+    trigger: T
+    msg: string
+  C = ref object
+    last: string
+
+const m = build(FsmMachine[S, T, FsmNoGuard, E], initial = A):
+  A -- Go / {Log} --> B
+
+template runEffect(ctx: C, eff: E, ev) =
+  ctx.last = ev.msg
+
+var s: S
+let ctx = C()
+start(m, ctx, s)
+doAssert s == A
+""",
+    "",
+  ),
+  (
+    "c_template_untyped_ev_fallback",
+    12,
+    "broken 3-arg template runEffect with omitted untyped event param is refused instead of falling back to 2-arg (L34B2-06)",
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Log
+  C = ref object
+    last: string
+
+const m = build(FsmMachine[S, T, FsmNoGuard, E], initial = A):
+  A -- Go / {Log} --> B
+
+proc runEffect(ctx: C, eff: E) = discard
+template runEffect(ctx: C, eff: E, ev) =
+  ctx.last = ev.msg
+
+var s = A
+let ctx = C()
+discard step(m, ctx, s, Go)
+""",
+    "takes this context and argument, but it does not compile for event type `T`",
+  ),
+  (
+    "c_opt_4th_param_start",
+    0,
+    "start accepts 3-arg runEffect with defaulted 4th param when machine has no lifecycle effects (L36B2-01)",
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Log
+  C = object
+    count: int
+  Ev = object
+    trigger: T
+    msg: string
+
+const m = build(FsmMachine[S, T, FsmNoGuard, E], initial = A):
+  A -- Go / {Log} --> B
+
+proc runEffect(ctx: var C, e: E, ev: Ev, tag = "info") {.raises: [].} =
+  inc ctx.count
+
+var ctx: C
+var s: S
+start(m, ctx, s)
+discard step(m, ctx, s, Ev(trigger: Go, msg: "hi"))
+doAssert s == B and ctx.count == 1
+""",
+    "",
+  ),
+  (
+    "c_opt_4th_param_fallback",
+    16,
+    "3-arg runEffect with defaulted 4th param and wrong event refuses silent 2-arg fallback (L36B2-01)",
+    """type
+  S = enum A, B
+  T = enum Go
+  E = enum Log
+  C = object
+    count: int
+  EvA = object
+    trigger: T
+  EvB = object
+    trigger: T
+
+const m = build(FsmMachine[S, T, FsmNoGuard, E], initial = A):
+  A -- Go / {Log} --> B
+
+proc runEffect(ctx: var C, e: E) {.raises: [].} = discard
+proc runEffect(ctx: var C, e: E, ev: EvA, tag = "info") {.raises: [].} =
+  inc ctx.count
+
+var ctx: C
+var s = A
+discard step(m, ctx, s, EvB(trigger: Go))
+""",
+    "expects event type `EvA`, got `EvB`",
+  ),
+  (
+    "d_same_module_var_vs_val_dup",
+    18,
+    "same-module implement(var Ctx) + drive(Ctx) refuses silent dead hook shadowing (L36B2-02)",
+    """import fefsm/fsm_driver
+
+machine m:
+  initial A
+  final B
+  effects DoIt
+  A -- Go / {DoIt} --> B
+  triggers A, Go
+
+type C = ref object
+  x: int
+
+implement m(ctx: var C):
+  effect DoIt:
+    ctx.x = 1
+
+drive m(ctx: C):
+  effect DoIt:
+    ctx.x = 2
+""",
+    "has its hooks for the context",
   ),
 ]
 

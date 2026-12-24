@@ -44,6 +44,7 @@ proc hiddenFindings*(up, down: bool): int =
   hiddenBuilder(up, down).verify().len
 
 proc hiddenArrow*(): string =
-  ## The operators of a private machine work in its own module.
+  ## Raw arrows outside `machine` / `build` opt in with `useNotation`.
+  useNotation(hidden)
   let arrows = HiddenState.Idle -- HiddenTrigger.Go[!HiddenGuard.Ready] / Log --> Done
   $arrows[0]

@@ -41,7 +41,9 @@
 ##
 ## * `holds(ctx, guard, event): bool` or `holds(ctx, guard): bool`
 ## * `runEffect(ctx, effect, event)` for transition effects (falls back to
-##   2-arg `runEffect(ctx, effect)` when no 3-arg overload exists)
+##   2-arg `runEffect(ctx, effect)` only when no 3-arg overload exists for
+##   `(ctx, effect)` — a 3-arg overload expecting a different event type is a
+##   compile-time error)
 ## * `runEffect(ctx, effect)` for start, state entry/exit, and group
 ##   entry/exit effects — these never receive an event, enforcing that entry,
 ##   exit, and start effects do not depend on which transition arrived
@@ -49,8 +51,8 @@
 
 {.push raises: [].}
 
-import std/[atomics, hashes, options]
-import ./private/[constraints, hooks, idents, origins]
+import std/hashes
+import ./private/[constraints, hooks, idents, origins, subsets]
 
 when not defined(gcArc) and not defined(gcOrc) and not defined(gcAtomicArc) and not defined(nimdoc):
   {.error: "fefsm requires --mm:orc or --mm:arc (Nim 2.x default memory manager)".}
@@ -126,15 +128,6 @@ type
     entries: array[S, set[E]]
     exits: array[S, set[E]]
 
-  FsmSharedBox[S, T, G, E] = object
-    refs: Atomic[int]
-    data: FsmMachine[S, T, G, E]
-
-  FsmSharedMachine*[S, T, G, E] = object
-    ## Immutable, atomically reference-counted shared handle to a `FsmMachine`.
-    ## Safe to copy across drivers and threads without copying transition tables.
-    box: ptr FsmSharedBox[S, T, G, E]
-
   FsmFiredTransition*[S, T, G, E] = object
     ## Outcome of `step` or `resolve`.
     transition*: FsmTransition[S, T, G, E]
@@ -189,88 +182,6 @@ func `$`*(origin: FsmCodeOrigin): string =
   result.addQuoted(origin.file)
   result &= ", line: " & $origin.line & ")"
 
-# The reference count of a shared machine. The machine does not change after
-# `newFsmSharedMachine`, so the count is the only memory that threads write.
-
-func initSharedRef(p: ptr Atomic[int]) {.inline.} =
-  ## Relaxed: no other thread can see the box yet.
-  {.cast(noSideEffect).}:
-    p[].store(1, moRelaxed)
-
-func incSharedRef(p: ptr Atomic[int]) {.inline.} =
-  ## Relaxed: the caller holds a reference, so the box cannot go away, and
-  ## nothing else depends on the order of this write.
-  {.cast(noSideEffect).}:
-    discard p[].fetchAdd(1, moRelaxed)
-
-func decSharedRef(p: ptr Atomic[int]): int {.inline.} =
-  ## The count before the decrement. Acquire and release: the thread that drops
-  ## the last reference frees the box, and it must come after each use of the
-  ## box in the other threads.
-  {.cast(noSideEffect).}:
-    p[].fetchSub(1, moAcquireRelease)
-
-func `=destroy`*[S, T, G, E](x: FsmSharedMachine[S, T, G, E]) =
-  when nimvm:
-    discard
-  else:
-    if x.box != nil:
-      if decSharedRef(addr x.box.refs) == 1:
-        {.cast(noSideEffect).}:
-          `=destroy`(x.box[].data)
-          deallocShared(x.box)
-
-func `=dup`*[S, T, G, E](
-    src: FsmSharedMachine[S, T, G, E]
-): FsmSharedMachine[S, T, G, E] =
-  when nimvm:
-    discard
-  else:
-    if src.box != nil:
-      incSharedRef(addr src.box.refs)
-    result.box = src.box
-
-func `=copy`*[S, T, G, E](
-    dest: var FsmSharedMachine[S, T, G, E], src: FsmSharedMachine[S, T, G, E]
-) =
-  when nimvm:
-    discard
-  else:
-    if dest.box == src.box:
-      return
-    `=destroy`(dest)
-    wasMoved(dest)
-    if src.box != nil:
-      incSharedRef(addr src.box.refs)
-    dest.box = src.box
-
-func isNil*[S, T, G, E](s: FsmSharedMachine[S, T, G, E]): bool {.inline.} =
-  ## True when `s` is an uninitialized (default-valued) shared handle.
-  s.box == nil
-
-func newFsmSharedMachine*[S, T, G, E](
-    m: FsmMachine[S, T, G, E]
-): FsmSharedMachine[S, T, G, E] =
-  ## Wraps `m` in an immutable, thread-safe shared handle for zero-copy driver creation.
-  when nimvm:
-    raiseAssert "FsmSharedMachine is a runtime shared handle; use FsmMachine at compile time"
-  else:
-    {.cast(noSideEffect).}:
-      let box = cast[ptr FsmSharedBox[S, T, G, E]](
-        allocShared0(sizeof(FsmSharedBox[S, T, G, E]))
-      )
-      initSharedRef(addr box.refs)
-      box.data = m
-      result = FsmSharedMachine[S, T, G, E](box: box)
-
-func machineOf*[S, T, G, E](
-    s: FsmSharedMachine[S, T, G, E]
-): lent FsmMachine[S, T, G, E] {.inline.} =
-  ## Read-only view of the underlying `FsmMachine`.
-  if s.box == nil:
-    raiseAssert "cannot read machineOf from an uninitialized FsmSharedMachine"
-  s.box[].data
-
 func groups*[S, T, G, E](
     m: FsmMachine[S, T, G, E]
 ): lent seq[FsmGroup[S, E]] {.inline.} =
@@ -287,14 +198,14 @@ func init*[S, T, G, E](
   ## Creates an empty machine with the given initial state, final states,
   ## ambient triggers, and start effects.
   when E is FsmNoEffect:
-    if startEffects != {}:
+    if not setEmpty(startEffects):
       raiseAssert "start effects cannot be non-empty when machine uses FsmNoEffect"
   M(initial: initial, final: final, ambient: ambient, startEffects: startEffects)
 
 func groupIndex*[S, T, G, E](m: FsmMachine[S, T, G, E], name: string): int =
   ## Index of the group named `name` (Nim identifier matching: first character
   ## case-sensitive, remaining characters style-insensitive), or `-1`.
-  for i, group in m.groups:
+  for i, group in system.pairs(m.groups):
     if nimIdentEq(group.name, name):
       return i
   -1
@@ -313,29 +224,30 @@ func addGroup*[S, T, G, E](
   ##
   ## A group cannot have the name of a value of `S`, so `Name.entry` means one
   ## thing: the entry effects of a state or the ones of a group.
-  if name.len == 0:
+  if system.len(name) == 0:
     raiseAssert "a group must have a non-empty name"
-  if states == {}:
+  if setEmpty(states):
     raiseAssert "group `" & name & "` must contain at least one state"
   when E is FsmNoEffect:
-    if entries != {} or exits != {}:
+    if not setEmpty(entries) or not setEmpty(exits):
       raiseAssert "group `" & name & "` has effects, but machine uses FsmNoEffect"
-  if m.groupIndex(name) >= 0:
+  if fsm_core.groupIndex(m, name) >= 0:
     raiseAssert "machine already has a group named `" & name & "`"
-  for state in S:
-    if nimIdentEq($state, name):
-      raiseAssert "group `" & name & "` collides with state `" & $state & "`"
-  var insertAt = m.groups.len
-  for i, existing in m.groups:
-    let overlap = existing.states * states
-    if overlap != {}:
-      if existing.states == states:
+  for state in enumValues(S):
+    if nimIdentEq(system.`$`(state), name):
+      raiseAssert "group `" & name & "` collides with state `" & system.`$`(state) & "`"
+  var insertAt = system.len(m.groups)
+  for i, existing in system.pairs(m.groups):
+    let overlap = setInter(existing.states, states)
+    if not setEmpty(overlap):
+      if setEqual(existing.states, states):
         raiseAssert "group `" & name & "` has the same state set as group `" &
           existing.name & "`"
-      if not (states < existing.states) and not (existing.states < states):
+      if not isStrictPartOf(states, existing.states) and
+          not isStrictPartOf(existing.states, states):
         raiseAssert "group `" & name & "` partially overlaps group `" &
           existing.name & "`; groups must be disjoint or strictly nested"
-      if existing.states < states and i < insertAt:
+      if isStrictPartOf(existing.states, states) and i < insertAt:
         insertAt = i
   system.insert(
     m.groups,
@@ -347,39 +259,40 @@ func addExclusive*[S, T, G, E](m: var FsmMachine[S, T, G, E], guards: set[G]) =
   ## Declares that at most one guard in `guards` can hold simultaneously.
   when G is FsmNoGuard:
     raiseAssert "cannot add guard constraints to a machine with FsmNoGuard"
-  if guards.card < 2:
+  if system.card(guards) < 2:
     raiseAssert "`exclusive` requires at least two guards"
-  m.exclusives.add(guards)
+  system.add(m.exclusives, guards)
 
 func addExhaustive*[S, T, G, E](m: var FsmMachine[S, T, G, E], guards: set[G]) =
   ## Declares that at least one guard in `guards` must hold at all times.
   when G is FsmNoGuard:
     raiseAssert "cannot add guard constraints to a machine with FsmNoGuard"
-  if guards.card < 1:
+  if system.card(guards) < 1:
     raiseAssert "`exhaustive` requires at least one guard"
-  m.exhaustives.add(guards)
+  system.add(m.exhaustives, guards)
 
 func addOneOf*[S, T, G, E](m: var FsmMachine[S, T, G, E], guards: set[G]) =
   ## Declares that exactly one guard in `guards` holds at all times
   ## (both mutually exclusive and exhaustive).
   when G is FsmNoGuard:
     raiseAssert "cannot add guard constraints to a machine with FsmNoGuard"
-  if guards.card < 2:
+  if system.card(guards) < 2:
     raiseAssert "`oneOf` requires at least two guards"
-  m.exclusives.add(guards)
-  m.exhaustives.add(guards)
+  system.add(m.exclusives, guards)
+  system.add(m.exhaustives, guards)
 
 func addImplies*[S, T, G, E](m: var FsmMachine[S, T, G, E], antecedent, consequent: G) =
   ## Declares that whenever `antecedent` holds, `consequent` must also hold.
   when G is FsmNoGuard:
     raiseAssert "cannot add guard constraints to a machine with FsmNoGuard"
-  if antecedent == consequent:
+  if system.ord(antecedent) == system.ord(consequent):
     raiseAssert "`implies` requires two distinct guards"
-  m.implications.add((antecedent, consequent))
+  system.add(m.implications, (antecedent, consequent))
 
 func hasConstraints*[S, T, G, E](m: FsmMachine[S, T, G, E]): bool {.inline.} =
   ## True if the machine declares any guard constraints.
-  m.exclusives.len > 0 or m.exhaustives.len > 0 or m.implications.len > 0
+  system.len(m.exclusives) > 0 or system.len(m.exhaustives) > 0 or
+    system.len(m.implications) > 0
 
 func isValidFacts*[S, T, G, E](
     m: FsmMachine[S, T, G, E], candidate: set[G], facts: set[G]
@@ -390,7 +303,7 @@ func isValidFacts*[S, T, G, E](
     true
   else:
     solveGuardConstraints(
-      m.exclusives, m.exhaustives, m.implications, facts, candidate - facts
+      m.exclusives, m.exhaustives, m.implications, facts, setDiff(candidate, facts)
     )
 
 func addAt*[S, T, G, E](
@@ -399,21 +312,26 @@ func addAt*[S, T, G, E](
     origin: FsmCodeOrigin,
 ) =
   ## Appends `arrows` to their respective source states with explicit `origin`.
-  for arrow in arrows:
+  if system.len(arrows) == 0:
+    return
+  # Copy defensively in case `arrows` aliases one of `m.rows[state]` (e.g.
+  # `m.add(m.transitions(X))`), where appending could reallocate the backing seq.
+  let snapshot = system.`@`(arrows)
+  for arrow in system.items(snapshot):
     when G is FsmNoGuard:
-      if arrow.guards != {} or arrow.negated != {}:
-        raiseAssert "transition out of " & $arrow.source &
+      if not setEmpty(arrow.guards) or not setEmpty(arrow.negated):
+        raiseAssert "transition out of " & system.`$`(arrow.source) &
           " has a guard, but machine uses FsmNoGuard"
     when E is FsmNoEffect:
-      if arrow.effects != {}:
-        raiseAssert "transition out of " & $arrow.source &
+      if not setEmpty(arrow.effects):
+        raiseAssert "transition out of " & system.`$`(arrow.source) &
           " has an effect, but machine uses FsmNoEffect"
-    if arrow.internal and arrow.target != arrow.source:
-      raiseAssert "internal transition out of " & $arrow.source & " has target " &
-        $arrow.target & "; internal transitions must keep their source state"
-    m.rows[arrow.source].add(arrow)
-    m.origins[arrow.source].add(origin)
-    m.triggered[arrow.source] = m.triggered[arrow.source] + arrow.triggers
+    if arrow.internal and system.ord(arrow.target) != system.ord(arrow.source):
+      raiseAssert "internal transition out of " & system.`$`(arrow.source) & " has target " &
+        system.`$`(arrow.target) & "; internal transitions must keep their source state"
+    system.add(m.rows[arrow.source], arrow)
+    system.add(m.origins[arrow.source], origin)
+    m.triggered[arrow.source] = setUnion(m.triggered[arrow.source], arrow.triggers)
 
 template add*[S, T, G, E](
     m: var FsmMachine[S, T, G, E], arrows: seq[FsmTransition[S, T, G, E]]
@@ -430,31 +348,31 @@ template add*[S, T, G, E](
 func add*[S, T, G, E](m: var FsmMachine[S, T, G, E], effects: FsmStateEffects[S, E]) =
   ## Attaches state or group entry/exit effects.
   when E is FsmNoEffect:
-    if effects.effects != {}:
+    if not setEmpty(effects.effects):
       raiseAssert "state/group effects cannot be non-empty when machine uses FsmNoEffect"
-  if effects.groupName.len > 0:
-    let idx = m.groupIndex(effects.groupName)
+  if system.len(effects.groupName) > 0:
+    let idx = fsm_core.groupIndex(m, effects.groupName)
     if idx < 0:
       raiseAssert "unknown group `" & effects.groupName & "`"
     if effects.exit:
-      m.groups[idx].exits = m.groups[idx].exits + effects.effects
+      m.groups[idx].exits = setUnion(m.groups[idx].exits, effects.effects)
     else:
-      m.groups[idx].entries = m.groups[idx].entries + effects.effects
+      m.groups[idx].entries = setUnion(m.groups[idx].entries, effects.effects)
   else:
-    for state in effects.states:
+    for state in setMembers(effects.states):
       if effects.exit:
-        m.exits[state] = m.exits[state] + effects.effects
+        m.exits[state] = setUnion(m.exits[state], effects.effects)
       else:
-        m.entries[state] = m.entries[state] + effects.effects
+        m.entries[state] = setUnion(m.entries[state], effects.effects)
 
 func setTriggers*[S, T, G, E](
     m: var FsmMachine[S, T, G, E], states: set[S], triggers: set[T]
 ) =
   ## Declares the local (progress-making, activity-emittable) triggers for each
   ## state in `states`.
-  for state in states:
+  for state in setMembers(states):
     m.declaredTriggers[state] = triggers
-  m.declared = m.declared + states
+  m.declared = setUnion(m.declared, states)
 
 func setTriggers*[S, T, G, E](
     m: var FsmMachine[S, T, G, E], state: S, triggers: set[T]
@@ -466,9 +384,9 @@ func setAmbient*[S, T, G, E](
     m: var FsmMachine[S, T, G, E], states: set[S], triggers: set[T]
 ) =
   ## Overrides the ambient triggers for each state in `states`.
-  for state in states:
+  for state in setMembers(states):
     m.stateAmbient[state] = triggers
-  m.ambientDeclared = m.ambientDeclared + states
+  m.ambientDeclared = setUnion(m.ambientDeclared, states)
 
 func setAmbient*[S, T, G, E](
     m: var FsmMachine[S, T, G, E], state: S, triggers: set[T]
@@ -478,9 +396,9 @@ func setAmbient*[S, T, G, E](
 
 func ambientOf*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): set[T] {.inline.} =
   ## Ambient triggers accepted in `state` (always empty for final states).
-  if state in m.final:
+  if has(m.final, state):
     {}
-  elif state in m.ambientDeclared:
+  elif has(m.ambientDeclared, state):
     m.stateAmbient[state]
   else:
     m.ambient
@@ -495,8 +413,8 @@ iterator transitions*[S, T, G, E](
     m: FsmMachine[S, T, G, E]
 ): FsmTransition[S, T, G, E] =
   ## Yields every transition in `m`, one source state after the other in enum order.
-  for source in S:
-    for arrow in m.rows[source]:
+  for source in enumValues(S):
+    for arrow in system.items(m.rows[source]):
       yield arrow
 
 func origin*[S, T, G, E](
@@ -507,21 +425,21 @@ func origin*[S, T, G, E](
 
 func isFinal*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): bool {.inline.} =
   ## True when `state` is a final state.
-  state in m.final
+  has(m.final, state)
 
 func isDeclared*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): bool =
   ## True when `setTriggers` explicitly declared triggers for `state`.
-  state in m.declared
+  has(m.declared, state)
 
 func isAmbientDeclared*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): bool =
   ## True when `setAmbient` explicitly overrode ambient triggers for `state`.
-  state in m.ambientDeclared
+  has(m.ambientDeclared, state)
 
 func declaredAmbient*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): set[T] =
   ## The triggers that `setAmbient` gave to `state`, or `{}` without such an
   ## override. Unlike `ambientOf`, this includes an override on a final state,
   ## which accepts no event: `verify` reports it as `FinalTriggers`.
-  if state in m.ambientDeclared:
+  if has(m.ambientDeclared, state):
     m.stateAmbient[state]
   else:
     {}
@@ -531,14 +449,14 @@ func triggers*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): set[T] {.inline
   ## Uses `setTriggers` when explicitly declared (allowing a state like `Idle`
   ## to treat an otherwise-ambient trigger as local); otherwise defaults to all
   ## transition triggers of `state` excluding `ambientOf(state)`.
-  if state in m.declared:
+  if has(m.declared, state):
     m.declaredTriggers[state]
   else:
-    m.triggered[state] - m.ambientOf(state)
+    setDiff(m.triggered[state], fsm_core.ambientOf(m, state))
 
 func accepts*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): set[T] {.inline.} =
   ## All triggers accepted in `state` (`triggers(state) + ambientOf(state)`).
-  m.triggers(state) + m.ambientOf(state)
+  setUnion(fsm_core.triggers(m, state), fsm_core.ambientOf(m, state))
 
 func entryEffects*[S, T, G, E](m: FsmMachine[S, T, G, E], state: S): set[E] =
   ## State-level entry effects of `state` (excluding group effects).
@@ -553,58 +471,51 @@ func lifecycleEffects*[S, T, G, E](m: FsmMachine[S, T, G, E]): set[E] =
   ## These effects execute without an event and therefore cannot inspect event
   ## payloads.
   result = m.startEffects
-  for state in S:
-    result = result + m.entries[state] + m.exits[state]
-  for group in m.groups:
-    result = result + group.entries + group.exits
+  for state in enumValues(S):
+    result = setUnion(setUnion(result, m.entries[state]), m.exits[state])
+  for group in system.items(m.groups):
+    result = setUnion(setUnion(result, group.entries), group.exits)
 
 func states*[S, T, G, E](m: FsmMachine[S, T, G, E]): set[S] =
   ## All states referenced by `m` (initial, final, declared triggers/ambient,
   ## groups, transitions, and state effects). Unused values of enum `S` are
   ## excluded.
-  result = {m.initial} + m.final + m.declared + m.ambientDeclared
-  for group in m.groups:
-    result = result + group.states
-  for state in S:
-    if m.rows[state].len > 0 or m.entries[state] != {} or m.exits[state] != {}:
-      result.incl(state)
-    for arrow in m.rows[state]:
-      result.incl(arrow.target)
+  result = setUnion(
+    setUnion(setUnion({m.initial}, m.final), m.declared), m.ambientDeclared
+  )
+  for group in system.items(m.groups):
+    result = setUnion(result, group.states)
+  for state in enumValues(S):
+    if system.len(m.rows[state]) > 0 or not setEmpty(m.entries[state]) or
+        not setEmpty(m.exits[state]):
+      system.incl(result, state)
+    for arrow in system.items(m.rows[state]):
+      system.incl(result, arrow.target)
 
 func guardsOf*[S, T, G, E](
     m: FsmMachine[S, T, G, E], source: S, trigger: T
 ): set[G] =
   ## All guards (positive or negated) referenced by transitions of `trigger`
   ## out of `source`.
-  for arrow in m.rows[source]:
-    if trigger in arrow.triggers:
-      result = result + arrow.guards + arrow.negated
+  for arrow in system.items(m.rows[source]):
+    if has(arrow.triggers, trigger):
+      result = setUnion(setUnion(result, arrow.guards), arrow.negated)
 
 func matches*[S, T, G, E](
     arrow: FsmTransition[S, T, G, E], facts: set[G]
 ): bool {.inline.} =
   ## True when `facts` satisfies both positive and negated guards of `arrow`.
-  arrow.guards <= facts and (arrow.negated * facts == {})
+  isPartOf(arrow.guards, facts) and setEmpty(setInter(arrow.negated, facts))
 
 func select*[S, T, G, E](
     m: FsmMachine[S, T, G, E], source: S, trigger: T, facts: set[G] = {}
 ): int =
   ## Rank of the first transition out of `source` matching `trigger` and
   ## `facts`, or `-1`.
-  for rank, arrow in m.rows[source]:
-    if trigger in arrow.triggers and arrow.matches(facts):
+  for rank, arrow in system.pairs(m.rows[source]):
+    if has(arrow.triggers, trigger) and fsm_core.matches(arrow, facts):
       return rank
   -1
-
-func transition*[S, T, G, E](
-    m: FsmMachine[S, T, G, E], source: S, trigger: T, facts: set[G] = {}
-): Option[FsmTransition[S, T, G, E]] =
-  ## First transition out of `source` matching `trigger` and `facts`, if any.
-  ## Import `std/options` to read the result.
-  let rank = m.select(source, trigger, facts)
-  if rank < 0:
-    return options.none(FsmTransition[S, T, G, E])
-  options.some(m.rows[source][rank])
 
 func handled*[S, T, G, E](fired: FsmFiredTransition[S, T, G, E]): bool {.inline.} =
   ## True when a transition fired (`rank >= 0`).
@@ -623,6 +534,7 @@ template evalGuard(ctx, guard, event: typed): bool =
   when compiles(holds(ctx, guard, event)):
     holds(ctx, guard, event)
   elif compiles(holds(ctx, guard)):
+    refuseWrongHookEvent(holds, ctx, guard, event, "holds", true)
     holds(ctx, guard)
   elif not declared(holds):
     {.
@@ -652,6 +564,7 @@ template execTransitionEffect(ctx, effect, event: typed) =
   when compiles(runEffect(ctx, effect, event)):
     runEffect(ctx, effect, event)
   elif compiles(runEffect(ctx, effect)):
+    refuseWrongHookEvent(runEffect, ctx, effect, event, "runEffect", false)
     runEffect(ctx, effect)
   elif not declared(runEffect):
     {.
@@ -693,44 +606,73 @@ template execLifecycleEffect(ctx, effect: typed; hasThreeArg: static bool) =
     refuseMissingLifecycleEffect(runEffect, ctx, effect)
     raiseAssert "start, state, and group effects require a 2-argument proc `runEffect(ctx, effect)`"
 
+func guardSetText[G](guards: set[G]): string =
+  ## `{A, B}` with the declared names of `guards`. `system.$` of a set formats
+  ## each element with the caller's `$`, which can raise or rename guards.
+  result = "{"
+  var first = true
+  for guard in setMembers(guards):
+    if not first:
+      result &= ", "
+    first = false
+    result &= system.`$`(guard)
+  result &= "}"
+
 template checkConstraintsAtRuntime[S, T, G, E](
     m: FsmMachine[S, T, G, E], source: S, trigger: T, asked, facts: set[G]
 ) =
   when G isnot FsmNoGuard and checksConstraints:
-    if fsm_core.hasConstraints(m) and not fsm_core.isValidFacts(m, asked, facts):
-      raiseAssert "guard constraint violated in state " & $source & " on trigger " &
-        $trigger & ": evaluated guards " & system.`$`(asked) & " with holding facts " &
-        system.`$`(facts)
+    if not setEmpty(asked) and fsm_core.hasConstraints(m):
+      let outcome =
+        if system.len(m.exhaustives) == 0:
+          trySolveGuardConstraints(
+            m.exclusives, m.exhaustives, m.implications, facts, setDiff(asked, facts)
+          )
+        else:
+          trySolveRestricted(
+            m.exclusives, m.exhaustives, m.implications, facts, setDiff(asked, facts)
+          )
+      case outcome
+      of satImpossible:
+        raiseAssert "guard constraint violated in state " & system.`$`(source) & " on trigger " &
+          system.`$`(trigger) & ": evaluated guards " & guardSetText(asked) &
+          " with holding facts " & guardSetText(facts)
+      of satTooLarge:
+        raiseAssert satLimitText
+      of satPossible:
+        discard
 
 proc resolve*[S, T, G, E, C, Ev](
-    m: FsmMachine[S, T, G, E], ctx: C, source: S, event: Ev, accepted: set[T]
+    m: FsmMachine[S, T, G, E], ctx: C, source: S, event: Ev
 ): FsmFiredTransition[S, T, G, E] {.inline.} =
   ## Finds the first transition out of `source` that `event` would fire without
-  ## mutating state or running effects. Each needed guard is evaluated at most
-  ## once via `holds`. Final states never fire transitions. In debug builds,
-  ## verifies that observed guard results do not violate declared guard
-  ## constraints (disable with `-d:fefsmNoConstraintCheck`). `-d:release` and
-  ## `-d:danger` builds have the check only with `-d:fefsmCheckConstraints`.
+  ## mutating state or running effects, using `m.accepts(source)`. Each needed
+  ## guard is evaluated at most once via `holds`. Final states never fire
+  ## transitions. In debug builds, verifies that observed guard results do not
+  ## violate declared guard constraints (disable with `-d:fefsmNoConstraintCheck`).
+  ## `-d:release` and `-d:danger` builds have the check only with
+  ## `-d:fefsmCheckConstraints`.
   let trigger: T = when Ev is T: event else: event.trigger
-  if source notin m.final and trigger in accepted:
+  let accepted = fsm_core.accepts(m, source)
+  if not has(m.final, source) and has(accepted, trigger):
     var asked, facts: set[G]
-    for rank, arrow in m.rows[source]:
-      if trigger notin arrow.triggers:
+    for rank, arrow in system.pairs(m.rows[source]):
+      if not has(arrow.triggers, trigger):
         continue
       when G isnot FsmNoGuard:
-        if (arrow.guards * arrow.negated) != {}:
+        if not setEmpty(setInter(arrow.guards, arrow.negated)):
           continue
-        let needed = arrow.guards + arrow.negated
-        if needed != {}:
+        let needed = setUnion(arrow.guards, arrow.negated)
+        if not setEmpty(needed):
           var fires = true
-          for guard in needed:
-            if guard notin asked:
-              asked.incl(guard)
+          for guard in setMembers(needed):
+            if not has(asked, guard):
+              system.incl(asked, guard)
               if evalGuard(ctx, guard, event):
-                facts.incl(guard)
-            let wantHold = guard in arrow.guards
-            let wantNotHold = guard in arrow.negated
-            if (wantHold and guard notin facts) or (wantNotHold and guard in facts):
+                system.incl(facts, guard)
+            let wantHold = has(arrow.guards, guard)
+            let wantNotHold = has(arrow.negated, guard)
+            if (wantHold and not has(facts, guard)) or (wantNotHold and has(facts, guard)):
               fires = false
               break
           if not fires:
@@ -741,39 +683,33 @@ proc resolve*[S, T, G, E, C, Ev](
     checkConstraintsAtRuntime(m, source, trigger, asked, facts)
   FsmFiredTransition[S, T, G, E](
     transition: FsmTransition[S, T, G, E](
-      source: source, triggers: {trigger}, target: source, internal: true
+      source: source, triggers: {trigger}, target: source, internal: false
     ),
     trigger: trigger,
     rank: -1,
   )
-
-proc resolve*[S, T, G, E, C, Ev](
-    m: FsmMachine[S, T, G, E], ctx: C, source: S, event: Ev
-): FsmFiredTransition[S, T, G, E] {.inline.} =
-  ## Finds the transition `event` would fire out of `source` using `m.accepts(source)`.
-  fsm_core.resolve(m, ctx, source, event, m.accepts(source))
 
 template seeUnhandled(ctx, state, event: typed) =
   refuseUnhandledResult(ctx, state, event)
   refuseUnfitUnhandled(ctx, state, event)
   callUnhandled(ctx, state, event)
 
-template stepImpl(m, ctx, state, event, accepted: typed): untyped =
+template stepImpl(m, ctx, state, event: typed): untyped =
   let source = state
-  let fired = fsm_core.resolve(m, ctx, source, event, accepted)
+  let fired = fsm_core.resolve(m, ctx, source, event)
   if not fsm_core.handled(fired):
     seeUnhandled(ctx, source, event)
     return fired
   if fired.transition.internal:
     when E isnot FsmNoEffect:
-      for effect in fired.transition.effects:
+      for effect in setMembers(fired.transition.effects):
         execTransitionEffect(ctx, effect, event)
     return fired
   let target = fsm_core.target(fired)
   when E isnot FsmNoEffect:
     mixin runEffect
     const hasStepThreeArg =
-      compiles(runEffect(ctx, default(E), event)) or
+      compiles(runEffect(ctx, system.default(E), event)) or
       compiles(
         (
           proc(c: typeof(ctx), e: E, ev: typeof(event)) {.raises: [Exception].} =
@@ -785,53 +721,41 @@ template stepImpl(m, ctx, state, event, accepted: typed): untyped =
             runEffect(c, e, ev)
         )
       )
-    for effect in m.exits[source]:
+    for effect in setMembers(m.exits[source]):
       execLifecycleEffect(ctx, effect, hasStepThreeArg)
-    for i in countdown(m.groups.high, 0):
-      if source in m.groups[i].states and target notin m.groups[i].states:
-        for effect in m.groups[i].exits:
+    for i in countdown(system.high(m.groups), 0):
+      if has(m.groups[i].states, source) and not has(m.groups[i].states, target):
+        for effect in setMembers(m.groups[i].exits):
           execLifecycleEffect(ctx, effect, hasStepThreeArg)
   state = target
   when E isnot FsmNoEffect:
-    for effect in fired.transition.effects:
+    for effect in setMembers(fired.transition.effects):
       execTransitionEffect(ctx, effect, event)
-    for i in 0 .. m.groups.high:
-      if source notin m.groups[i].states and target in m.groups[i].states:
-        for effect in m.groups[i].entries:
+    for i in 0 .. system.high(m.groups):
+      if not has(m.groups[i].states, source) and has(m.groups[i].states, target):
+        for effect in setMembers(m.groups[i].entries):
           execLifecycleEffect(ctx, effect, hasStepThreeArg)
-    for effect in m.entries[target]:
+    for effect in setMembers(m.entries[target]):
       execLifecycleEffect(ctx, effect, hasStepThreeArg)
   fired
 
 proc step*[S, T, G, E, C, Ev](
-    m: FsmMachine[S, T, G, E], ctx: C, state: var S, event: Ev, accepted: set[T]
+    m: FsmMachine[S, T, G, E], ctx: C, state: var S, event: Ev
 ): FsmFiredTransition[S, T, G, E] {.inline.} =
-  ## Advances `state` for `event` using `accepted` as the allowed trigger set.
+  ## Advances `state` for `event` using `m.accepts(state)`.
   ## Executes exit effects (state, then left groups), updates `state`, then
   ## executes transition effects and entry effects (entered groups, then state).
   ## Internal transitions run only their transition effects. Unhandled events
   ## leave `state` unchanged and invoke the optional `unhandled` observer.
   ## Hooks invoked during `step` must not call `step` re-entrantly on the same
   ## `state` variable; queue follow-up events or use `FsmDriver.post` instead.
-  stepImpl(m, ctx, state, event, accepted)
-
-proc step*[S, T, G, E, C, Ev](
-    m: FsmMachine[S, T, G, E], ctx: var C, state: var S, event: Ev, accepted: set[T]
-): FsmFiredTransition[S, T, G, E] {.inline.} =
-  ## Value-context overload of `step` allowing `var` hooks on stack-allocated objects.
-  stepImpl(m, ctx, state, event, accepted)
-
-proc step*[S, T, G, E, C, Ev](
-    m: FsmMachine[S, T, G, E], ctx: C, state: var S, event: Ev
-): FsmFiredTransition[S, T, G, E] {.inline.} =
-  ## Advances `state` for `event` using `m.accepts(state)`.
-  fsm_core.step(m, ctx, state, event, m.accepts(state))
+  stepImpl(m, ctx, state, event)
 
 proc step*[S, T, G, E, C, Ev](
     m: FsmMachine[S, T, G, E], ctx: var C, state: var S, event: Ev
 ): FsmFiredTransition[S, T, G, E] {.inline.} =
-  ## Value-context overload of `step` using `m.accepts(state)`.
-  fsm_core.step(m, ctx, state, event, m.accepts(state))
+  ## Value-context overload of `step` allowing `var` hooks on stack-allocated objects.
+  stepImpl(m, ctx, state, event)
 
 template startImpl(m, ctx, state: typed) =
   state = m.initial
@@ -840,13 +764,13 @@ template startImpl(m, ctx, state: typed) =
     const hasStartThreeArg =
       compiles((proc(c: typeof(ctx), e: E, ev: T) {.raises: [Exception].} = runEffect(c, e, ev))) or
       compiles((proc(c: var typeof(ctx), e: E, ev: T) {.raises: [Exception].} = runEffect(c, e, ev)))
-    for effect in m.startEffects:
+    for effect in setMembers(m.startEffects):
       execLifecycleEffect(ctx, effect, hasStartThreeArg)
-    for i in 0 .. m.groups.high:
-      if m.initial in m.groups[i].states:
-        for effect in m.groups[i].entries:
+    for i in 0 .. system.high(m.groups):
+      if has(m.groups[i].states, m.initial):
+        for effect in setMembers(m.groups[i].entries):
           execLifecycleEffect(ctx, effect, hasStartThreeArg)
-    for effect in m.entries[m.initial]:
+    for effect in setMembers(m.entries[m.initial]):
       execLifecycleEffect(ctx, effect, hasStartThreeArg)
 
 proc start*[S, T, G, E, C](

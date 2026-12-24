@@ -1,5 +1,8 @@
 ## Asynchronous Chronos driver (`FsmDriver`, `FsmScheduler`, `drive`).
 ##
+## Note: `fefsm/fsm_driver` is an optional, evolving runtime layer (the core
+## `fefsm` transition-table and verification API is SemVer-frozen at 3.x).
+##
 ## A `FsmDriver` runs a `FsmMachine` for a context on the `chronos` event loop:
 ##
 ## * **Visits:** Each non-final state entry opens a state visit running its
@@ -21,16 +24,19 @@
 ##   `machine.triggers(state)`, the driver counts it in `invalidEvents`, invokes
 ##   `onInvalidEvent`, and halts the activity for that visit instead of
 ##   spinning in a loop. An activity result that the state accepts but that
-##   fires no transition (possible only on a machine that `verify` does not
-##   pass) is stepped as an unhandled event, and it also halts the activity
-##   for that visit.
+##   fires no transition (only on a machine that `verify` does not pass, or when
+##   the guards break a constraint in a build that does not check it) is stepped
+##   as an unhandled event, and it also halts the activity for that visit.
 ## * **Shared machines:** Drivers hold a `FsmSharedMachine` reference, avoiding
 ##   per-driver copies of transition tables and source metadata.
 ## * **Cascades:** Drivers sharing a `FsmScheduler` execute cascades in FIFO order
 ##   matching `fefsm/fsm_composition`, bounded by `FsmMaxCascadeSteps`. A cascade
-##   over the bound is a livelock: the scheduler drops its events, counts it in
-##   `livelocks`, calls `onLivelock`, and each driver recovers by itself. An activity
-##   whose own events keep beginning one halts for the visit.
+##   over the bound is a livelock: the scheduler drops its events, takes back
+##   queued starts, pauses every running driver that stepped in the failed
+##   cascade (`onPause`), counts it in `livelocks`, and calls `onLivelock` with
+##   `FsmLivelock.refused` naming the refused step. The owner decides whether to
+##   `resume` or `close` each driver. `restore` takes a fresh driver only, so a
+##   saved state needs a new one.
 ## * **`drive` macro:** Binds hooks, activities, and timers in one block and
 ##   emits a real exported `proc newFoo*(...)` constructor (not a template),
 ##   preserving full cross-module encapsulation of private context fields and
@@ -41,11 +47,15 @@
 import std/[macros, sequtils, strutils]
 import chronos/[asyncloop, timer]
 import ./[fsm_core, fsm_implementation]
-import ./private/[drivegen, futures, hookgen, hooks, modelops, parts, scheduler]
+import ./private/[drivegen, futures, hookgen, hooks, modelops, parts, scheduler, subsets]
+import ./private/shared as shared_box
 from ./fsm_erasure import toModel
-from ./private/circuit import FsmCircuit, validateCircuit
+from ./private/circuit import
+  FsmCircuit, FsmVerifiedCircuit, circuitOf, isVerified, validateCircuit
 
 export asyncloop, timer, fsm_implementation.implement
+export shared_box
+export FsmVerifiedCircuit, circuitOf, isVerified
 export
   scheduler.FsmScheduler, scheduler.new, scheduler.cascade, scheduler.limit,
   scheduler.`limit=`, scheduler.livelocks, scheduler.FsmLivelock,
@@ -75,11 +85,11 @@ type
 
   FsmDriverPhase* {.pure.} = enum
     ## Where a driver is in its life. `start`, `resume`, `pause`, `pauseAt`,
-    ## `restore`, `close` and a final state are all that moves it.
+    ## `restore`, `close`, a final state, and a livelock are all that move it.
     Fresh ## Not started yet. `start` runs the start transition.
     Starting
       ## `start` or `resume` was called, and the scheduler has not run it yet. Only
-      ## a `cascade` block or a hook can see this phase.
+      ## a `cascade` closure or a hook that a running cascade calls can see this phase.
     Running ## Events step the machine, and the visits of its state are open.
     Paused
       ## The driver has started or was restored. The state is kept, and nothing
@@ -106,7 +116,7 @@ type
     activityActive*: bool ## The activity of the state runs.
     activityHalted*: bool
       ## The activity does not start again in this visit: it was cancelled from
-      ## outside, or its last event was invalid, fired nothing or began a livelock.
+      ## outside, or its last event was invalid or fired nothing.
     endingActivities*: int ## Cancelled activities whose cleanup still runs.
     endingTimers*: int ## Cancelled timers that have not finished.
     waitingHandoff*: bool
@@ -114,12 +124,16 @@ type
     dropped*: int
     aborted*: int
     invalidEvents*: int
+    unhandledEvents*: int
+    skippedActivities*: int
 
   ActivityHandle = object
     # An activity, and the callback that tells the driver of its end. `close`
     # takes the callback off an activity that outlives the driver.
     future: FutureBase
     callback: CallbackFunc
+    cancelledAt: Moment
+    reported: bool
 
   Visit = object
     # One visit of a state or of a group.
@@ -144,8 +158,10 @@ type
       ctx: var C,
       state: var S,
       event: Ev,
-      accepted: set[T],
     ): FsmFiredTransition[S, T, G, E] {.nimcall, gcsafe, raises: [].}
+    triggerOf: proc(event: Ev): T {.nimcall, gcsafe, raises: [].}
+      # Extracts the trigger of an event in the constructor's module, so a private
+      # `trigger` field on a payload event still works when another module drives it.
     activity*: proc(state: S): Future[Ev].Raising([CancelledError]) {.gcsafe, raises: [].}
       ## Returns the async activity for a visit of `state`, or `nil`.
     onStep*: proc(event: Ev, fired: FsmFiredTransition[S, T, G, E]) {.gcsafe, raises: [].}
@@ -159,8 +175,10 @@ type
       ##
       ## Three kinds of lost events do not get here. An event for a closed driver, or
       ## one from `onDrop` while a livelock drops events, only counts in `dropped`. The
-      ## queued events of a cascade that a defect ends, and of a `cascade` block that
-      ## an exception leaves, are gone with no count, because no hook runs then.
+      ## queued events of a cascade that a defect ends, and of a `cascade` batch that a
+      ## defect leaves when no other cascade runs, are gone with no count, because no
+      ## hook runs then. A hook that a running cascade calls keeps the batch when it
+      ## catches the defect of its own `cascade`.
     onPause*: proc(state: S) {.gcsafe, raises: [].}
       ## Called when a running driver pauses in `state`.
     onResume*: proc(state: S) {.gcsafe, raises: [].}
@@ -181,12 +199,17 @@ type
       ## it: 30 seconds, if you set nothing else. No timer runs for it while
       ## `onHandoffStall` is nil, and `InfiniteDuration` reports nothing.
     onHandoffStall*: proc(state: S, endingCount: int) {.gcsafe, raises: [].}
-      ## Called at most one time in a visit, when the activity of `state` waited
-      ## for `handoffGrace` and `endingCount` cancelled activities still clean
-      ## up. The driver goes on waiting. Set it before the wait begins.
-    dropped*: int
-    aborted*: int
-    invalidEvents*: int
+      ## Called when a cancelled activity's teardown exceeds `handoffGrace`
+      ## (measured from cancellation across visits) while a sequential handoff
+      ## is waiting; each stalled activity triggers at most one report. The
+      ## driver goes on waiting. Set it before the wait begins.
+    droppedCount: int
+    abortedCount: int
+    invalidEventsCount: int
+    unhandledEventsCount: int
+    skippedActivitiesCount: int
+    settleQueued: bool
+    settleAbortGen: uint64
     # The order of the fields is the order in which a driver destroys them.
     #
     # `start` and `resume` set `life` to `Starting` at once and queue a job on the
@@ -198,33 +221,51 @@ type
     inStep: bool # The machine runs hooks now, so `pause` and `close` defer theirs.
     owesPause: bool # A `pause` in the step owes `onPause`.
     owesClose: bool # A `close` in the step owes `onClose` and the release.
+    owesDeferredPause: bool # A livelock or `live.pause` moved `d` to `Paused` and owes `onPause`.
+    owesDeferredClose: bool # `live.close` moved `d` to `Closed` and owes `onClose`/disconnect.
+    steppedCascade: uint64 # Last `scheduler.cascadeGen` in which this driver registered.
     startedInStart: bool
       # `start(event)` came from a start effect of another driver. An event that
       # a start effect posts then goes behind the start event too.
     queuedStart: StartStamp
-      # When the start job was queued. If the scheduler lost it since then, the
-      # driver is where it was before. A livelock keeps the job, so the driver
-      # stays `Starting`.
+      # When the start job was queued. A defect and a livelock both drop queued
+      # starts, making this stamp stale; a driver still in `Starting` reverts to
+      # its prior phase, and queued start events are gone too.
     startGen: uint64
       # Counts each start, resume, pause and close. A queued start job or start
       # event with an older value belongs to a start that was taken back.
     pendingStartEvents: int
-      # The events of `start(event)` and `resume(event)` that wait for the start
-      # job. While there are any, `post` queues behind them, so the events keep
-      # their order.
+      # Events of `start(event)` and `resume(event)` (or batched/queued posts
+      # behind them) that still wait and were not taken back by `pause`.
+    tiedEventWaits: bool
+      # One of them is the event of the call that queued the current start. A
+      # `pause` takes it back. The others wait on.
+    startEventAbortGen: uint64
+      # `scheduler.abortGen` when `pendingStartEvents` was last updated. A defect
+      # or livelock increments `abortGen` and clears queues without callbacks,
+      # invalidating stale counts.
+    startEventJob: uint64
+      # `scheduler.jobGen` of the job in which an event was queued behind the start
+      # events, or in which a `cascade` batch of a hook posted, so a later `post` in
+      # the same hook preserves call order. It holds also after a `pause`.
 
     # The visit of the current state, and the futures that it owns.
     activityHalted: bool # The activity does not start again in this visit.
-    ownCascade: bool # The running cascade began with an event of the activity,
-    ownState: S # which ran in this state.
-    livelocked: bool # The last event of an activity began a livelock.
     waitingHandoff: bool # The activity of the visit waits for `blocker`.
+    skipsActivity: bool # True when the waiting state can launch an activity.
+    activityStates: set[S]
+      # States that may have an activity (`drive` narrows this to states with an
+      # `activity` clause; manually wired drivers default to all states).
+    declaredActivity: pointer
+      # Code pointer of the `activity` set by `drive`, or nil. `activityStates`
+      # applies only while `d.activity` still points to that proc.
     current: ActivityHandle # The running activity.
     endingActivities: seq[ActivityHandle] # Cancelled and not finished; `pause` waits.
     endingTimers: seq[FutureBase]
     stateVisit: Visit
-    delays: array[S, seq[(Duration, Ev)]]
-    deadlines: array[S, seq[(Deadline, Ev)]]
+    delays: seq[(S, Duration, Ev)]
+    deadlines: seq[(S, Deadline, Ev)]
+    closedTriggers: set[T] # Wired triggers of a closed circuit that timers cannot emit.
 
     # The same for each group, by the index of the group in the machine.
     groupVisits: seq[Visit]
@@ -262,31 +303,33 @@ proc newFsmDriver*[S, T, G, E, C](
   when E isnot FsmNoEffect:
     mixin runEffect
     when not compiles((proc(c: var C, e: E) = runEffect(c, e))):
-      if fsm_core.machineOf(shared).lifecycleEffects() != {}:
+      if not setEmpty(fsm_core.lifecycleEffects(shared_box.machineOf(shared))):
         raiseAssert "machine has start, state, or group effects, which require a 2-argument proc `runEffect(ctx, effect)`"
-  let groupCount = fsm_core.machineOf(shared).groups.len
+  let groupCount = system.len(fsm_core.groups(shared_box.machineOf(shared)))
   result = FsmDriver[S, T, G, E, C, Ev](
     shared: shared,
     ctxBox: FsmLiveBox[C](value: ctx),
-    state: fsm_core.machineOf(shared).initial,
+    state: shared_box.machineOf(shared).initial,
     scheduler: if system.isNil(scheduler): newFsmScheduler() else: scheduler,
     handoff: handoff,
     handoffGrace: timer.seconds(30),
+    activityStates: {system.low(S) .. system.high(S)},
     doStart: proc(
         m: FsmSharedMachine[S, T, G, E], ctx: var C, state: var S
     ) {.nimcall, gcsafe, raises: [].} =
-      fsm_core.start(fsm_core.machineOf(m), ctx, state),
+      fsm_core.start(shared_box.machineOf(m), ctx, state),
     doStep: proc(
         m: FsmSharedMachine[S, T, G, E],
         ctx: var C,
         state: var S,
         event: Ev,
-        accepted: set[T],
     ): FsmFiredTransition[S, T, G, E] {.nimcall, gcsafe, raises: [].} =
-      fsm_core.step(fsm_core.machineOf(m), ctx, state, event, accepted),
-    groupVisits: newSeq[Visit](groupCount),
-    groupDelays: newSeq[seq[(Duration, Ev)]](groupCount),
-    groupDeadlines: newSeq[seq[(Deadline, Ev)]](groupCount),
+      fsm_core.step(shared_box.machineOf(m), ctx, state, event),
+    triggerOf: proc(event: Ev): T {.nimcall, gcsafe, raises: [].} =
+      (when Ev is T: event else: event.trigger),
+    groupVisits: system.newSeq[Visit](groupCount),
+    groupDelays: system.newSeq[seq[(Duration, Ev)]](groupCount),
+    groupDeadlines: system.newSeq[seq[(Deadline, Ev)]](groupCount),
   )
 
 proc newFsmDriver*[S, T, G, E, C](
@@ -305,7 +348,7 @@ proc machineOf*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
 ): lent FsmMachine[S, T, G, E] {.inline.} =
   ## Read-only view of the driver's machine (zero copy).
-  fsm_core.machineOf(d.shared)
+  shared_box.machineOf(d.shared)
 
 # The generic code of this module is compiled in the module of the caller, where
 # a call of an overloaded name also finds the overloads of the caller. So such a
@@ -314,7 +357,32 @@ proc machineOf*[S, T, G, E, C, Ev](
 func isFinalState[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], state: S
 ): bool {.inline.} =
-  fsm_core.isFinal(fsm_core.machineOf(d.shared), state)
+  fsm_core.isFinal(shared_box.machineOf(d.shared), state)
+
+func dropped*(d: FsmDriver): int {.inline.} =
+  ## Count of events dropped by `d` (closed, paused, stale visit, livelock, etc.).
+  d.droppedCount
+
+func aborted*(d: FsmDriver): int {.inline.} =
+  ## Count of async activities cancelled externally (not by `d`).
+  d.abortedCount
+
+func invalidEvents*(d: FsmDriver): int {.inline.} =
+  ## Count of activity results outside the state's local `triggers(state)`.
+  d.invalidEventsCount
+
+func unhandledEvents*(d: FsmDriver): int {.inline.} =
+  ## Count of steps where no transition fired (`not fired.handled`): an event
+  ## that the state does not accept, or an accepted one for which no guard
+  ## matched. `unhandled` sees the same events.
+  d.unhandledEventsCount
+
+func skippedActivities*(d: FsmDriver): int {.inline.} =
+  ## Count of state visits that ended while still waiting on sequential handoff
+  ## before the visit's activity ever started. For `drive` blocks, counts only
+  ## states declaring an `activity`; for manually assigned `d.activity`, counts
+  ## any state waiting on handoff.
+  d.skippedActivitiesCount
 
 proc ctx*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): C {.inline.} =
   ## Context handle bound to `d`.
@@ -326,6 +394,14 @@ proc fefsmLiveCtxBox[S, T, G, E, C, Ev](
   ## Internal helper used by `drive` to share the live context cell with hooks
   ## without creating a reference cycle back to `d`.
   d.ctxBox
+
+proc fefsmActivityStates[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev], states: set[S]
+) {.inline.} =
+  ## Internal helper used by `drive` to record which states declare an `activity`.
+  ## `drive` calls it right after setting `d.activity`.
+  d.activityStates = states
+  d.declaredActivity = system.rawProc(d.activity)
 
 proc state*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): S {.inline.} =
   ## Current state of `d` (read-only; transitions advance state via `step`).
@@ -340,9 +416,8 @@ proc handoff*(d: FsmDriver): FsmHandoffMode {.inline.} =
   d.handoff
 
 func phase*(d: FsmDriver): FsmDriverPhase =
-  ## Where `d` is in its life. A start that a defect of a hook, or an exception in
-  ## a `cascade` block, cut off before it ran leaves the driver `Fresh` or `Paused`,
-  ## as it was.
+  ## Where `d` is in its life. A start that a defect of a hook or of a `cascade`
+  ## batch cut off before it ran leaves the driver `Fresh` or `Paused`, as it was.
   if d.life == FsmDriverPhase.Starting and d.scheduler.isStartLost(d.queuedStart):
     d.origin
   else:
@@ -361,7 +436,7 @@ func isFinal*(d: FsmDriver): bool {.inline.} =
   ## True once the driver has started (or been restored) into a final state. A
   ## `close` after that changes the phase and not this answer.
   d.life == FsmDriverPhase.Final or
-    (d.life == FsmDriverPhase.Closed and d.begun and d.isFinalState(d.state))
+    (d.life == FsmDriverPhase.Closed and d.begun and fsm_driver.isFinalState(d, d.state))
 
 func isClosed*(d: FsmDriver): bool {.inline.} =
   ## True from the moment that `close` is called, also while it still waits.
@@ -374,7 +449,7 @@ func unfinishedCount(futures: openArray[FutureBase]): int =
 
 func unfinishedActivities(d: FsmDriver): int =
   ## The cancelled activities whose cleanup still runs.
-  for activity in d.endingActivities:
+  for activity in system.items(d.endingActivities):
     if not asyncloop.finished(activity.future):
       inc result
 
@@ -382,14 +457,17 @@ func groupSlot(d: FsmDriver, name: string): int =
   ## The index of the group `name`, which the machine must have.
   result = fsm_core.groupIndex(fsm_driver.machineOf(d), name)
   if result < 0:
-    raiseAssert unknownGroupText(fsm_driver.machineOf(d), name)
+    raiseAssert drivegen.unknownGroupText(fsm_driver.machineOf(d), name)
 
 func inGroup*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], name: string
 ): bool =
   ## True when the current state of `d` is in the group `name`, in each phase.
   ## Raises `AssertionDefect` when the machine has no such group.
-  d.state in fsm_driver.machineOf(d).groups[d.groupSlot(name)].states
+  has(
+    fsm_core.groups(fsm_driver.machineOf(d))[fsm_driver.groupSlot(d, name)].states,
+    d.state,
+  )
 
 func snapshot*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
@@ -398,47 +476,50 @@ func snapshot*[S, T, G, E, C, Ev](
   ## in each hook. `$` gives one line for a log.
   result = FsmDriverSnapshot[S](
     state: d.state, phase: fsm_driver.phase(d), visit: d.stateVisit.number,
-    armedTimers: unfinishedCount(d.stateVisit.timers),
+    armedTimers: fsm_driver.unfinishedCount(d.stateVisit.timers),
     activityActive:
       not system.isNil(d.current.future) and not asyncloop.finished(d.current.future),
     activityHalted: d.activityHalted, waitingHandoff: d.waitingHandoff,
-    endingTimers: unfinishedCount(d.endingTimers),
-    dropped: d.dropped, aborted: d.aborted, invalidEvents: d.invalidEvents,
+    endingTimers: fsm_driver.unfinishedCount(d.endingTimers),
+    dropped: d.droppedCount, aborted: d.abortedCount, invalidEvents: d.invalidEventsCount,
+    unhandledEvents: d.unhandledEventsCount, skippedActivities: d.skippedActivitiesCount,
   )
-  for visit in d.groupVisits:
-    result.armedGroupTimers += unfinishedCount(visit.timers)
-  result.endingActivities = d.unfinishedActivities
+  for visit in system.items(d.groupVisits):
+    result.armedGroupTimers += fsm_driver.unfinishedCount(visit.timers)
+  result.endingActivities = fsm_driver.unfinishedActivities(d)
 
 func `$`*[S](s: FsmDriverSnapshot[S]): string =
   ## One line with each field, for a log.
-  "state=" & $s.state & " phase=" & system.`$`(s.phase) & " visit=" & $s.visit &
+  "state=" & system.`$`(s.state) & " phase=" & system.`$`(s.phase) & " visit=" & $s.visit &
     " timers=" & $s.armedTimers & " groupTimers=" & $s.armedGroupTimers &
     " activity=" & $s.activityActive &
     " halted=" & $s.activityHalted & " waitingHandoff=" & $s.waitingHandoff &
     " endingActivities=" & $s.endingActivities & " endingTimers=" & $s.endingTimers &
     " dropped=" & $s.dropped & " aborted=" & $s.aborted &
-    " invalidEvents=" & $s.invalidEvents
+    " invalidEvents=" & $s.invalidEvents &
+    " unhandledEvents=" & $s.unhandledEvents &
+    " skippedActivities=" & $s.skippedActivities
 
 proc completeWaiters(d: FsmDriver) =
   ## Completes each future of `waitFinal`.
-  for waiter in d.waiters:
+  for waiter in system.items(d.waiters):
     waiter.cancelCallback = nil
     if not asyncloop.finished(waiter):
       asyncloop.complete(waiter)
-  d.waiters.setLen(0)
+  system.setLen(d.waiters, 0)
 
 proc cancelRequests(d: FsmDriver) =
   ## Cancels each future of `pauseAt`: the driver is final or closed, so it never
   ## enters another state.
   let requests = move(d.requests)
-  for request in requests:
+  for request in system.items(requests):
     request.done.cancelCallback = nil
     if not asyncloop.finished(request.done):
-      request.done.cancelAndSchedule()
+      asyncloop.cancelAndSchedule(request.done)
 
 proc restore*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], state: S
-): FsmDriver[S, T, G, E, C, Ev] =
+): FsmDriver[S, T, G, E, C, Ev] {.discardable.} =
   ## Puts a fresh driver into a saved `state`, where it is `Paused` (or `Final`,
   ## for a final state). `resume` goes on from there: it runs `onResume`, and no
   ## start or entry effect. Raises `AssertionDefect` for a driver that is not
@@ -447,35 +528,47 @@ proc restore*[S, T, G, E, C, Ev](
     return d
   if fsm_driver.phase(d) != FsmDriverPhase.Fresh:
     raiseAssert "`restore` must be called before the driver's first `start`"
-  if state notin fsm_driver.machineOf(d).states:
-    raiseAssert "`restore` state `" & $state & "` is not part of this machine configuration"
+  if not has(fsm_core.states(fsm_driver.machineOf(d)), state):
+    raiseAssert "`restore` state `" & system.`$`(state) & "` is not part of this machine configuration"
   d.state = state
   d.begun = true
   inc d.startGen
-  if d.isFinalState(state):
+  if fsm_driver.isFinalState(d, state):
     d.life = FsmDriverPhase.Final
-    d.completeWaiters()
-    d.cancelRequests()
+    fsm_driver.completeWaiters(d)
+    fsm_driver.cancelRequests(d)
   else:
     d.life = FsmDriverPhase.Paused
   d
+
+proc checkClosedTimer[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev], event: Ev
+) =
+  let trigger = d.triggerOf(event)
+  if has(d.closedTriggers, trigger):
+    raiseAssert "cannot register timer for wired trigger `" & system.`$`(trigger) &
+      "` on a closed circuit; set `open = true` or remove the timer"
 
 proc after*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], states: set[S], delay: Duration, event: Ev
 ) =
   ## Fires `event` when a visit of any state in `states` lasts `delay`
-  ## (`InfiniteDuration` disables the timer).
+  ## (`InfiniteDuration` disables the timer). The timer is armed when a visit
+  ## opens; a visit that is already open at the time of the call does not get it.
   if d.life == FsmDriverPhase.Closed:
     return
-  for state in states:
-    d.delays[state].add((delay, event))
+  fsm_driver.checkClosedTimer(d, event)
+  for state in setMembers(states):
+    system.add(d.delays, (state, delay, event))
 
 proc after*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], state: S, delay: Duration, event: Ev
 ) =
   ## Fires `event` when a visit of `state` lasts `delay` (`InfiniteDuration`
-  ## disables the timer). In `drive`, `delay` and `event` are evaluated once at
-  ## driver construction; use `at` for dynamic per-visit deadlines.
+  ## disables the timer). The timer is armed when a visit opens; a visit that is
+  ## already open at the time of the call does not get it. In `drive`, `delay`
+  ## and `event` are evaluated once at driver construction; use `at` for dynamic
+  ## per-visit deadlines.
   fsm_driver.after(d, {state}, delay, event)
 
 proc at*[S, T, G, E, C, Ev](
@@ -490,8 +583,9 @@ proc at*[S, T, G, E, C, Ev](
     return
   if system.isNil(deadline):
     raiseAssert "`at` deadline callback must not be nil"
-  for state in states:
-    d.deadlines[state].add((deadline, event))
+  fsm_driver.checkClosedTimer(d, event)
+  for state in setMembers(states):
+    system.add(d.deadlines, (state, deadline, event))
 
 proc at*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
@@ -507,12 +601,14 @@ proc afterGroup*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], groupName: string, delay: Duration, event: Ev
 ) =
   ## Fires `event` when a visit of the group `groupName` lasts `delay`
-  ## (`InfiniteDuration` disables the timer). Survives transitions between
-  ## states inside the group. Raises `AssertionDefect` when the machine has no
-  ## such group.
+  ## (`InfiniteDuration` disables the timer). The timer is armed when a visit
+  ## opens; a visit that is already open at the time of the call does not get it.
+  ## Survives transitions between states inside the group. Raises
+  ## `AssertionDefect` when the machine has no such group.
   if d.life == FsmDriverPhase.Closed:
     return
-  d.groupDelays[d.groupSlot(groupName)].add((delay, event))
+  fsm_driver.checkClosedTimer(d, event)
+  system.add(d.groupDelays[fsm_driver.groupSlot(d, groupName)], (delay, event))
 
 proc atGroup*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
@@ -528,26 +624,21 @@ proc atGroup*[S, T, G, E, C, Ev](
     return
   if system.isNil(deadline):
     raiseAssert "`atGroup` deadline callback must not be nil"
-  d.groupDeadlines[d.groupSlot(groupName)].add((deadline, event))
-
-proc heldCallback[P: proc](callback: P): P {.inline.} =
-  ## A reference to `callback` for the time of a call. The code of a callback can
-  ## call `close`, which clears the field of the driver that holds it. Without
-  ## this reference the closure would be freed while it runs.
-  callback
+  fsm_driver.checkClosedTimer(d, event)
+  system.add(d.groupDeadlines[fsm_driver.groupSlot(d, groupName)], (deadline, event))
 
 proc drop[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
-  inc d.dropped
+  inc d.droppedCount
   if d.life != FsmDriverPhase.Closed and not system.isNil(d.onDrop):
     heldCallback(d.onDrop)(event)
 
 proc dropJob[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev): Job =
-  result = proc() {.gcsafe, raises: [].} = d.drop(event)
+  result = proc() {.gcsafe, raises: [].} = fsm_driver.drop(d, event)
 
 proc pruneEnding(d: FsmDriver) =
   ## Removes the finished futures from the lists of the teardown.
-  d.endingActivities.keepItIf(not asyncloop.finished(it.future))
-  d.endingTimers.keepItIf(not asyncloop.finished(it))
+  sequtils.keepItIf(d.endingActivities, not asyncloop.finished(it.future))
+  sequtils.keepItIf(d.endingTimers, not asyncloop.finished(it))
 
 const stateSlot = -1
   ## The slot of the visit of the current state. The slot of a group visit is
@@ -562,52 +653,56 @@ func visitAt(d: FsmDriver, slot: int): var Visit {.inline.} =
 proc endVisit(d: FsmDriver, slot: int) =
   ## Ends the visit in `slot` and cancels its timers. The next visit has another
   ## number, so a job of this one that is queued already drops its event.
-  inc d.visitAt(slot).number
-  d.visitAt(slot).open = false
-  for timer in d.visitAt(slot).timers:
-    cancelFuture(d.endingTimers, timer)
-  d.visitAt(slot).timers.setLen(0)
+  inc fsm_driver.visitAt(d, slot).number
+  fsm_driver.visitAt(d, slot).open = false
+  for timer in system.items(fsm_driver.visitAt(d, slot).timers):
+    futures.cancelFuture(d.endingTimers, timer)
+  system.setLen(fsm_driver.visitAt(d, slot).timers, 0)
 
 proc closeGroupVisit(d: FsmDriver, idx: int) =
   ## Ends the visit of group `idx`, if one is open.
-  if d.groupVisits[idx].open or d.groupVisits[idx].timers.len > 0:
-    d.endingTimers.keepItIf(not asyncloop.finished(it))
-    d.endVisit(idx)
+  if d.groupVisits[idx].open or system.len(d.groupVisits[idx].timers) > 0:
+    sequtils.keepItIf(d.endingTimers, not asyncloop.finished(it))
+    fsm_driver.endVisit(d, idx)
 
 proc closeAllGroups(d: FsmDriver) =
-  for i in 0 ..< d.groupVisits.len:
-    d.closeGroupVisit(i)
+  for i in 0 ..< system.len(d.groupVisits):
+    fsm_driver.closeGroupVisit(d, i)
 
 proc endHandoff(d: FsmDriver) =
   ## Ends the wait for the cancelled activities and cancels its stall timer.
   d.waitingHandoff = false
-  for timer in d.stallTimers:
-    cancelFuture(d.endingTimers, timer)
-  d.stallTimers.setLen(0)
+  for timer in system.items(d.stallTimers):
+    futures.cancelFuture(d.endingTimers, timer)
+  system.setLen(d.stallTimers, 0)
 
 proc cancelActivity(d: FsmDriver, activity: ActivityHandle) =
   ## Cancels `activity`, and keeps it when its cleanup needs more time.
   if not asyncloop.finished(activity.future):
     asyncloop.cancelSoon(activity.future)
     if not asyncloop.finished(activity.future):
-      d.endingActivities.add(activity)
+      var ending = activity
+      ending.cancelledAt = timer.now(Moment)
+      system.add(d.endingActivities, ending)
 
 proc releaseActivity(d: FsmDriver, ended: FutureBase) =
   ## Forgets the callback of an activity that ended. The callback holds the
   ## driver, so a driver that kept it would be a reference cycle.
-  d.endingActivities.keepItIf(it.future != ended)
+  sequtils.keepItIf(d.endingActivities, it.future != ended)
   if d.current.future == ended:
     d.current.callback = nil
 
 proc endStateVisit(d: FsmDriver) =
   ## Ends the visit of the current state, and cancels its timers and its
   ## activity.
-  d.endHandoff()
+  if d.waitingHandoff and d.skipsActivity:
+    inc d.skippedActivitiesCount
+  fsm_driver.endHandoff(d)
   d.activityHalted = false
-  d.pruneEnding()
-  d.endVisit(stateSlot)
+  fsm_driver.pruneEnding(d)
+  fsm_driver.endVisit(d, stateSlot)
   if not system.isNil(d.current.future):
-    d.cancelActivity(move(d.current))
+    fsm_driver.cancelActivity(d, move(d.current))
 
 proc handleEvent[S, T, G, E, C, Ev](
   d: FsmDriver[S, T, G, E, C, Ev], event: Ev, own: bool
@@ -618,16 +713,20 @@ proc timerJob[S, T, G, E, C, Ev](
 ): Job =
   ## Handles the event of a timer, unless the visit that armed it is over.
   result = proc() {.gcsafe, raises: [].} =
-    if fsm_driver.isRunning(d) and d.visitAt(slot).open and d.visitAt(slot).number == number:
-      d.handleEvent(event, own = false)
+    if fsm_driver.isRunning(d) and fsm_driver.visitAt(d, slot).open and
+        fsm_driver.visitAt(d, slot).number == number:
+      fsm_driver.handleEvent(d, event, own = false)
     else:
-      d.drop(event)
+      fsm_driver.drop(d, event)
 
 proc startVisitTimer[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], slot: int, delay: Duration, event: Ev
 ) =
-  let job = d.timerJob(slot, d.visitAt(slot).number, event)
-  d.visitAt(slot).timers.startTimer(delay, d.scheduler, job, d.dropJob(event))
+  let job = fsm_driver.timerJob(d, slot, fsm_driver.visitAt(d, slot).number, event)
+  futures.startTimer(
+    fsm_driver.visitAt(d, slot).timers, delay, d.scheduler, job,
+    fsm_driver.dropJob(d, event),
+  )
 
 proc activityJob[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], future: FutureBase, event: Ev
@@ -636,10 +735,10 @@ proc activityJob[S, T, G, E, C, Ev](
   ## has another activity now.
   result = proc() {.gcsafe, raises: [].} =
     if fsm_driver.isRunning(d) and d.current.future == future:
-      d.current = default(ActivityHandle)
-      d.handleEvent(event, own = true)
+      d.current = system.default(ActivityHandle)
+      fsm_driver.handleEvent(d, event, own = true)
     else:
-      d.drop(event)
+      fsm_driver.drop(d, event)
 
 proc abortJob[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], future: FutureBase
@@ -647,9 +746,9 @@ proc abortJob[S, T, G, E, C, Ev](
   ## Reports that something other than the driver cancelled the activity `future`.
   result = proc() {.gcsafe, raises: [].} =
     if fsm_driver.isRunning(d) and d.current.future == future:
-      d.current = default(ActivityHandle)
+      d.current = system.default(ActivityHandle)
       d.activityHalted = true
-      inc d.aborted
+      inc d.abortedCount
       if not system.isNil(d.onAbort):
         heldCallback(d.onAbort)(d.state)
 
@@ -661,13 +760,26 @@ proc settleJob[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
 ): Job {.gcsafe, raises: [].} =
   result = proc() {.gcsafe, raises: [].} =
-    d.settle()
+    fsm_driver.settle(d)
 
-proc requestSettle[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+proc queueSettle[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev]
+) {.gcsafe, raises: [].} =
+  ## Posts at most one pending settle job per driver until it runs or the
+  ## active cascade aborts (defect or livelock).
+  if d.settleQueued and d.settleAbortGen == scheduler.abortGen(d.scheduler):
+    return
+  d.settleQueued = true
+  d.settleAbortGen = scheduler.abortGen(d.scheduler)
+  scheduler.postSettle(d.scheduler, fsm_driver.settleJob(d))
+
+proc requestSettle[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev]
+) {.gcsafe, raises: [].} =
   ## Queues a `settle` of `d` for the end of the cascade, or of a cascade of its
   ## own when none runs.
-  d.scheduler.postSettle(d.settleJob())
-  d.scheduler.drain()
+  fsm_driver.queueSettle(d)
+  scheduler.drain(d.scheduler)
 
 proc startActivity[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Starts the activity of the current state. The code of an activity runs up
@@ -683,14 +795,13 @@ proc startActivity[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   if d.life == FsmDriverPhase.Closed:
     # The start of the activity closed the driver. No callback: it would hold a
     # driver that has nothing left to tell.
-    d.cancelActivity(ActivityHandle(future: base))
+    fsm_driver.cancelActivity(d, ActivityHandle(future: base))
     return
-  let scheduler = d.scheduler
-  let state = d.state
+  let sched = d.scheduler
   let callback = proc(udata: pointer) {.gcsafe, raises: [].} =
     if d.life == FsmDriverPhase.Closed:
       return
-    d.releaseActivity(base)
+    fsm_driver.releaseActivity(d, base)
     # Cleared before the post, which runs hooks: one of them can end the cascade
     # with a defect, and the next activity must start all the same.
     let ended = d.blocker == base
@@ -700,66 +811,84 @@ proc startActivity[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
     try:
       if asyncloop.completed(future):
         let event = asyncloop.value(future)
-        let livelocks = scheduler.livelocks
-        d.ownCascade = true
-        d.ownState = state
-        scheduler.postExternal(d.activityJob(base, event), d.dropJob(event))
-        d.livelocked = scheduler.livelocks != livelocks
+        scheduler.postExternal(
+          sched, fsm_driver.activityJob(d, base, event), fsm_driver.dropJob(d, event)
+        )
       else:
-        scheduler.postExternal(d.abortJob(base))
+        scheduler.postExternal(sched, fsm_driver.abortJob(d, base))
       posted = true
     finally:
-      d.ownCascade = false
       if ended and not posted:
         # The settle job starts an activity. That is async code, and it must not
         # run while the defect is in flight, so it gets a callback of its own.
         asyncloop.callSoon(
           proc(udata: pointer) {.gcsafe, raises: [].} =
-            d.requestSettle()
+            fsm_driver.requestSettle(d)
         )
     if ended:
-      d.requestSettle()
+      fsm_driver.requestSettle(d)
   asyncloop.addCallback(base, callback)
   let activity = ActivityHandle(future: base, callback: callback)
   if fsm_driver.isRunning(d) and d.stateVisit.number == number:
     d.current = activity
   else:
-    d.cancelActivity(activity)
+    fsm_driver.cancelActivity(d, activity)
 
 proc watchHandoff[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Waits for the cancelled activities. The end of the first one calls `settle`,
-  ## which waits for the next one or starts the activity. Arms the report of a
-  ## stall one time in a visit. `endingActivities` holds only unfinished ones
-  ## here, and a blocker that is finished has no end to wait for.
+  ## which waits for the next one or starts the activity. Measures `handoffGrace`
+  ## from the oldest unreported cancelled activity so rapid state visits cannot
+  ## silently mask a hung cleanup, and reports each stuck activity at most once.
   if system.isNil(d.blocker) or asyncloop.finished(d.blocker):
     d.blocker = d.endingActivities[0].future
   if d.waitingHandoff:
     return
   d.waitingHandoff = true
+  d.skipsActivity =
+    not system.isNil(d.activity) and (
+      system.rawProc(d.activity) != d.declaredActivity or
+      has(d.activityStates, d.state)
+    )
   if system.isNil(d.onHandoffStall):
     return
-  let number = d.stateVisit.number
+  var oldest = -1
+  for i in 0 ..< system.len(d.endingActivities):
+    if not d.endingActivities[i].reported:
+      oldest = i
+      break
+  if oldest < 0:
+    return
+  let remaining = futures.graceLeft(d.handoffGrace, d.endingActivities[oldest].cancelledAt)
   let report = proc() {.gcsafe, raises: [].} =
-    if d.waitingHandoff and d.stateVisit.number == number:
-      let ending = d.unfinishedActivities
-      if ending > 0 and not system.isNil(d.onHandoffStall):
+    # The visit may already have advanced; grace is measured from cancellation,
+    # so any visit still waiting on an overdue unreported activity reports once.
+    if d.waitingHandoff:
+      var overdue = false
+      var ending = 0
+      for act in system.items(d.endingActivities):
+        if not asyncloop.finished(act.future):
+          inc ending
+          if not act.reported and
+              futures.graceLeft(d.handoffGrace, act.cancelledAt) <= ZeroDuration:
+            overdue = true
+      if overdue and not system.isNil(d.onHandoffStall):
+        for act in system.mitems(d.endingActivities):
+          if not asyncloop.finished(act.future):
+            act.reported = true
         heldCallback(d.onHandoffStall)(d.state, ending)
-  d.stallTimers.startTimer(d.handoffGrace, d.scheduler, report)
-
-func delaysAt[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], slot: int
-): lent seq[(Duration, Ev)] =
-  if slot == stateSlot:
-    result = d.delays[d.state]
-  else:
-    result = d.groupDelays[slot]
+  futures.startTimer(d.stallTimers, remaining, d.scheduler, report)
 
 func deadlinesAt[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], slot: int
 ): seq[(Deadline, Ev)] =
   ## A copy, because a deadline is code of the user. It can add a timer to the
   ## driver, or close it, while `openVisit` goes through the list.
-  if slot == stateSlot: d.deadlines[d.state] else: d.groupDeadlines[slot]
+  if slot == stateSlot:
+    for (state, deadline, event) in system.items(d.deadlines):
+      if system.ord(state) == system.ord(d.state):
+        system.add(result, (deadline, event))
+  else:
+    result = d.groupDeadlines[slot]
 
 proc openVisit[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], slot: int
@@ -767,25 +896,34 @@ proc openVisit[S, T, G, E, C, Ev](
   ## Opens the visit in `slot` and its timers. Returns false if a deadline
   ## paused or closed the driver, or ended the visit. All deadlines run before the
   ## first timer starts, so one that raises a defect leaves the visit closed.
-  let number = d.visitAt(slot).number
-  d.visitAt(slot).open = true
+  let number = fsm_driver.visitAt(d, slot).number
+  fsm_driver.visitAt(d, slot).open = true
   var due: seq[(Moment, Ev)]
   var armed = false
   try:
-    for (deadline, event) in d.deadlinesAt(slot):
+    for (deadline, event) in system.items(fsm_driver.deadlinesAt(d, slot)):
       let moment = deadline()
-      if not fsm_driver.isRunning(d) or d.visitAt(slot).number != number:
+      if not fsm_driver.isRunning(d) or fsm_driver.visitAt(d, slot).number != number:
         return false
-      due.add((moment, event))
-    for (delay, event) in d.delaysAt(slot):
-      d.startVisitTimer(slot, delay, event)
-    for (moment, event) in due:
-      d.startVisitTimer(slot, delayUntil(moment), event)
+      system.add(due, (moment, event))
+    if slot == stateSlot:
+      for (state, delay, event) in system.items(d.delays):
+        if system.ord(state) == system.ord(d.state):
+          fsm_driver.startVisitTimer(d, slot, delay, event)
+    else:
+      for (delay, event) in system.items(d.groupDelays[slot]):
+        fsm_driver.startVisitTimer(d, slot, delay, event)
+    for (moment, event) in system.items(due):
+      fsm_driver.startVisitTimer(d, slot, futures.delayUntil(moment), event)
     armed = true
   finally:
-    if not armed and d.visitAt(slot).number == number:
-      d.visitAt(slot).open = false
+    if not armed and fsm_driver.visitAt(d, slot).number == number:
+      fsm_driver.visitAt(d, slot).open = false
   true
+
+proc markStepped[S, T, G, E, C, Ev](
+  d: FsmDriver[S, T, G, E, C, Ev]
+) {.gcsafe, raises: [].}
 
 proc settle[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
@@ -793,117 +931,122 @@ proc settle[S, T, G, E, C, Ev](
   ## Runs when a cascade is over: opens the visits that the current state needs
   ## and that are not open, and starts the activity. It runs again after each
   ## step, so it does nothing for a visit that is open.
+  d.settleQueued = false
   if not fsm_driver.isRunning(d):
     return
-  for i in 0 ..< fsm_driver.machineOf(d).groups.len:
-    if not d.groupVisits[i].open and
-        d.state in fsm_driver.machineOf(d).groups[i].states:
-      if not d.openVisit(i):
+  fsm_driver.markStepped(d)
+  let groups = fsm_core.groups(fsm_driver.machineOf(d))
+  for i in 0 ..< system.len(groups):
+    if not d.groupVisits[i].open and has(groups[i].states, d.state):
+      if not fsm_driver.openVisit(d, i):
         return
-  if not d.stateVisit.open and not d.openVisit(stateSlot):
+  if not d.stateVisit.open and not fsm_driver.openVisit(d, stateSlot):
     return
-  # The recovery from a livelock that an event of the activity began. In the same
-  # state the activity would give the event again, and so on in each poll. Another
-  # state has another activity, which gets one chance.
-  if d.ownCascade and d.scheduler.recovering and
-      (d.state == d.ownState or d.livelocked):
-    d.activityHalted = true
   if system.isNil(d.current.future) and not d.activityHalted:
-    d.endingActivities.keepItIf(not asyncloop.finished(it.future))
-    if d.handoff == FsmHandoffMode.Sequential and d.endingActivities.len > 0:
-      d.watchHandoff()
+    sequtils.keepItIf(d.endingActivities, not asyncloop.finished(it.future))
+    if d.handoff == FsmHandoffMode.Sequential and system.len(d.endingActivities) > 0:
+      fsm_driver.watchHandoff(d)
     else:
-      d.endHandoff()
-      d.startActivity()
+      fsm_driver.endHandoff(d)
+      fsm_driver.startActivity(d)
 
-proc pause*[S, T, G, E, C, Ev](
-  d: FsmDriver[S, T, G, E, C, Ev],
-  grace: Duration = InfiniteDuration,
-): Future[void] {.async: (raises: []).}
-  ## Pauses a running driver: it keeps `state`, runs no exit effect, cancels the
-  ## activity and the timers of its visits and calls `onPause`. `resume` goes on
-  ## from there. All that happens before `pause` returns its future. A pause in an
-  ## effect calls `onPause` when the step is over, after `onStep`.
-  ##
-  ## The future waits up to `grace` (default `InfiniteDuration`) for every
-  ## cancelled activity and timer to finish teardown. Cancelling the wait ends it
-  ## successfully, even if the activity has shielded its cleanup from
-  ## cancellation.
-  ##
-  ## A start or a resume that the scheduler has not run yet is taken back, and no
-  ## hook is called for it: the driver is `Fresh` or `Paused` again, as it was. In
-  ## each other phase `pause` changes nothing and only waits for the teardown that
-  ## is left.
-  ##
-  ## Do not `await d.pause()` from inside an activity owned by `d` (that waits
-  ## on the activity itself and deadlocks), and note that calling `pause`
-  ## synchronously before an activity's first `await` completes before that
-  ## activity's future is registered.
+proc beginPause[S, T, G, E, C, Ev](
+  d: FsmDriver[S, T, G, E, C, Ev]
+): seq[FutureBase] {.gcsafe, raises: [].}
 
-proc pauseAtTarget[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], request: PauseRequest[S]
+proc waitTeardown[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev],
+    pending: seq[FutureBase],
+    grace: Duration,
+): Future[void] {.async: (raises: []).} =
+  await futures.waitEnding(pending, grace)
+  fsm_driver.pruneEnding(d)
+
+proc attachPauseRequest[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev],
+    request: PauseRequest[S],
+    pending: seq[FutureBase],
 ) =
-  ## Pauses the driver for one `pauseAt`. Each request has a grace of its own, and
-  ## a cancelled request ends only its own wait.
+  ## Attaches one `pauseAt` request to `pending` teardown with its own grace
+  ## and independent cancellation.
   let done = request.done
   if asyncloop.finished(done):
+    sequtils.keepItIf(d.pausing, it != done)
     return
   if d.life == FsmDriverPhase.Closed:
+    sequtils.keepItIf(d.pausing, it != done)
     done.cancelCallback = nil
-    done.cancelAndSchedule()
+    asyncloop.cancelAndSchedule(done)
     return
-  d.pausing.add(done)
-  let pausing = fsm_driver.pause(d, grace = request.grace)
-  if asyncloop.finished(done): # onPause cancelled the request or closed the driver.
-    d.pausing.keepItIf(it != done)
-    asyncloop.cancelSoon(pausing)
-    return
+  let pausing = fsm_driver.waitTeardown(d, pending, request.grace)
   done.cancelCallback = proc(udata: pointer) {.gcsafe, raises: [].} =
     # Without its callback `done` frees what this closure captured, so the code
     # after that works on copies.
     let (request, wait) = (done, pausing)
     request.cancelCallback = nil
     asyncloop.cancelSoon(wait)
-    request.cancelAndSchedule()
+    asyncloop.cancelAndSchedule(request)
   asyncloop.addCallback(
     pausing,
     proc(udata: pointer) {.gcsafe, raises: [].} =
-      d.pausing.keepItIf(it != done)
+      sequtils.keepItIf(d.pausing, it != done)
       if not asyncloop.finished(done):
         done.cancelCallback = nil
         asyncloop.complete(done),
   )
 
 proc pauseFor[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], state: S) =
-  ## Pauses the driver if a `pauseAt` waits for `state`, and completes its future
-  ## when the teardown ends. Runs after the effects of the step or of the start
-  ## that entered `state`, and before a visit opens.
+  ## Pauses the driver if one or more `pauseAt` requests wait for `state`, and
+  ## completes each future when teardown ends. Calls `beginPause` once so an
+  ## `onPause` hook that resumes the driver is not cancelled by a second waiter.
   var due: seq[PauseRequest[S]]
-  for request in d.requests:
-    if request.state == state:
-      due.add(request)
-  if due.len == 0:
+  for request in system.items(d.requests):
+    if system.ord(request.state) == system.ord(state) and
+        not asyncloop.finished(request.done):
+      system.add(due, request)
+  if system.len(due) == 0:
     return
-  d.requests.keepItIf(it.state != state)
-  for request in due:
-    d.pauseAtTarget(request)
+  sequtils.keepItIf(d.requests, system.ord(it.state) != system.ord(state))
+  if d.life == FsmDriverPhase.Closed:
+    for request in system.items(due):
+      request.done.cancelCallback = nil
+      asyncloop.cancelAndSchedule(request.done)
+    return
+  for request in system.items(due):
+    system.add(d.pausing, request.done)
+  var paused = false
+  try:
+    let pending = fsm_driver.beginPause(d)
+    paused = true
+    for request in system.items(due):
+      fsm_driver.attachPauseRequest(d, request, pending)
+  finally:
+    if not paused:
+      # A defect in `onPause` ended the pause. Return unserved requests so a
+      # later entry of `state`, a final state, or `close` resolves or cancels them.
+      for request in system.items(due):
+        sequtils.keepItIf(d.pausing, it != request.done)
+        if not asyncloop.finished(request.done):
+          system.add(d.requests, request)
+      if d.life == FsmDriverPhase.Closed:
+        fsm_driver.cancelRequests(d)
 
 proc leaveMachine(d: FsmDriver) =
   ## Ends the part of a step in which the machine runs hooks, also when one of them
   ## raised a defect. A driver whose machine has entered a final state is `Final`
   ## then, and its visits are over: a `pause` or a `resume` in a hook has no effect.
   d.inStep = false
-  if d.life != FsmDriverPhase.Closed and d.isFinalState(d.state):
+  if d.life != FsmDriverPhase.Closed and fsm_driver.isFinalState(d, d.state):
     d.life = FsmDriverPhase.Final
-    d.endStateVisit()
-    d.closeAllGroups()
+    fsm_driver.endStateVisit(d)
+    fsm_driver.closeAllGroups(d)
 
 proc endFinal(d: FsmDriver) =
   ## Ends the open futures of a driver that is final now: it can enter no other
   ## state.
   if d.life == FsmDriverPhase.Final:
-    d.cancelRequests()
-    d.completeWaiters()
+    fsm_driver.cancelRequests(d)
+    fsm_driver.completeWaiters(d)
 
 func countsAsStep[S, T, G, E](
     m: FsmMachine[S, T, G, E], state: S, trigger: T, accepted: set[T]
@@ -911,12 +1054,12 @@ func countsAsStep[S, T, G, E](
   ## True when the event counts as a step of the cascade (see
   ## `FsmMaxCascadeSteps`): some transition can take the trigger. This is the
   ## rule of `compose` too.
-  if trigger notin accepted:
+  if not has(accepted, trigger):
     return false
-  for arrow in fsm_core.transitions(m, state):
-    if trigger in arrow.triggers:
+  for arrow in system.items(fsm_core.transitions(m, state)):
+    if has(arrow.triggers, trigger):
       when G isnot FsmNoGuard:
-        if (arrow.guards * arrow.negated) != {}:
+        if not setEmpty(setInter(arrow.guards, arrow.negated)):
           continue
       return true
   false
@@ -925,10 +1068,19 @@ proc firePause[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   if not system.isNil(d.onPause):
     heldCallback(d.onPause)(d.state)
 
+proc payDeferredPause[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+  ## Delivers a deferred `onPause` hook (from livelock or `live.pause`) if still
+  ## owed (including when another driver's `onPause` resumes `d` before the loop
+  ## reaches `d`).
+  if d.owesDeferredPause:
+    d.owesDeferredPause = false
+    if d.life == FsmDriverPhase.Paused:
+      fsm_driver.firePause(d)
+
 proc fireClose[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Calls `onClose` for a driver that has something to end: one that has begun
   ## and is not final.
-  if d.begun and not d.isFinalState(d.state) and not system.isNil(d.onClose):
+  if d.begun and not fsm_driver.isFinalState(d, d.state) and not system.isNil(d.onClose):
     heldCallback(d.onClose)(d.state)
 
 proc disconnectDriver[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
@@ -936,16 +1088,16 @@ proc disconnectDriver[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## hooks, the wires and the timers of each state. The context stays, and so do
   ## the cancelled activities that still clean up, without their callbacks. A
   ## later `close` waits for them, and they no longer hold the driver.
-  d.cancelRequests()
+  fsm_driver.cancelRequests(d)
   let pausing = move(d.pausing)
-  for done in pausing:
+  for done in system.items(pausing):
     asyncloop.cancelSoon(done)
   if fsm_driver.isFinal(d):
-    d.completeWaiters()
+    fsm_driver.completeWaiters(d)
   let waiters = move(d.waiters)
-  for waiter in waiters:
+  for waiter in system.items(waiters):
     waiter.cancelCallback = nil
-    waiter.cancelAndSchedule()
+    asyncloop.cancelAndSchedule(waiter)
   d.activity = nil
   d.onStep = nil
   d.onDrop = nil
@@ -957,11 +1109,11 @@ proc disconnectDriver[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   d.onHandoffStall = nil
   when E isnot FsmNoEffect:
     d.effectWires = nil
-  reset(d.delays)
-  reset(d.deadlines)
-  reset(d.groupDelays)
-  reset(d.groupDeadlines)
-  for activity in d.endingActivities.mitems:
+  system.reset(d.delays)
+  system.reset(d.deadlines)
+  system.reset(d.groupDelays)
+  system.reset(d.groupDeadlines)
+  for activity in system.mitems(d.endingActivities):
     if not system.isNil(activity.callback):
       asyncloop.removeCallback(activity.future, activity.callback)
       activity.callback = nil
@@ -978,28 +1130,28 @@ proc payHooks[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], sound: bool) =
   d.owesClose = false
   try:
     if sound and pauses and not fsm_driver.isFinal(d):
-      d.firePause()
+      fsm_driver.firePause(d)
     if sound and closes:
-      d.fireClose()
+      fsm_driver.fireClose(d)
   finally:
     if closes:
-      d.disconnectDriver()
+      fsm_driver.disconnectDriver(d)
 
 proc endStep[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], sound: bool) =
   ## Ends a step or a start, after `onStep`: `payHooks`, and then the open futures
   ## of a driver that is final now.
-  d.payHooks(sound)
-  d.endFinal()
+  fsm_driver.payHooks(d, sound)
+  fsm_driver.endFinal(d)
 
 proc dispatchEffects[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], effects: set[E]
 ) =
   ## Runs the wires of `effects`. An event factory is code of the user, so a wire
   ## can add another one, or close the driver, which clears them all.
-  for effect in effects:
+  for effect in setMembers(effects):
     if d.life == FsmDriverPhase.Closed:
       return
-    for i in 0 ..< d.effectWires[effect].len:
+    for i in 0 ..< system.len(d.effectWires[effect]):
       heldCallback(d.effectWires[effect][i])()
       if d.life == FsmDriverPhase.Closed:
         return
@@ -1007,11 +1159,12 @@ proc dispatchEffects[S, T, G, E, C, Ev](
 proc dispatchEntries[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], source, target: S, starting: bool
 ) =
-  for i in 0 .. fsm_driver.machineOf(d).groups.high:
-    let group {.cursor.} = fsm_driver.machineOf(d).groups[i]
-    if target in group.states and (starting or source notin group.states):
-      d.dispatchEffects(group.entries)
-  d.dispatchEffects(fsm_driver.machineOf(d).entryEffects(target))
+  let groups = fsm_core.groups(fsm_driver.machineOf(d))
+  for i in 0 .. system.high(groups):
+    let group {.cursor.} = groups[i]
+    if has(group.states, target) and (starting or not has(group.states, source)):
+      fsm_driver.dispatchEffects(d, group.entries)
+  fsm_driver.dispatchEffects(d, fsm_core.entryEffects(fsm_driver.machineOf(d), target))
 
 proc dispatchStep[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], tr: FsmTransition[S, T, G, E]
@@ -1019,25 +1172,53 @@ proc dispatchStep[S, T, G, E, C, Ev](
   ## Runs the wires of a fired transition, in the order of `stepEffects`. An
   ## effect that runs in two phases of the step runs its wires two times.
   if not tr.internal:
-    d.dispatchEffects(fsm_driver.machineOf(d).exitEffects(tr.source))
-    for i in countdown(fsm_driver.machineOf(d).groups.high, 0):
-      let group {.cursor.} = fsm_driver.machineOf(d).groups[i]
-      if tr.source in group.states and tr.target notin group.states:
-        d.dispatchEffects(group.exits)
-  d.dispatchEffects(tr.effects)
+    fsm_driver.dispatchEffects(
+      d, fsm_core.exitEffects(fsm_driver.machineOf(d), tr.source)
+    )
+    let groups = fsm_core.groups(fsm_driver.machineOf(d))
+    for i in countdown(system.high(groups), 0):
+      let group {.cursor.} = groups[i]
+      if has(group.states, tr.source) and not has(group.states, tr.target):
+        fsm_driver.dispatchEffects(d, group.exits)
+  fsm_driver.dispatchEffects(d, tr.effects)
   if not tr.internal:
-    d.dispatchEntries(tr.source, tr.target, false)
+    fsm_driver.dispatchEntries(d, tr.source, tr.target, false)
 
 proc endLeftVisits[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], source: S
 ) =
   ## Ends the visit of `source`, which the machine has left, and the visit of each
   ## group that it left with it.
-  d.endStateVisit()
-  for i in 0 ..< fsm_driver.machineOf(d).groups.len:
-    if source in fsm_driver.machineOf(d).groups[i].states and
-        d.state notin fsm_driver.machineOf(d).groups[i].states:
-      d.closeGroupVisit(i)
+  fsm_driver.endStateVisit(d)
+  let groups = fsm_core.groups(fsm_driver.machineOf(d))
+  for i in 0 ..< system.len(groups):
+    if has(groups[i].states, source) and not has(groups[i].states, d.state):
+      fsm_driver.closeGroupVisit(d, i)
+
+proc leavePhase(d: FsmDriver, phase: FsmDriverPhase) {.gcsafe, raises: [].}
+
+proc markStepped[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+  ## Registers `d` on the active cascade so a livelock pauses it cleanly
+  ## (preventing half-executed circuits and spinning activities from running on).
+  let gen = scheduler.cascadeGen(d.scheduler)
+  if d.steppedCascade == gen:
+    return
+  d.steppedCascade = gen
+  scheduler.registerStepped(
+    d.scheduler,
+    SteppedHook(
+      pauseState: proc() {.gcsafe, raises: [].} =
+        if d.life == FsmDriverPhase.Running:
+          fsm_driver.leavePhase(d, FsmDriverPhase.Paused)
+          fsm_driver.endStateVisit(d)
+          fsm_driver.closeAllGroups(d)
+          d.owesDeferredPause = true,
+      fireHook: proc() {.gcsafe, raises: [].} =
+        fsm_driver.payDeferredPause(d),
+      clearHook: proc() {.gcsafe, raises: [].} =
+        d.owesDeferredPause = false,
+    ),
+  )
 
 proc handleEvent[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], event: Ev, own: bool
@@ -1047,25 +1228,26 @@ proc handleEvent[S, T, G, E, C, Ev](
   ## be a local trigger of the state. The new visits open in `settle`, when the
   ## cascade is over.
   if not fsm_driver.isRunning(d):
-    d.drop(event)
+    fsm_driver.drop(d, event)
     return
-  let trigger: T = when Ev is T: event else: event.trigger
-  if own and trigger notin fsm_driver.machineOf(d).triggers(d.state):
+  let trigger = d.triggerOf(event)
+  if own and not has(fsm_core.triggers(fsm_driver.machineOf(d), d.state), trigger):
     d.activityHalted = true
-    inc d.invalidEvents
+    inc d.invalidEventsCount
     if not system.isNil(d.onInvalidEvent):
       heldCallback(d.onInvalidEvent)(d.state, event)
     return
   let accepted =
     if own:
-      fsm_driver.machineOf(d).triggers(d.state)
+      fsm_core.triggers(fsm_driver.machineOf(d), d.state)
     else:
-      fsm_driver.machineOf(d).accepts(d.state)
-  if fsm_driver.machineOf(d).countsAsStep(d.state, trigger, accepted):
-    if not d.scheduler.countStep():
-      # The scheduler drops the event together with the queued ones. The driver
-      # keeps its state, and the recovery of the scheduler settles it.
-      d.scheduler.postSettle(d.settleJob())
+      fsm_core.accepts(fsm_driver.machineOf(d), d.state)
+  fsm_driver.markStepped(d)
+  if fsm_driver.countsAsStep(fsm_driver.machineOf(d), d.state, trigger, accepted):
+    if not scheduler.countStep(d.scheduler):
+      scheduler.nameRefused(
+        d.scheduler, system.`$`(d.state) & " -- " & system.`$`(trigger)
+      )
       return
   let prevState = d.state
   let visit = d.stateVisit.number
@@ -1075,20 +1257,23 @@ proc handleEvent[S, T, G, E, C, Ev](
   d.inStep = true
   try:
     try:
-      fired = d.doStep(d.shared, d.ctxBox.value, d.state, event, accepted)
-      left = fired.handled and not fired.transition.internal
+      fired = d.doStep(d.shared, d.ctxBox.value, d.state, event)
+      let didFire = fsm_core.handled(fired)
+      left = didFire and not fired.transition.internal
       # The wires are a part of the step, as in `takeStart`: a pause in an event
       # factory calls its hook after `onStep`, like a pause in an effect.
       when E isnot FsmNoEffect:
-        if fired.handled and not system.isNil(d.effectWires):
-          d.dispatchStep(fired.transition)
+        if didFire and not system.isNil(d.effectWires):
+          fsm_driver.dispatchStep(d, fired.transition)
     finally:
-      d.leaveMachine()
+      fsm_driver.leaveMachine(d)
       # A hook can raise a defect when the machine is in the new state already. The
       # old visits end all the same, or their timers would fire in that state.
-      if left or d.state != prevState:
-        d.endLeftVisits(prevState)
-    if own and not fired.handled and d.stateVisit.number == visit:
+      if left or system.ord(d.state) != system.ord(prevState):
+        fsm_driver.endLeftVisits(d, prevState)
+    if not fsm_core.handled(fired):
+      inc d.unhandledEventsCount
+    if own and not fsm_core.handled(fired) and d.stateVisit.number == visit:
       # The state accepts the trigger, but no transition fired. The visit stays
       # open, so `settle` would start the activity again at once, and a prompt
       # activity would spin: each lap is a new external job, and the step limit
@@ -1098,53 +1283,102 @@ proc handleEvent[S, T, G, E, C, Ev](
       heldCallback(d.onStep)(event, fired)
     sound = true
   finally:
-    d.endStep(sound)
+    fsm_driver.endStep(d, sound)
   if left:
-    d.pauseFor(d.state)
-  d.scheduler.postSettle(d.settleJob())
+    fsm_driver.pauseFor(d, d.state)
+  fsm_driver.queueSettle(d)
 
 proc handleJob[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev): Job =
   result = proc() {.gcsafe, raises: [].} =
-    d.handleEvent(event, own = false)
+    fsm_driver.handleEvent(d, event, own = false)
+
+proc syncStartEvents(d: FsmDriver) =
+  ## Clears stale start-event counters after a defect or livelock cleared the queues.
+  if d.pendingStartEvents > 0 and d.startEventAbortGen != scheduler.abortGen(d.scheduler):
+    d.pendingStartEvents = 0
+    d.tiedEventWaits = false
+    d.startedInStart = false
 
 proc dropStartEvent[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], event: Ev, gen: uint64
+    d: FsmDriver[S, T, G, E, C, Ev], event: Ev, gen: uint64, tied: bool
 ) =
   ## Drops an event of `start(event)` or `resume(event)` that waited for the start.
-  if d.startGen == gen and d.pendingStartEvents > 0:
+  fsm_driver.syncStartEvents(d)
+  if (not tied or d.startGen == gen) and d.pendingStartEvents > 0:
     dec d.pendingStartEvents
-  d.drop(event)
+    if tied:
+      d.tiedEventWaits = false
+  if d.pendingStartEvents == 0:
+    d.startedInStart = false
+  fsm_driver.drop(d, event)
 
-proc queueStartEvent[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
-  ## Queues `event` behind the start job of `d`. A `pause` or a `close` that comes
-  ## first takes the start back, and then the event is dropped.
+proc queueStartEvent[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev], event: Ev, tied: bool
+) =
+  ## Queues `event` behind the start job of `d`. A `tied` event is the event of
+  ## the call that queued this start: a `pause` or `close` that comes first takes
+  ## it back, and then it is dropped. Each other event only waits for its turn,
+  ## as an event of `post` does.
+  fsm_driver.syncStartEvents(d)
   let gen = d.startGen
+  d.startEventAbortGen = scheduler.abortGen(d.scheduler)
   inc d.pendingStartEvents
-  d.scheduler.postStartEvent(
+  if tied:
+    d.tiedEventWaits = true
+  else:
+    d.startEventJob = scheduler.jobGen(d.scheduler)
+  scheduler.postStartEvent(
+    d.scheduler,
     proc() {.gcsafe, raises: [].} =
-      if d.startGen != gen:
-        d.drop(event)
-        return
+      if tied:
+        if d.startGen != gen:
+          fsm_driver.drop(d, event)
+          return
+        d.tiedEventWaits = false
+      d.startedInStart = false # The events that waited for the start begin now.
       if d.pendingStartEvents > 0:
         dec d.pendingStartEvents
-      d.handleEvent(event, own = false),
+      # Drops the event when the driver does not run.
+      fsm_driver.handleEvent(d, event, own = false),
     proc() {.gcsafe, raises: [].} =
-      d.dropStartEvent(event, gen),
+      fsm_driver.dropStartEvent(d, event, gen, tied),
   )
+
+func awaitsStartEvent(d: FsmDriver): bool =
+  ## True while a `start(event)` or `resume(event)` (or queued follow-up post)
+  ## for `d` is queued. A caught defect or livelock clears scheduler queues
+  ## without callbacks, incrementing `abortGen` to invalidate stale counts.
+  d.pendingStartEvents > 0 and scheduler.hasStartEvents(d.scheduler) and
+    d.startEventAbortGen == scheduler.abortGen(d.scheduler)
 
 proc post*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
   ## Delivers `event` to the driver (within the active cascade if one is running).
   ## A driver that is not `Running` when the turn of the event comes drops it.
-  if d.life == FsmDriverPhase.Closed or d.scheduler.discarding:
-    inc d.dropped
+  if d.life == FsmDriverPhase.Closed or scheduler.discarding(d.scheduler):
+    inc d.droppedCount
     return
-  if d.pendingStartEvents > 0 and
-      fsm_driver.phase(d) == FsmDriverPhase.Starting and
-      d.scheduler.hasStartEvents and
-      (d.startedInStart or not d.scheduler.inStart):
-    d.queueStartEvent(event)
+  let phase = fsm_driver.phase(d)
+  # Clear any stale start-event count from an earlier defect before setting
+  # `startedInStart` below, so `queueStartEvent` does not wipe the new flag.
+  fsm_driver.syncStartEvents(d)
+  if scheduler.batchesInJob(d.scheduler):
+    # The events of the batch wait for the starts and for what these cause. A later
+    # `post` of the same hook (or a later start hook) waits too, so call order holds.
+    d.startEventJob = scheduler.jobGen(d.scheduler)
+    if scheduler.inStart(d.scheduler):
+      d.startedInStart = true
+  if fsm_driver.awaitsStartEvent(d) and (
+    (d.startedInStart and scheduler.inStart(d.scheduler)) or
+    (phase == FsmDriverPhase.Starting and not scheduler.inStart(d.scheduler)) or
+    scheduler.isInJob(d.scheduler, d.startEventJob)
+  ):
+    fsm_driver.queueStartEvent(d, event, tied = false)
+  elif scheduler.isInJob(d.scheduler, d.startEventJob):
+    fsm_driver.queueStartEvent(d, event, tied = false)
   else:
-    d.scheduler.schedule(d.handleJob(event), d.dropJob(event))
+    scheduler.schedule(
+      d.scheduler, fsm_driver.handleJob(d, event), fsm_driver.dropJob(d, event)
+    )
 
 # --- Live circuits ----------------------------------------------------------------
 
@@ -1156,12 +1390,12 @@ proc addEffectWire[S, T, G, E, C, Ev](
   else:
     if system.isNil(d.effectWires):
       system.new(d.effectWires)
-    d.effectWires[effect].add(job)
+    system.add(d.effectWires[effect], job)
 
 proc postOnEffect[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], event: Ev
 ): Job =
-  result = proc() {.gcsafe, raises: [].} = d.post(event)
+  result = proc() {.gcsafe, raises: [].} = fsm_driver.post(d, event)
 
 proc wire*[S1, T1, G1, E1, C1, Ev1, S2, T2, G2, E2, C2, Ev2](
     src: FsmDriver[S1, T1, G1, E1, C1, Ev1], effect: E1,
@@ -1174,7 +1408,7 @@ proc wire*[S1, T1, G1, E1, C1, Ev1, S2, T2, G2, E2, C2, Ev2](
   if fsm_driver.isClosed(src) or fsm_driver.isClosed(dst):
     return
   doAssert src.scheduler == dst.scheduler, "wired drivers must share a scheduler"
-  src.addEffectWire(effect, dst.postOnEffect(event))
+  fsm_driver.addEffectWire(src, effect, fsm_driver.postOnEffect(dst, event))
 
 proc wire*[S1, T1, G1, E1, C1, Ev1, S2; T2: enum; G2, E2, C2](
     src: FsmDriver[S1, T1, G1, E1, C1, Ev1], effect: E1,
@@ -1195,58 +1429,109 @@ proc wire*[S1, T1, G1, E1, C1, Ev1, S2, T2, G2, E2, C2, Ev2](
     return
   doAssert src.scheduler == dst.scheduler, "wired drivers must share a scheduler"
   doAssert not system.isNil(factory), "wire event factory must not be nil"
-  src.addEffectWire(effect, proc() {.gcsafe, raises: [].} =
-    if not fsm_driver.isClosed(dst):
-      dst.post(factory())
+  fsm_driver.addEffectWire(
+    src,
+    effect,
+    proc() {.gcsafe, raises: [].} =
+      if not fsm_driver.isClosed(dst):
+        fsm_driver.post(dst, factory()),
   )
 
-type LivePart = object
-  ## A driver as a part of a circuit, by the ids of its model.
-  install: proc(effect: int, job: Job) {.gcsafe, raises: [].}
-  delivery: proc(trigger: int): Job {.gcsafe, raises: [].}
-    ## Nil for a driver with payload events: a circuit has bare triggers only.
+type
+  LivePart = object
+    ## A driver as a part of a circuit, by the ids of its model.
+    install: proc(effect: int, job: Job) {.gcsafe, raises: [].}
+    delivery: proc(trigger: int): Job {.gcsafe, raises: [].}
+      ## Nil for a driver with payload events: a circuit has bare triggers only.
+    checkClosedTimers: proc(wired: openArray[int], partName: string) {.gcsafe, raises: [].}
+    setClosedTriggers: proc(wired: openArray[int]) {.gcsafe, raises: [].}
+
+  FsmLiveCircuit*[D: tuple] = object
+    ## A bound live circuit produced by `bindCircuit(verifiedNet, drivers)`.
+    ## Keeps the verified part tuple intact so `start`, `pause`, `resume`, and
+    ## `close` operate on the exact verified circuit in part order.
+    bound: bool
+    driversVal: D
+    schedulerVal: FsmScheduler
+    circuitVal: FsmCircuit
+
+func drivers*[D: tuple](live: FsmLiveCircuit[D]): D {.inline.} =
+  ## The named driver tuple bound in `live`.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  live.driversVal
+
+func scheduler*[D: tuple](live: FsmLiveCircuit[D]): FsmScheduler {.inline.} =
+  ## The shared `FsmScheduler` of `live`.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  live.schedulerVal
+
+func circuitOf*[D: tuple](live: FsmLiveCircuit[D]): lent FsmCircuit {.inline.} =
+  ## Read-only view of the verified `FsmCircuit` spec of `live`.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  live.circuitVal
 
 proc livePartOf[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): LivePart =
   # `bindCircuit` compares the machines first, so each id is a valid ordinal.
   when E isnot FsmNoEffect:
-    result.install = proc(effect: int, job: Job) = d.addEffectWire(E(effect), job)
+    result.install = proc(effect: int, job: Job) =
+      fsm_driver.addEffectWire(d, E(effect), job)
   when Ev is T:
-    result.delivery = proc(trigger: int): Job = d.postOnEffect(T(trigger))
+    result.delivery = proc(trigger: int): Job = fsm_driver.postOnEffect(d, T(trigger))
+  result.checkClosedTimers = proc(wired: openArray[int], partName: string) =
+    var closed: set[T]
+    for id in system.items(wired):
+      system.incl(closed, T(id))
+    if setEmpty(closed):
+      return
+    template checkEv(ev: Ev) =
+      let trig = d.triggerOf(ev)
+      if has(closed, trig):
+        raiseAssert "part `" & partName & "` has a timer emitting wired trigger `" &
+          system.`$`(trig) & "` on a closed circuit; set `open = true` or remove the timer"
+    for (_, _, ev) in system.items(d.delays):
+      checkEv(ev)
+    for (_, _, ev) in system.items(d.deadlines):
+      checkEv(ev)
+    for list in system.items(d.groupDelays):
+      for (_, ev) in system.items(list):
+        checkEv(ev)
+    for list in system.items(d.groupDeadlines):
+      for (_, ev) in system.items(list):
+        checkEv(ev)
+  result.setClosedTriggers = proc(wired: openArray[int]) =
+    for id in system.items(wired):
+      system.incl(d.closedTriggers, T(id))
 
-proc bindCircuit*[D: tuple](net: FsmCircuit, drivers: D) =
-  ## Wires live drivers with the wires of `net`, the value that `compose` takes:
+proc bindCircuit*[D: tuple](
+    verifiedNet: FsmVerifiedCircuit, drivers: D
+): FsmLiveCircuit[D] =
+  ## Binds live drivers to a `FsmVerifiedCircuit` (constructed via `verified(net)`
+  ## or `verifyCircuit(net)`), returning a `FsmLiveCircuit[D]` handle:
   ##
   ## ```nim
-  ## doAssert verify(compose(net)).ok
-  ## net.bindCircuit((client: dc, worker: dw))
-  ## sched.cascade:
-  ##   dc.start()
-  ##   dw.start()
+  ## const circuit = verified(net)
+  ## let live = circuit.bindCircuit((client: dc, worker: dw))
+  ## live.start()
+  ## await live.close()
   ## ```
   ##
-  ## `drivers` is a tuple with the names and the order of the parts. All drivers
-  ## must share a scheduler and run the machines of the parts. The machines are
-  ## compared without their source locations, so a machine that is declared in
-  ## two places still matches.
-  ##
-  ## Bind each driver one time, before `start` and `restore`, and start the parts
-  ## in their order in one `cascade`. A driver that is bound already or not
-  ## `Fresh` raises `AssertionDefect`, as each other mistake does: the running
-  ## circuit would not be the verified one. Everything is checked before the first
-  ## wire is added, so a refused binding adds none.
-  ##
-  ## A wire of `net` carries a bare trigger. A driver with payload events can be
-  ## the source of such a wire; to post to it, use `wire` with an event or a
-  ## factory.
+  ## `drivers` is a named tuple matching the names and part order of the circuit.
+  ## All drivers must be `Fresh`, unbound, non-closed, distinct, share one
+  ## `FsmScheduler`, and run the exact machines of the circuit. On a closed
+  ## circuit (`open = false`), drivers may not register timers emitting wired
+  ## triggers. Everything is validated before any wire is installed.
+  doAssert isVerified(verifiedNet),
+    "`bindCircuit` requires a verified circuit from `verified(net)` or `verifyCircuit(net)`"
+  let net = circuitOf(verifiedNet)
   validateCircuit(net)
   var scheduler: FsmScheduler
   var parts: seq[LivePart]
   var seen: seq[pointer]
-  for name, driver in fieldPairs(drivers):
-    let i = parts.len
-    doAssert i < net.names.len and net.names[i] == name,
+  for name, driver in system.fieldPairs(drivers):
+    let i = system.len(parts)
+    doAssert i < system.len(net.names) and net.names[i] == name,
       "`bindCircuit` got a driver `" & name & "` where the circuit has " &
-        (if i < net.names.len: "the part `" & net.names[i] & "`" else: "no part")
+        (if i < system.len(net.names): "the part `" & net.names[i] & "`" else: "no part")
     doAssert not system.isNil(driver), "the driver of the part `" & name & "` is nil"
     doAssert driver.life != FsmDriverPhase.Closed,
       "the driver of the part `" & name & "` is closed"
@@ -1259,25 +1544,38 @@ proc bindCircuit*[D: tuple](net: FsmCircuit, drivers: D) =
       scheduler = driver.scheduler
     doAssert driver.scheduler == scheduler,
       "the driver of the part `" & name & "` has another scheduler than the first part"
-    doAssert cast[pointer](driver) notin seen,
+    doAssert not system.contains(seen, cast[pointer](driver)),
       "the driver of the part `" & name & "` is the driver of another part too"
-    seen.add(cast[pointer](driver))
-    doAssert sameMachine(
+    system.add(seen, cast[pointer](driver))
+    doAssert modelops.sameMachine(
       fsm_erasure.toModel(fsm_driver.machineOf(driver)), net.parts[i]
     ),
       "the driver of the part `" & name & "` runs another machine than the circuit has"
-    parts.add(livePartOf(driver))
-  doAssert parts.len == net.parts.len,
-    "`bindCircuit` got " & $parts.len & " drivers for " & $net.parts.len & " parts"
-  for edge in net.wires:
+    system.add(parts, fsm_driver.livePartOf(driver))
+  doAssert system.len(parts) == system.len(net.parts),
+    "`bindCircuit` got " & $system.len(parts) & " drivers for " &
+      $system.len(net.parts) & " parts"
+  var wiredTriggers = system.newSeq[seq[int]](system.len(net.parts))
+  for edge in system.items(net.wires):
     doAssert not system.isNil(parts[edge.toPart].delivery),
       "a circuit wire carries a bare trigger, but the driver of the part `" &
         net.names[edge.toPart] & "` takes payload events; use `wire` for it"
-  for name, driver in fieldPairs(drivers):
+    if not system.contains(wiredTriggers[edge.toPart], edge.trigger):
+      system.add(wiredTriggers[edge.toPart], edge.trigger)
+  if not net.open:
+    for i in 0 ..< system.len(parts):
+      parts[i].checkClosedTimers(wiredTriggers[i], net.names[i])
+  for name, driver in system.fieldPairs(drivers):
     driver.bound = true
-  for edge in net.wires:
+  if not net.open:
+    for i in 0 ..< system.len(parts):
+      parts[i].setClosedTriggers(wiredTriggers[i])
+  for edge in system.items(net.wires):
     let job = parts[edge.toPart].delivery(edge.trigger)
     parts[edge.fromPart].install(edge.effect, job)
+  FsmLiveCircuit[D](
+    bound: true, driversVal: drivers, schedulerVal: scheduler, circuitVal: net
+  )
 
 proc takeStart[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Runs the start transition: the first start of a driver.
@@ -1289,14 +1587,14 @@ proc takeStart[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
       d.doStart(d.shared, d.ctxBox.value, d.state)
       when E isnot FsmNoEffect:
         if not system.isNil(d.effectWires):
-          d.dispatchEffects(fsm_driver.machineOf(d).startEffects)
-          d.dispatchEntries(d.state, d.state, true)
+          fsm_driver.dispatchEffects(d, fsm_driver.machineOf(d).startEffects)
+          fsm_driver.dispatchEntries(d, d.state, d.state, true)
     finally:
-      d.leaveMachine()
+      fsm_driver.leaveMachine(d)
     sound = true
   finally:
-    d.endStep(sound)
-  d.pauseFor(d.state)
+    fsm_driver.endStep(d, sound)
+  fsm_driver.pauseFor(d, d.state)
 
 proc startJob[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], gen: uint64
@@ -1307,49 +1605,80 @@ proc startJob[S, T, G, E, C, Ev](
     if d.life != FsmDriverPhase.Starting or d.startGen != gen:
       return
     d.life = FsmDriverPhase.Running
+    # What its own start posts comes before an event that a start hook of another
+    # driver queued. What a later start hook posts comes behind that event.
+    let behind = d.startedInStart
     d.startedInStart = false
+    fsm_driver.markStepped(d)
     if not d.begun:
-      d.takeStart()
+      fsm_driver.takeStart(d)
     elif not system.isNil(d.onResume):
       heldCallback(d.onResume)(d.state)
-    d.scheduler.postSettle(d.settleJob())
+    if behind and fsm_driver.awaitsStartEvent(d):
+      d.startedInStart = true
+    fsm_driver.queueSettle(d)
 
 proc leavePhase(d: FsmDriver, phase: FsmDriverPhase) =
-  ## Moves the driver to `phase`, and takes back what waits for an older start.
+  ## Moves the driver to `phase`, and takes back any event tied to an older
+  ## start. Each other queued start event waits on, and `post` stays behind it.
+  fsm_driver.syncStartEvents(d)
   d.life = phase
   inc d.startGen
-  d.pendingStartEvents = 0
-  d.startedInStart = false
+  if d.tiedEventWaits:
+    d.tiedEventWaits = false
+    if d.pendingStartEvents > 0:
+      dec d.pendingStartEvents
+  if d.pendingStartEvents == 0:
+    d.startedInStart = false
 
 proc queueStart[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Queues the job that makes a `Fresh` or `Paused` driver `Running`.
   d.origin = fsm_driver.phase(d)
-  d.leavePhase(FsmDriverPhase.Starting)
-  d.queuedStart = d.scheduler.startStamp
-  d.scheduler.postStart(d.startJob(d.startGen))
+  fsm_driver.leavePhase(d, FsmDriverPhase.Starting)
+  d.queuedStart = scheduler.startStamp(d.scheduler)
+  scheduler.postStart(d.scheduler, fsm_driver.startJob(d, d.startGen))
 
 proc startWith[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], source: FsmDriverPhase, event: Ev
 ) =
   ## `start(event)` and `resume(event)`: starts a driver that is in `source`, and
   ## delivers `event` when the starts and all that they cause are over.
-  if d.scheduler.discarding:
-    inc d.dropped
+  if scheduler.discarding(d.scheduler):
+    inc d.droppedCount
     return
+  if source == FsmDriverPhase.Paused:
+    fsm_driver.payDeferredPause(d)
   let phase = fsm_driver.phase(d)
+  fsm_driver.syncStartEvents(d)
   if phase == source:
-    d.scheduler.cascade:
-      d.queueStart()
-      d.startedInStart = d.scheduler.inStart
-      d.queueStartEvent(event)
+    scheduler.cascade(
+      d.scheduler,
+      proc() {.gcsafe, raises: [].} =
+        fsm_driver.queueStart(d)
+        if scheduler.inStart(d.scheduler):
+          d.startedInStart = true
+        fsm_driver.queueStartEvent(d, event, tied = true),
+    )
   elif phase == FsmDriverPhase.Starting:
-    if d.scheduler.inStart:
+    if scheduler.inStart(d.scheduler):
       d.startedInStart = true
-    d.queueStartEvent(event)
+    fsm_driver.queueStartEvent(d, event, tied = false)
   elif phase == FsmDriverPhase.Running:
-    d.post(event)
+    if fsm_driver.awaitsStartEvent(d):
+      if scheduler.inStart(d.scheduler):
+        d.startedInStart = true
+      fsm_driver.queueStartEvent(d, event, tied = false)
+    else:
+      fsm_driver.post(d, event)
+  elif phase == FsmDriverPhase.Closed:
+    inc d.droppedCount
   else:
-    d.drop(event)
+    # Queue the drop via the scheduler (like `post`) so an `onDrop` calling
+    # `start(event)`/`resume(event)` is bounded by the scheduler job limit
+    # instead of recursing until stack overflow.
+    scheduler.schedule(
+      d.scheduler, fsm_driver.dropJob(d, event), fsm_driver.dropJob(d, event)
+    )
 
 proc start*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Starts a `Fresh` driver: runs the start transition with its start and entry
@@ -1359,13 +1688,13 @@ proc start*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## that is `resume`. On a `Running` driver it only opens what is missing after a
   ## defect of a hook cut off a cascade. A call from `onDrop` while the scheduler
   ## drops the events of a livelock does nothing.
-  if d.scheduler.discarding:
+  if scheduler.discarding(d.scheduler):
     return
   case fsm_driver.phase(d)
   of FsmDriverPhase.Fresh:
-    d.queueStart()
+    fsm_driver.queueStart(d)
   of FsmDriverPhase.Running:
-    d.requestSettle()
+    fsm_driver.requestSettle(d)
   else:
     discard
 
@@ -1374,7 +1703,7 @@ proc start*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
   ## settled (before opening the visit). A driver that is `Starting` or `Running`
   ## already gets the event as from `post`, behind the events of earlier starts. A
   ## `Paused`, `Final` or `Closed` driver drops it.
-  d.startWith(FsmDriverPhase.Fresh, event)
+  fsm_driver.startWith(d, FsmDriverPhase.Fresh, event)
 
 proc resume*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ## Goes on with a `Paused` driver, also after `restore`: calls `onResume` with
@@ -1384,70 +1713,104 @@ proc resume*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
   ##
   ## In each other phase it does nothing, and so does a call from `onDrop` while
   ## the scheduler drops the events of a livelock.
-  if d.scheduler.discarding:
+  if scheduler.discarding(d.scheduler):
     return
+  fsm_driver.payDeferredPause(d)
   if fsm_driver.phase(d) == FsmDriverPhase.Paused:
-    d.queueStart()
+    fsm_driver.queueStart(d)
 
 proc resume*[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
   ## Goes on with a `Paused` driver and steps with `event` once `onResume` and what
   ## it causes have settled (before opening the visit). A driver that is `Starting`
   ## or `Running` already gets the event as from `post`. A `Fresh`, `Final` or
   ## `Closed` driver drops it.
-  d.startWith(FsmDriverPhase.Paused, event)
+  fsm_driver.startWith(d, FsmDriverPhase.Paused, event)
 
 proc endingFutures[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
 ): seq[FutureBase] =
   ## The activities and the timers that are cancelled and not finished.
-  d.pruneEnding()
-  for activity in d.endingActivities:
-    result.add(activity.future)
-  result.add(d.endingTimers)
+  fsm_driver.pruneEnding(d)
+  for activity in system.items(d.endingActivities):
+    system.add(result, activity.future)
+  system.add(result, d.endingTimers)
+
+proc pauseStateOnly[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+  ## Transitions `d` out of `Starting`/`Running` without firing `onPause` yet.
+  if d.life == FsmDriverPhase.Starting:
+    # Nothing has run and no visit is open, so the driver only goes back.
+    fsm_driver.leavePhase(d, d.origin)
+  elif d.life == FsmDriverPhase.Running:
+    fsm_driver.leavePhase(d, FsmDriverPhase.Paused)
+    fsm_driver.endStateVisit(d)
+    fsm_driver.closeAllGroups(d)
+    if d.inStep:
+      d.owesPause = true
+    else:
+      d.owesDeferredPause = true
 
 proc beginPause[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
 ): seq[FutureBase] =
   ## Does all of a `pause` but the wait, and gives the futures to wait for.
-  if d.life == FsmDriverPhase.Starting:
-    # Nothing has run and no visit is open, so the driver only goes back.
-    d.leavePhase(d.origin)
-  elif d.life == FsmDriverPhase.Running:
-    d.leavePhase(FsmDriverPhase.Paused)
-    d.endStateVisit()
-    d.closeAllGroups()
-    if d.inStep:
-      d.owesPause = true
-    else:
-      d.firePause()
-  d.endingFutures()
+  fsm_driver.pauseStateOnly(d)
+  fsm_driver.payDeferredPause(d)
+  fsm_driver.endingFutures(d)
 
 proc pause*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
     grace: Duration = InfiniteDuration,
 ): Future[void] {.async: (raises: []).} =
-  let pending = d.beginPause()
-  await waitEnding(pending, grace)
-  d.pruneEnding()
+  ## Pauses a running driver: it keeps `state`, runs no exit effect, cancels the
+  ## activity and the timers of its visits and calls `onPause`. `resume` goes on
+  ## from there. All that happens before `pause` returns its future. A pause in an
+  ## effect calls `onPause` when the step is over, after `onStep`.
+  ##
+  ## The future waits up to `grace` (default `InfiniteDuration`) for every
+  ## cancelled activity and timer to finish teardown. Cancelling the wait ends it
+  ## successfully, even if the activity has shielded its cleanup from
+  ## cancellation.
+  ##
+  ## A start or a resume that the scheduler has not run yet is taken back, and no
+  ## hook is called for it: the driver is `Fresh` or `Paused` again, as it was. In
+  ## each other phase `pause` changes nothing and only waits for the teardown that
+  ## is left.
+  ##
+  ## Do not `await d.pause()` from inside an activity owned by `d` (that waits
+  ## on the activity itself and deadlocks), and note that calling `pause`
+  ## synchronously before an activity's first `await` completes before that
+  ## activity's future is registered.
+  let pending = fsm_driver.beginPause(d)
+  await futures.waitEnding(pending, grace)
+  fsm_driver.pruneEnding(d)
 
-proc beginClose[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev]
-): seq[FutureBase] =
-  ## Does all of a `close` but the wait, and gives the futures to wait for.
+proc closeStateOnly[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
+  ## Transitions `d` to `Closed` and ends its visits without firing `onClose` or
+  ## disconnecting yet.
   if d.life != FsmDriverPhase.Closed:
-    d.leavePhase(FsmDriverPhase.Closed)
-    d.endStateVisit()
-    d.closeAllGroups()
+    fsm_driver.leavePhase(d, FsmDriverPhase.Closed)
+    fsm_driver.endStateVisit(d)
+    fsm_driver.closeAllGroups(d)
+    d.owesDeferredPause = false
     if d.inStep or d.owesPause:
       # In a step, and in its `onStep` when the step owes `onPause`, the hook and
       # the release wait for `payHooks`.
       d.owesClose = true
     else:
-      try:
-        d.fireClose()
-      finally:
-        d.disconnectDriver()
-  d.endingFutures()
+      d.owesDeferredClose = true
+
+proc beginClose[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev]
+): seq[FutureBase] =
+  ## Does all of a `close` but the wait, and gives the futures to wait for.
+  fsm_driver.closeStateOnly(d)
+  if d.owesDeferredClose:
+    d.owesDeferredClose = false
+    try:
+      fsm_driver.fireClose(d)
+    finally:
+      fsm_driver.disconnectDriver(d)
+  fsm_driver.endingFutures(d)
 
 proc close*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], grace: Duration = InfiniteDuration
@@ -1471,49 +1834,89 @@ proc close*[S, T, G, E, C, Ev](
   ## must break.
   ##
   ## Do not `await d.close()` from inside an activity owned by `d`.
-  let pending = d.beginClose()
-  await waitEnding(pending, grace)
-  d.pruneEnding()
+  let pending = fsm_driver.beginClose(d)
+  await futures.waitEnding(pending, grace)
+  fsm_driver.pruneEnding(d)
 
-proc startCircuit*[D: tuple](drivers: D) =
-  ## Starts each driver of `drivers`, the tuple that `bindCircuit` takes, in one
-  ## `cascade`: all start transitions run before the first event that one of them
-  ## posts. That is the start that `compose` computes. `start` tells what the call
-  ## does to a driver that is not `Fresh`.
-  ##
-  ## Raises `AssertionDefect` when a driver is nil or has another scheduler than
-  ## the first one, and then it starts none.
-  var shared: FsmScheduler
-  for name, driver in fieldPairs(drivers):
-    doAssert not system.isNil(driver), "the driver of the part `" & name & "` is nil"
-    if system.isNil(shared):
-      shared = driver.scheduler
-    doAssert driver.scheduler == shared,
-      "the driver of the part `" & name & "` has another scheduler than the first part"
-  if system.isNil(shared):
-    return # A tuple with no driver.
-  shared.cascade:
-    for driver in fields(drivers):
-      fsm_driver.start(driver)
+proc start*[D: tuple](live: FsmLiveCircuit[D]) =
+  ## Starts every `Fresh` part and resumes every `Paused` (including `restore`d)
+  ## part of `live` together in exact circuit part order inside one `cascade`,
+  ## matching the start cascade that `compose` computes.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  scheduler.cascade(
+    live.schedulerVal,
+    proc() {.gcsafe, raises: [].} =
+      for driver in system.fields(live.driversVal):
+        if fsm_driver.isPaused(driver):
+          fsm_driver.resume(driver)
+        else:
+          fsm_driver.start(driver),
+  )
 
-proc closeCircuit*[D: tuple](
-    drivers: D, grace: Duration = InfiniteDuration
+proc pause*[D: tuple](
+    live: FsmLiveCircuit[D], grace: Duration = InfiniteDuration
 ): Future[void] {.async: (raises: []).} =
-  ## Closes each driver of `drivers`, the tuple that `bindCircuit` takes, in its
-  ## order, and then waits for all of them together: `grace` is the bound of the
-  ## whole wait. `close` tells what happens to one driver, and the drivers can be in
-  ## any phase and on any scheduler. A nil driver is left out.
-  ##
-  ## The drivers of a circuit hold each other through their wires. Under `--mm:arc`
-  ## this call is what frees them.
+  ## Pauses every part of `live` together in part order, waiting up to `grace`
+  ## for all cancelled activities and timers to finish teardown. Transitions all
+  ## parts before invoking any `onPause` hook so hooks observe all parts paused.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  for driver in system.fields(live.driversVal):
+    fsm_driver.pauseStateOnly(driver)
+  var hooksDone = false
+  try:
+    for driver in system.fields(live.driversVal):
+      fsm_driver.payDeferredPause(driver)
+    hooksDone = true
+  finally:
+    if not hooksDone:
+      for driver in system.fields(live.driversVal):
+        driver.owesDeferredPause = false
   var pending: seq[FutureBase]
-  for driver in fields(drivers):
-    if not system.isNil(driver):
-      pending.add(driver.beginClose())
-  await waitEnding(pending, grace)
-  for driver in fields(drivers):
-    if not system.isNil(driver):
-      driver.pruneEnding()
+  for driver in system.fields(live.driversVal):
+    system.add(pending, fsm_driver.endingFutures(driver))
+  await futures.waitEnding(pending, grace)
+  for driver in system.fields(live.driversVal):
+    fsm_driver.pruneEnding(driver)
+
+proc resume*[D: tuple](live: FsmLiveCircuit[D]) =
+  ## Resumes every `Paused` part of `live` together in exact circuit part order
+  ## inside one `cascade`.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  scheduler.cascade(
+    live.schedulerVal,
+    proc() {.gcsafe, raises: [].} =
+      for driver in system.fields(live.driversVal):
+        fsm_driver.resume(driver),
+  )
+
+proc close*[D: tuple](
+    live: FsmLiveCircuit[D], grace: Duration = InfiniteDuration
+): Future[void] {.async: (raises: []).} =
+  ## Closes every part of `live` together in part order, breaking `--mm:arc`
+  ## wire reference cycles, and waits up to `grace` for all teardown futures.
+  ## Transitions all parts to `Closed` before invoking any `onClose` hook.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  for driver in system.fields(live.driversVal):
+    fsm_driver.closeStateOnly(driver)
+  try:
+    for driver in system.fields(live.driversVal):
+      if driver.owesDeferredClose:
+        driver.owesDeferredClose = false
+        try:
+          fsm_driver.fireClose(driver)
+        finally:
+          fsm_driver.disconnectDriver(driver)
+  finally:
+    for driver in system.fields(live.driversVal):
+      if driver.owesDeferredClose:
+        driver.owesDeferredClose = false
+        fsm_driver.disconnectDriver(driver)
+  var pending: seq[FutureBase]
+  for driver in system.fields(live.driversVal):
+    system.add(pending, fsm_driver.endingFutures(driver))
+  await futures.waitEnding(pending, grace)
+  for driver in system.fields(live.driversVal):
+    fsm_driver.pruneEnding(driver)
 
 proc pauseAt*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
@@ -1531,15 +1934,15 @@ proc pauseAt*[S, T, G, E, C, Ev](
   let done = Future[void].Raising([CancelledError]).init(
       "fefsm.pauseAt", {FutureFlag.OwnCancelSchedule}
     )
-  if fsm_driver.phase(d) in {FsmDriverPhase.Final, FsmDriverPhase.Closed}:
-    done.cancelAndSchedule()
+  if has({FsmDriverPhase.Final, FsmDriverPhase.Closed}, fsm_driver.phase(d)):
+    asyncloop.cancelAndSchedule(done)
     return done
   done.cancelCallback = proc(udata: pointer) {.gcsafe, raises: [].} =
-    let (driver, request) = (d, done) # Copies, as in `pauseAtTarget`.
+    let (driver, request) = (d, done) # Copies, as in `attachPauseRequest`.
     request.cancelCallback = nil
-    driver.requests.keepItIf(it.done != request)
-    request.cancelAndSchedule()
-  d.requests.add(PauseRequest[S](state: state, grace: grace, done: done))
+    sequtils.keepItIf(driver.requests, it.done != request)
+    asyncloop.cancelAndSchedule(request)
+  system.add(d.requests, PauseRequest[S](state: state, grace: grace, done: done))
   done
 
 proc waitFinal*[S, T, G, E, C, Ev](
@@ -1552,13 +1955,13 @@ proc waitFinal*[S, T, G, E, C, Ev](
     asyncloop.complete(waiter)
     return waiter
   if d.life == FsmDriverPhase.Closed:
-    waiter.cancelAndSchedule()
+    asyncloop.cancelAndSchedule(waiter)
     return waiter
   waiter.cancelCallback = proc(udata: pointer) {.gcsafe, raises: [].} =
-    let (driver, wait) = (d, waiter) # Copies, as in `pauseAtTarget`.
+    let (driver, wait) = (d, waiter) # Copies, as in `attachPauseRequest`.
     wait.cancelCallback = nil
-    driver.waiters.keepItIf(it != wait)
-  d.waiters.add(waiter)
+    sequtils.keepItIf(driver.waiters, it != wait)
+  system.add(d.waiters, waiter)
   waiter
 
 # --- The `drive` macro --------------------------------------------------------------
@@ -1592,6 +1995,7 @@ macro driveFor(
       handoffMode: bindSym"FsmHandoffMode",
       newDriver: bindSym"newFsmDriver",
       liveCtxBox: bindSym"fefsmLiveCtxBox",
+      activityStates: bindSym"fefsmActivityStates",
       after: bindSym"after",
       at: bindSym"at",
       afterGroup: bindSym"afterGroup",
@@ -1634,6 +2038,10 @@ macro drive*(head, body: untyped): untyped =
   ## `{.gcsafe.}` and shares one atomically refcounted `FsmSharedMachine` across all
   ## drivers and threads. Driving a mutable `var` machine reads the current `var` on
   ## each construction (inherently non-gcsafe).
+  ##
+  ## One module of a program binds a machine type to a context type; a second module
+  ## needs its own context type (or `distinct` type) or `hooks external` to reuse
+  ## the first module's hooks.
   checkHead(head, "drive")
   var base = head[0]
   if base.kind == nnkBracketExpr and base.len >= 1:

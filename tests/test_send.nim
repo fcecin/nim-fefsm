@@ -35,6 +35,13 @@ suite "Example delivery send machine":
   test "matches reference PR 4791 machine under strict equivalence":
     check equivalent(example.send, pr, viewHidingMarkAdmitted(), strict = true)
 
+  test "without the view, MarkAdmitted tells the example from the reference (L15C-01)":
+    let found = compare(example.send, pr, strict = true)
+    check:
+      not found.equal
+      not found.invalid
+      "MarkAdmitted" in found.message
+
   test "passes runtime verification with zero findings":
     check verify(example.send).len == 0
 

@@ -361,8 +361,7 @@ suite "Delivery send as a 4-machine composition":
           checkpoint($level & " " & $transports & " resend=" & $resend)
           let product = compose(circuit.get())
           check:
-            product.findings.len == 0
-            product.traps().len == 0
+            product.verify().ok
             roundMachine(level, transports).get().verify().len == 0
             retry.verify().len == 0
             storeMachine(resend).verify().len == 0

@@ -62,6 +62,14 @@ proc delayUntil*(moment: Moment): Duration =
   else:
     max(ZeroDuration, moment - Moment.now())
 
+proc graceLeft*(grace: Duration, since: Moment): Duration =
+  ## What is left of a `grace` window that began at `since`.
+  ## An infinite grace stays infinite.
+  if grace == InfiniteDuration:
+    return InfiniteDuration
+  let waited = Moment.now() - since
+  if grace <= waited: ZeroDuration else: grace - waited
+
 proc waitEnding*(
     pending: seq[FutureBase], grace: Duration
 ): Future[void] {.async: (raises: []).} =

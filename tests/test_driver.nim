@@ -5,7 +5,7 @@
 
 import std/[importutils, random, sequtils, strutils, unittest]
 import fefsm, fefsm/fsm_driver
-from fefsm/fsm_composition import initCircuit, addPart
+from fefsm/fsm_composition import initCircuit, addPart, addWire, verified
 from fefsm/private/scheduler import
   abortGen, countStep, inStart, lostStartGen, postExternal, postInternal, postSettle,
   postStart
@@ -322,6 +322,7 @@ suite "Chronos FsmDriver":
         d.state == PhaseA
         c.phaseAStepCount == 1 # Ran ONCE and halted — zero CPU spin!
         d.invalidEvents == 1
+        d.unhandledEvents == 0
         c.invalidSeen == @[(PhaseA, Reset)]
       # External events still work normally!
       d.post(Timeout)
@@ -427,6 +428,7 @@ suite "Chronos FsmDriver":
       d.post(Reset) # in final state -> dropped
       check:
         d.dropped == 2
+        d.unhandledEvents == 0
         c.drops == @[Go, Reset]
     run()
 
@@ -443,7 +445,7 @@ suite "Chronos FsmDriver":
       log.wakeB = proc() {.gcsafe, raises: [].} =
         db.post(Wake)
 
-      sched.cascade:
+      sched.cascade do ():
         da.start(BootATrigger.Launch)
         db.start()
 
@@ -615,7 +617,7 @@ suite "Chronos FsmDriver":
         log.entries.add("B:resume " & $state)
         da.post(BootATrigger.Launch)
 
-      sched.cascade:
+      sched.cascade do ():
         if freshFirst:
           da.start()
           db.resume()
@@ -771,7 +773,7 @@ suite "Chronos FsmDriver":
       d1.onStep = proc(ev: FlowTrigger, fired: FsmFiredTransition[FlowState, FlowTrigger, FsmNoGuard, FlowEffect]) {.gcsafe, raises: [].} =
         if fired.target == PhaseA:
           order.add("d1:nested")
-          sched.cascade:
+          sched.cascade do ():
             d2.start()
             d2.post(Go)
       d1.start(Go)
@@ -809,12 +811,12 @@ suite "Chronos FsmDriver":
       let sched = FsmScheduler.new()
       let c = FlowCtx()
       let d = newFlow(c, scheduler = sched)
-      sched.cascade:
+      sched.cascade do ():
         d.start()
-        check d.phase == Starting and not d.isRunning
+        doAssert d.phase == Starting and not d.isRunning
         let visit = d.snapshot.visit
         discard d.pause()
-        check d.phase == Fresh and d.snapshot.visit == visit
+        doAssert d.phase == Fresh and d.snapshot.visit == visit
       # The start transition did not run, so there is nothing to pause or resume.
       check d.phase == Fresh and c.log.len == 0
       d.resume()
@@ -828,12 +830,12 @@ suite "Chronos FsmDriver":
       let c2 = FlowCtx()
       let d2 = newFlow(c2, scheduler = sched).restore(PhaseA)
       d2.activity = nil
-      sched.cascade:
+      sched.cascade do ():
         d2.resume()
         discard d2.pause()
-        check d2.phase == Paused
+        doAssert d2.phase == Paused
         d2.start() # A paused driver has begun, so this does nothing.
-        check d2.phase == Paused
+        doAssert d2.phase == Paused
         d2.resume()
       check c2.log == @["resume"] and d2.isRunning
       waitFor d2.pause()
@@ -881,7 +883,7 @@ suite "Chronos FsmDriver (var value context)":
       # Starting 80 drivers in one cascade with limit = 8 (jobLimit = 64) must NOT trigger false livelock!
       let batchSched = FsmScheduler.new(limit = 8)
       var drivers: seq[FsmDriver[FlowState, FlowTrigger, FsmNoGuard, FlowEffect, FlowCtx, FlowTrigger]]
-      batchSched.cascade:
+      batchSched.cascade do ():
         for _ in 0 ..< 80:
           let drv = newFlow(FlowCtx(), scheduler = batchSched)
           drv.activity = nil
@@ -912,7 +914,7 @@ suite "Chronos FsmDriver (var value context)":
       d3.activity = nil
 
       expect AssertionDefect:
-        sched.cascade:
+        sched.cascade do ():
           d1.resume()
           d2.start()
           d3.resume()
@@ -948,7 +950,7 @@ suite "Chronos FsmDriver (var value context)":
       let c = FlowCtx()
       let d = newFlow(c, scheduler = sched)
       d.activity = nil
-      sched.cascade:
+      sched.cascade do ():
         d.start()
         d.start(Go)
       check:
@@ -987,7 +989,7 @@ suite "Chronos FsmDriver (var value context)":
       var dropped1: seq[FlowTrigger]
       d1.onDrop = proc(ev: FlowTrigger) {.gcsafe, raises: [].} =
         dropped1.add(ev)
-      sched1.cascade:
+      sched1.cascade do ():
         d1.start(Go)
         discard d1.pause()
         d1.start()
@@ -1102,12 +1104,12 @@ suite "Chronos FsmDriver (var value context)":
       let dLost = newFlow(cLost, scheduler = sched6)
       dLost.activity = nil
       expect AssertionDefect:
-        sched6.cascade:
+        sched6.cascade do ():
           dFail.resume()
           dLost.start()
       check cLost.log.len == 0
       # Retry inside `cascade:` — must still boot dLost!
-      sched6.cascade:
+      sched6.cascade do ():
         dLost.start(Go)
       check:
         dLost.state == PhaseA
@@ -1263,8 +1265,8 @@ suite "Chronos FsmDriver (var value context)":
       blocker.complete()
       check waitFor d2.pause().withTimeout(2.seconds)
 
-      # 3. Re-entrant settle livelock (activity calling d.start() and returning nil) hits jobLimit.
-      #    The settle job runs again in the recovery and does the same, so this one raises.
+      # 3. Re-entrant settle livelock (activity calling d.start() and returning nil) hits jobLimit
+      #    and pauses the spinning driver cleanly instead of crashing in recovery.
       let sched = FsmScheduler.new(limit = 8)
       let c3 = FlowCtx()
       let d3 = newFlow(c3, sched)
@@ -1273,14 +1275,11 @@ suite "Chronos FsmDriver (var value context)":
       ): Future[FlowTrigger].Raising([CancelledError]) {.gcsafe, raises: [].} =
         d3.start()
         nil
-      var message = ""
-      try:
-        d3.start(Go)
-      except AssertionDefect as e:
-        message = e.msg
+      d3.start(Go)
       check:
-        "(livelock) in the recovery from another livelock" in message
-        sched.livelocks == 2
+        sched.livelocks == 1
+        d3.isPaused and not d3.snapshot.activityActive
+      waitFor d3.close()
 
       # 4. Non-positive scheduler limits are rejected cleanly instead of overflowing drain.
       expect AssertionDefect:
@@ -1379,7 +1378,7 @@ suite "Chronos FsmDriver (var value context)":
       # Start dB with stale Timeout and dA with Go inside a single cascade: the step
       # of dA pauses and resumes dB, which takes the event of the first start back,
       # and dB must process Go followed by Next in order.
-      sched.cascade:
+      sched.cascade do ():
         dA.start(Go)
         dB.start(Timeout)
       check:
@@ -1542,6 +1541,14 @@ drive ClockedMachine(c: ClockCtx):
   afterGroup "interval", 10.seconds, Elapse
   atGroup interval, Moment.fromNow(10.seconds), Elapse
 
+type SameNameCtx = ref object
+
+var pausedIn {.threadvar.}: seq[ClockedState]
+
+drive ClockedMachine(s: SameNameCtx):
+  onPause s:
+    pausedIn.add(s)
+
 suite "Driver diagnostics and disposal":
   test "group clauses work with every machine form, bare and in quotes":
     let ctx = ClockCtx()
@@ -1553,6 +1560,14 @@ suite "Driver diagnostics and disposal":
       check driver.snapshot.armedGroupTimers == 2
       waitFor driver.close()
       check driver.snapshot.armedGroupTimers == 0
+
+  test "a callback parameter reusing the context name is the parameter, not the context (L5B-02)":
+    pausedIn.setLen(0)
+    let d = newClockedMachine(clocked, SameNameCtx())
+    d.start()
+    waitFor d.pause()
+    check pausedIn == @[ClockedState.Waiting]
+    waitFor d.close()
 
   test "snapshot is a value and close releases hooks, registrations and waiters":
     let c = FlowCtx()
@@ -1751,7 +1766,7 @@ suite "Scheduler bounds":
     proc run() =
       let s = FsmScheduler() # The limit is zero here.
       var ran = 0
-      s.cascade:
+      s.cascade do ():
         inc ran # A cascade with no job needs no bound.
       check ran == 1
       let d = newFlow(FlowCtx(), s)
@@ -1764,8 +1779,27 @@ suite "Scheduler bounds":
       waitFor d.close()
     run()
 
-  test "an exception in a cascade block takes the batch back":
-    proc run(restored, defect: bool) =
+  test "a plain FsmScheduler() whose limit is set later still contains its first livelock":
+    proc run() =
+      let s = FsmScheduler()
+      s.limit = 4
+      let d = newFlow(FlowCtx(), s)
+      d.activity = nil
+      let target {.cursor.} = d
+      var pauses = 0
+      d.onPause = proc(state: FlowState) = inc pauses
+      d.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        target.post(if target.state == PhaseA: Next else: Back)
+      d.start(Go)
+      check:
+        s.livelocks == 1
+        d.isPaused and d.state == PhaseB
+        pauses == 1
+      waitFor d.close()
+    run()
+
+  test "a defect in a cascade closure takes the batch back":
+    proc run(restored: bool) =
       let s = FsmScheduler.new()
       let c = FlowCtx()
       let d = newFlow(c, s)
@@ -1776,16 +1810,12 @@ suite "Scheduler bounds":
       d.onDrop = proc(ev: FlowTrigger) = inc dropped
       var message = ""
       try:
-        s.cascade:
+        s.cascade do ():
           if restored: d.resume(Next) else: d.start(Go)
-          check d.phase == Starting
+          doAssert d.phase == Starting
           if c.log.len == 0:
-            if defect:
-              raiseAssert "in the block"
-            raise newException(ValueError, "in the block")
+            raiseAssert "in the block"
           other.start()
-      except ValueError as e:
-        message = e.msg
       except AssertionDefect as e:
         message = e.msg
       check:
@@ -1804,120 +1834,158 @@ suite "Scheduler bounds":
       waitFor d.close()
       waitFor other.close()
     for restored in [false, true]:
-      for defect in [false, true]:
-        run(restored, defect)
+      run(restored)
 
-  test "an exception in a cascade block of asynchronous code takes the batch back":
-    proc run() {.async.} =
-      let s = FsmScheduler.new()
-      let c = FlowCtx()
-      let d = newFlow(c, s)
-      await sleepAsync(1.milliseconds)
-      try:
-        s.cascade:
-          d.start(Go)
-          raise newException(ValueError, "in the block")
-      except ValueError as e:
-        await sleepAsync(1.milliseconds)
-        doAssert e.msg == "in the block" and d.phase == Fresh and c.log.len == 0
-        # The handler can use the scheduler again, with this exception current.
-        s.cascade:
-          d.start(Go)
-        doAssert d.isRunning and d.snapshot.activityActive
-      await d.close()
-    waitFor run()
+  test "cascade rejects raising code, await, and nil batches":
+    let s = FsmScheduler.new()
+    check:
+      not compiles(
+        s.cascade do ():
+          raise newException(ValueError, "nope")
+      )
+      not compiles(
+        proc(): Future[void] {.async.} =
+          s.cascade do ():
+            await sleepAsync(1.milliseconds)
+      )
+    let missing: FsmScheduler = nil
+    expect AssertionDefect:
+      missing.cascade do ():
+        discard
+    expect AssertionDefect:
+      s.cascade(nil)
 
-  test "a return and a break in a cascade block run the batch":
-    proc leaveBy(s: FsmScheduler, d: FlowDriver, returns: bool) =
-      for _ in 0 .. 0:
-        s.cascade:
-          d.start()
-          if returns: return else: break
-    proc run() =
-      let s = FsmScheduler.new()
-      for returns in [false, true]:
-        let d = newFlow(FlowCtx(), s)
-        s.leaveBy(d, returns)
-        check d.isRunning and d.ctx.log == @["boot"]
-        waitFor d.close()
-        let inHandler = newFlow(FlowCtx(), s)
-        try:
-          raise newException(ValueError, "outside")
-        except ValueError:
-          s.leaveBy(inHandler, returns)
-        check inHandler.isRunning
-        waitFor inHandler.close()
-      check s.lostStartGen == 0
-    run()
-
-  test "an exception in an inner cascade block leaves the batch to the outer one":
+  test "nested cascade batches run together and an inner defect rolls back only at the outermost hold":
     proc run() =
       let s = FsmScheduler.new()
       let d = newFlow(FlowCtx(), s)
       let inner = newFlow(FlowCtx(), s)
-      s.cascade:
+      s.cascade do ():
         d.start()
-        try:
-          s.cascade:
-            inner.start()
-            raise newException(ValueError, "inner")
-        except ValueError:
-          check d.phase == Starting and inner.phase == Starting
+        s.cascade do ():
+          inner.start()
+        doAssert d.phase == Starting and inner.phase == Starting
       check d.isRunning and inner.isRunning and s.lostStartGen == 0
-      let missing: FsmScheduler = nil
-      expect AssertionDefect:
-        missing.cascade:
-          discard
       waitFor d.close()
       waitFor inner.close()
     run()
 
-  test "a driver that waits for its start in onLivelock is not a fresh one":
-    proc run() =
-      let s = FsmScheduler.new(limit = 1)
-      let d = newFlow(FlowCtx(), s)
-      let target {.cursor.} = d
-      var net = initCircuit()
-      net.addPart("only", flow)
-      var refused: seq[string]
-      d.onDrop = proc(ev: FlowTrigger) =
-        if target.dropped < 65: target.post(ev) else: target.start(Go)
-      s.onLivelock = proc(info: FsmLivelock) =
-        doAssert target.phase == Starting and target.snapshot.phase == Starting
-        try:
-          discard target.restore(PhaseA)
-        except AssertionDefect as e:
-          refused.add(e.msg)
-        try:
-          net.bindCircuit((only: target))
-        except AssertionDefect as e:
-          refused.add(e.msg)
-      d.post(Go)
-      check:
-        refused.len == 2 and "`restore` must be called" in refused[0]
-        "has begun" in refused[1]
-        d.isRunning and s.livelocks == 1
-        s.abortGen == 1 and s.lostStartGen == 0
-      s.onLivelock = nil
-      d.onDrop = nil
-      waitFor d.close()
-    run()
+  test "a bare return in a cascade closure ends only the batch and not the enclosing proc (L4C-01)":
+    proc run(early: bool): bool =
+      let s = FsmScheduler.new()
+      let a = newFlow(FlowCtx(), s)
+      let b = newFlow(FlowCtx(), s)
+      s.cascade do ():
+        a.start()
+        if early:
+          return
+        b.start()
+      check a.isRunning and b.phase == (if early: Fresh else: Running)
+      waitFor a.close()
+      waitFor b.close()
+      true
+    check run(early = true) and run(early = false)
 
-  test "a defect in onLivelock loses the queued starts":
-    proc run() =
-      let s = FsmScheduler.new(limit = 1)
+  test "start(event) in a start hook stays behind an earlier start(event) regardless of batch order (L4B-04)":
+    proc run(bossFirst: bool) =
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let worker = newFlow(FlowCtx(), s)
+      boss.activity = nil
+      worker.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) = target.start(Next)
+      s.cascade do ():
+        if bossFirst:
+          boss.resume()
+        worker.start(Go)
+        if not bossFirst:
+          boss.resume()
+      check steps == @[Go, Next] and worker.state == PhaseB
+      waitFor boss.close()
+      waitFor worker.close()
+    run(bossFirst = true)
+    run(bossFirst = false)
+
+  test "post after start(event) in one hook preserves FIFO order regardless of batch order (L5B-01)":
+    proc run(fromStep, bossFirst: bool) =
+      checkpoint "fromStep=" & $fromStep & " bossFirst=" & $bossFirst
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s)
+      if not fromStep:
+        discard boss.restore(Idle)
+      let worker = newFlow(FlowCtx(), s)
+      boss.activity = nil
+      worker.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) =
+        target.start(Next)
+        target.post(Back)
+      boss.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        target.start(Next)
+        target.post(Back)
+      proc startBoss() {.gcsafe, raises: [].} =
+        if fromStep: boss.start(Go) else: boss.resume()
+      s.cascade do ():
+        if bossFirst:
+          startBoss()
+        worker.start(Go)
+        if not bossFirst:
+          startBoss()
+      check:
+        steps == @[Go, Next, Back]
+        worker.state == PhaseA and worker.unhandledEvents == 0
+      waitFor boss.close()
+      waitFor worker.close()
+    for fromStep in [false, true]:
+      for bossFirst in [false, true]:
+        run(fromStep, bossFirst)
+
+  test "an event posted behind start(event) reaches a driver that paused and resumed in that step (L17B-02)":
+    proc run(mode: int) =
+      checkpoint "mode=" & $mode
+      let s = FsmScheduler.new()
       let d = newFlow(FlowCtx(), s)
+      d.activity = nil
       let target {.cursor.} = d
-      d.onDrop = proc(ev: FlowTrigger) =
-        if target.dropped < 65: target.post(ev) else: target.start()
-      s.onLivelock = proc(info: FsmLivelock) = raiseAssert "hook"
-      expect AssertionDefect:
-        d.post(Go)
-      check d.phase == Fresh and s.lostStartGen == 1
-      s.onLivelock = nil
-      d.onDrop = nil
-      d.start()
-      check d.isRunning
+      d.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        if ev == Go:
+          discard target.pause()
+          target.resume()
+      s.cascade do ():
+        case mode
+        of 0:
+          d.start()
+          d.post(Go)
+          d.post(Next)
+        of 1:
+          d.start(Go)
+          d.post(Next)
+        else:
+          d.start()
+          d.start(Go)
+          d.start(Next)
+      check d.isRunning and d.state == PhaseB and d.dropped == 0
+      waitFor d.close()
+    for mode in 0 .. 2:
+      run(mode)
+
+  test "start(ev) and resume(ev) on a running driver deliver the event as post (L5C-02)":
+    proc run() =
+      let d = newFlow(FlowCtx())
+      d.activity = nil
+      var drops = 0
+      d.onDrop = proc(ev: FlowTrigger) = inc drops
+      d.start(Go)
+      check d.isRunning and d.state == PhaseA
+      d.start(Next)
+      check d.isRunning and d.state == PhaseB
+      d.resume(Back)
+      check d.isRunning and d.state == PhaseA and drops == 0 and d.dropped == 0
       waitFor d.close()
     run()
 
@@ -1929,12 +1997,12 @@ suite "Scheduler bounds":
       for each in [d, other]:
         each.activity = nil
       try:
-        s.cascade:
+        s.cascade do ():
           d.start(Go)
-          raise newException(ValueError, "lost")
-      except ValueError:
+          raiseAssert "lost"
+      except AssertionDefect:
         discard
-      s.cascade:
+      s.cascade do ():
         other.start(Go)
         d.post(Go)
         d.start()
@@ -1942,6 +2010,265 @@ suite "Scheduler bounds":
       waitFor d.close()
       waitFor other.close()
     run()
+
+  test "a start event dropped by a caught defect does not reorder a later start(event) (L6B-01)":
+    proc run(defect: bool) =
+      checkpoint "defect=" & $defect
+      let s = FsmScheduler.new()
+      let worker = newFlow(FlowCtx(), s)
+      let faulty = newFlow(FlowCtx(), s).restore(Idle)
+      let other = newFlow(FlowCtx(), s)
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let aide = newFlow(FlowCtx(), s).restore(Idle)
+      for each in [worker, faulty, other, boss, aide]:
+        each.activity = nil
+      if defect:
+        faulty.onResume = proc(state: FlowState) = raiseAssert "resume hook"
+        expect AssertionDefect:
+          s.cascade do ():
+            worker.start(Go)
+            faulty.resume()
+        worker.post(Go)
+      else:
+        worker.start(Go)
+      check worker.isRunning and worker.state == PhaseA
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) = target.start(Next)
+      aide.onResume = proc(state: FlowState) = target.post(Back)
+      s.cascade do ():
+        other.start(Go)
+        boss.resume()
+        aide.resume()
+      check steps == @[Next, Back] and worker.state == PhaseA
+      for each in [worker, faulty, other, boss, aide]:
+        waitFor each.close()
+    run(defect = false)
+    run(defect = true)
+
+  test "a batch of a start hook stays before a later post after a caught defect (L32B-01)":
+    proc run(defect, withStart: bool) =
+      checkpoint "defect=" & $defect & " withStart=" & $withStart
+      let s = FsmScheduler.new()
+      let worker = newFlow(FlowCtx(), s)
+      let faulty = newFlow(FlowCtx(), s).restore(Idle)
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let aide = newFlow(FlowCtx(), s).restore(Idle)
+      for each in [worker, faulty, boss, aide]:
+        each.activity = nil
+      if defect:
+        faulty.onResume = proc(state: FlowState) = raiseAssert "resume hook"
+        expect AssertionDefect:
+          s.cascade do ():
+            worker.start(Go)
+            faulty.resume()
+        worker.post(Go)
+      else:
+        worker.start(Go)
+      check worker.isRunning and worker.state == PhaseA
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) =
+        s.cascade do ():
+          if withStart: target.start(Next) else: target.post(Next)
+      aide.onResume = proc(state: FlowState) = target.post(Back)
+      s.cascade do ():
+        boss.resume()
+        aide.resume()
+      check:
+        steps == @[Next, Back]
+        worker.state == PhaseA and worker.unhandledEvents == 0
+      for each in [worker, faulty, boss, aide]:
+        waitFor each.close()
+    for defect in [false, true]:
+      for withStart in [false, true]:
+        run(defect, withStart)
+
+  test "a post of a start hook stays behind the event of an earlier start hook (L9B-01)":
+    type Place = enum
+      workerFirst, workerBetween, workerLast
+    proc run(place: Place) =
+      checkpoint $place
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let worker = newFlow(FlowCtx(), s).restore(PhaseA)
+      let aide = newFlow(FlowCtx(), s).restore(Idle)
+      for each in [boss, worker, aide]:
+        each.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) = target.resume(Next)
+      aide.onResume = proc(state: FlowState) = target.post(Back)
+      s.cascade do ():
+        if place == workerFirst:
+          worker.resume()
+        boss.resume()
+        if place == workerBetween:
+          worker.resume()
+        aide.resume()
+        if place == workerLast:
+          worker.resume()
+      check:
+        steps == @[Next, Back]
+        worker.state == PhaseA and worker.unhandledEvents == 0
+      for each in [boss, worker, aide]:
+        waitFor each.close()
+    for place in Place:
+      run(place)
+
+  test "a post after a cascade batch in one hook stays behind the batch (L20B-01)":
+    proc run(fromStep, running: bool) =
+      checkpoint "fromStep=" & $fromStep & " running=" & $running
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s)
+      if not fromStep:
+        discard boss.restore(Idle)
+      let worker = newFlow(FlowCtx(), s)
+      boss.activity = nil
+      worker.activity = nil
+      if running:
+        worker.start()
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      proc order() {.gcsafe, raises: [].} =
+        s.cascade do ():
+          target.start()
+          target.post(Go)
+        target.post(Next)
+      boss.onResume = proc(state: FlowState) = order()
+      boss.onStep = proc(ev: FlowTrigger, fired: FlowFired) = order()
+      if fromStep: boss.start(Go) else: boss.resume()
+      check:
+        steps == @[Go, Next]
+        worker.state == PhaseB and worker.unhandledEvents == 0
+      waitFor boss.close()
+      waitFor worker.close()
+    for fromStep in [false, true]:
+      for running in [false, true]:
+        run(fromStep, running)
+
+  test "a post after a pause and a resume in one hook stays behind an earlier post (L21B-01)":
+    proc run(inHook, withEvent: bool) =
+      checkpoint "inHook=" & $inHook & " withEvent=" & $withEvent
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s)
+      let worker = newFlow(FlowCtx(), s).restore(PhaseA)
+      for each in [boss, worker]:
+        each.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      proc order() {.gcsafe, raises: [].} =
+        if withEvent:
+          target.resume(Next) # The pause takes this event back.
+          target.post(Back)
+        else:
+          target.resume()
+          target.resume(Back)
+        discard target.pause()
+        target.resume()
+        target.post(Next)
+      boss.onStep = proc(ev: FlowTrigger, fired: FlowFired) = order()
+      if inHook:
+        boss.start(Go)
+      else:
+        s.cascade do ():
+          order()
+      check:
+        steps == @[Back, Next]
+        worker.state == PhaseB and worker.unhandledEvents == 1
+        worker.dropped == ord(withEvent)
+      waitFor boss.close()
+      waitFor worker.close()
+    for inHook in [false, true]:
+      for withEvent in [false, true]:
+        run(inHook, withEvent)
+
+  test "a post of a start hook stays behind an earlier event after a restart (L31B-01)":
+    type Place = enum
+      workerFirst, workerBetween, workerLast
+    proc run(place: Place) =
+      checkpoint $place
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let worker = newFlow(FlowCtx(), s).restore(PhaseA)
+      let aide = newFlow(FlowCtx(), s).restore(Idle)
+      for each in [boss, worker, aide]:
+        each.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) = target.resume(Next)
+      aide.onResume = proc(state: FlowState) =
+        discard target.pause()
+        target.resume()
+        target.post(Back)
+      s.cascade do ():
+        if place == workerFirst:
+          worker.resume()
+        boss.resume()
+        if place == workerBetween:
+          worker.resume()
+        aide.resume()
+        if place == workerLast:
+          worker.resume()
+      check:
+        steps == @[Next, Back]
+        worker.state == PhaseA and worker.unhandledEvents == 0
+      for each in [boss, worker, aide]:
+        waitFor each.close()
+    for place in Place:
+      run(place)
+
+    # Also when the pause+post happen in one start hook and a later start hook resumes.
+    proc runSplit(place: Place) =
+      checkpoint "split:" & $place
+      let s = FsmScheduler.new()
+      let boss = newFlow(FlowCtx(), s).restore(Idle)
+      let worker = newFlow(FlowCtx(), s).restore(PhaseA)
+      let aide = newFlow(FlowCtx(), s).restore(Idle)
+      let clerk = newFlow(FlowCtx(), s).restore(Idle)
+      for each in [boss, worker, aide, clerk]:
+        each.activity = nil
+      let target {.cursor.} = worker
+      var steps: seq[FlowTrigger]
+      worker.onStep = proc(ev: FlowTrigger, fired: FlowFired) = steps.add(ev)
+      boss.onResume = proc(state: FlowState) = target.resume(Next)
+      aide.onResume = proc(state: FlowState) =
+        discard target.pause()
+        target.post(Back)
+      clerk.onResume = proc(state: FlowState) = target.resume()
+      s.cascade do ():
+        if place == workerFirst:
+          worker.resume()
+        boss.resume()
+        if place == workerBetween:
+          worker.resume()
+        aide.resume()
+        clerk.resume()
+        if place == workerLast:
+          worker.resume()
+      check:
+        steps == @[Next, Back]
+        worker.state == PhaseA and worker.unhandledEvents == 0
+      for each in [boss, worker, aide, clerk]:
+        waitFor each.close()
+    for place in Place:
+      runSplit(place)
+
+  test "restore is discardable as a statement, matching the docs (L6C-02)":
+    let c = FlowCtx()
+    let d = newFlow(c)
+    d.activity = nil
+    d.restore(PhaseB)
+    check d.isPaused and d.state == PhaseB
+    d.resume()
+    check d.isRunning and c.log == @["resume"]
+    waitFor d.close()
 
   test "no onPause and no onClose runs while a defect is in flight":
     type Owed = enum owesPause, owesClose, owesBoth, inStart, pauseRaises
@@ -2053,19 +2380,19 @@ suite "Scheduler bounds":
       let target {.cursor.} = d
       var calls = 0
       if kind == FsmLivelockKind.Steps:
-        # The activity posts two events before its first `await`, and each of
-        # them leads to the activity again.
-        d.activity = proc(state: FlowState): Future[FlowTrigger].Raising([CancelledError]) =
-          target.post(if state == PhaseA: Next else: Back)
-          nil
+        d.activity = nil
+        d.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+          target.post(if target.state == PhaseA: Next else: Back)
       else:
-        # A dropped event posts the next one, so no step is counted.
         d.onDrop = proc(ev: FlowTrigger) = target.post(ev)
       s.onLivelock = proc(info: FsmLivelock) =
         inc calls
         doAssert calls < 10, "onLivelock called itself"
         doAssert info.kind == kind
-        target.post(if target.state == PhaseA: Next else: Back)
+        if kind == FsmLivelockKind.Steps:
+          target.resume(if target.state == PhaseA: Next else: Back)
+        else:
+          target.post(Go)
       var message = ""
       try:
         if kind == FsmLivelockKind.Steps:
@@ -2076,49 +2403,22 @@ suite "Scheduler bounds":
         message = e.msg
       check:
         calls == 1 and s.livelocks == 2
-        "(livelock) in `onLivelock`" in message
-      # The scheduler works again, and the next livelock calls the hook.
+        "(livelock) while handling another livelock" in message
+      # The scheduler is clean again, and the next livelock calls the hook.
       d.activity = nil
       d.onDrop = nil
       s.onLivelock = proc(info: FsmLivelock) = inc calls
       d.onStep = proc(ev: FlowTrigger, fired: FlowFired) = target.post(Reset)
-      d.start()
-      d.post(Reset)
-      check calls == 2 and s.livelocks == 3
+      if d.isPaused:
+        d.resume(Reset)
+      else:
+        d.start(Reset)
+      check calls == 2 and s.livelocks == 3 and d.isPaused
       s.onLivelock = nil
       waitFor d.close()
     for kind in FsmLivelockKind:
       checkpoint $kind
       run(kind)
-
-  test "a livelock that comes back in the recovery raises and does not loop":
-    proc run() =
-      let s = FsmScheduler.new(limit = 4)
-      let d = newFlow(FlowCtx(), s)
-      let target {.cursor.} = d
-      var spins = true
-      d.activity = proc(state: FlowState): Future[FlowTrigger].Raising([CancelledError]) =
-        if spins:
-          target.post(if state == PhaseA: Next else: Back)
-        nil
-      var calls = 0
-      s.onLivelock = proc(info: FsmLivelock) = inc calls
-      var message = ""
-      try:
-        d.start(Go)
-      except AssertionDefect as e:
-        message = e.msg
-      check:
-        calls == 1 and s.livelocks == 2
-        "(livelock) in the recovery from another livelock" in message
-      # The scheduler is clean, and the next livelock is a first one again.
-      spins = false
-      d.onStep = proc(ev: FlowTrigger, fired: FlowFired) = target.post(Reset)
-      d.post(Reset)
-      check calls == 2 and s.livelocks == 3 and d.isRunning
-      s.onLivelock = nil
-      waitFor d.close()
-    run()
 
   test "drop callbacks run outside of the failed job and do not change the report":
     proc run(inStartJob: bool) =
@@ -2149,6 +2449,43 @@ suite "Scheduler bounds":
         drops == (if inStartJob: 2 else: 3)
         late == 0 and s.abortGen == 1
       s.onLivelock = nil
+
+  test "start runs at once in onLivelock, and a cascade there batches two starts (L29C-01)":
+    proc run(batched: bool) =
+      let s = FsmScheduler.new(limit = 4)
+      let spin = newFlow(FlowCtx(), s)
+      spin.activity = nil
+      let a = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
+      let b = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
+      a.wire(PumpEffect.Tick, b, Rise)
+      let target {.cursor.} = spin
+      let (first, second) = (a, b)
+      var seen: seq[FsmDriverPhase]
+      spin.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        target.post(if target.state == PhaseA: Next else: Back)
+      s.onLivelock = proc(info: FsmLivelock) =
+        if batched:
+          s.cascade do ():
+            first.start(Rise)
+            seen.add(first.phase)
+            second.start()
+        else:
+          first.start(Rise)
+          seen.add(first.phase)
+          second.start()
+      spin.start(Go)
+      check:
+        s.livelocks == 1
+        seen == @[if batched: FsmDriverPhase.Starting else: FsmDriverPhase.Running]
+        a.state == High and b.isRunning
+        b.state == (if batched: High else: Low)
+        b.dropped == (if batched: 0 else: 1)
+      s.onLivelock = nil
+      waitFor spin.close()
+      waitFor a.close()
+      waitFor b.close()
+    run(batched = false)
+    run(batched = true)
     run(false)
     run(true)
 
@@ -2252,480 +2589,6 @@ suite "Scheduler bounds":
       waitFor d.close()
     run()
 
-# --- Ways out of a `cascade` block ------------------------------------------------
-
-type
-  FlowFuture = Future[FlowTrigger].Raising([CancelledError])
-  WayOut = enum
-    byReturn, byValue, byName, byBreak, byLabel, byContinue
-
-proc fail(defect = false): int {.discardable.} =
-  if defect:
-    raiseAssert "in the block"
-  raise newException(ValueError, "in the block")
-
-proc raiseAgain() =
-  ## Raises the exception that the caller handles, where no caller can see it.
-  raise
-
-proc leaveBy(s: FsmScheduler, d: FlowDriver, way: WayOut): int =
-  ## Leaves a `cascade` block from a handler inside of it.
-  block outer:
-    for i in 0 .. 1:
-      if i == 1:
-        return 10 # Only a `continue` gets here.
-      s.cascade:
-        d.start(Go)
-        try:
-          fail()
-        except ValueError:
-          case way
-          of byReturn: return
-          of byValue: return d.ctx.log.len + 1 # Evaluated before the batch runs.
-          of byName: return i
-          of byBreak: break
-          of byLabel: break outer
-          of byContinue: continue
-      return 40 # Nothing gets here.
-    return 20
-  30
-
-proc stayIn(s: FsmScheduler, d: FlowDriver) =
-  ## Each `break`, `continue` and `return` here stays in the block.
-  s.cascade:
-    d.start(Go)
-    for i in 0 .. 2:
-      if i == 0: continue
-      break
-    var laps = 0
-    while true:
-      inc laps
-      block inner:
-        for _ in 0 .. 1:
-          if laps == 1: break inner
-          break
-      if laps == 2: break
-    let twice = proc(x: int): int = return x * 2
-    proc local(x: int): int {.nimcall.} =
-      for i in 0 .. x:
-        if i == 2: return i
-    doAssert twice(laps) == 4 and local(5) == 2
-    raiseAgain()
-
-template forEachOf(count: int, body: untyped) =
-  for _ in 0 ..< count:
-    body
-
-template bail() =
-  return
-
-proc quietBatch(s: FsmScheduler, d: FlowDriver): bool {.raises: [].} =
-  s.cascade:
-    d.start()
-    if d.isRunning:
-      return d.state == Idle
-  d.isRunning
-
-proc parseBatch(s: FsmScheduler, d: FlowDriver, text: string): int {.raises: [ValueError].} =
-  s.cascade:
-    d.start()
-    return parseInt(text)
-
-proc genericBatch[D, T](s: FsmScheduler, d: D, value: T): seq[T] =
-  s.cascade:
-    d.start()
-    if value == default(T):
-      return @[]
-    return @[value] & value
-
-proc ratio(s: FsmScheduler, d: FlowDriver, whole: bool): float =
-  s.cascade:
-    d.start()
-    return (if whole: 1 else: 0.5) # The literals take the type of the result.
-
-proc inferred(s: FsmScheduler, d: FlowDriver): auto =
-  s.cascade:
-    d.start()
-    return $d.phase
-
-suite "Ways out of a cascade block":
-  test "return, break and continue in a handler inside the block run the batch":
-    proc run(way: WayOut, handling: bool) =
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      var got = 0
-      if handling:
-        try:
-          fail()
-        except ValueError:
-          got = s.leaveBy(d, way)
-          check getCurrentExceptionMsg() == "in the block"
-      else:
-        got = s.leaveBy(d, way)
-      check:
-        got == [byReturn: 0, byValue: 1, byName: 0, byBreak: 20, byLabel: 30,
-          byContinue: 10][way]
-        d.isRunning and d.state == PhaseA and d.snapshot.activityActive
-        s.lostStartGen == 0 and s.abortGen == 0
-      waitFor d.close()
-    for way in WayOut:
-      for handling in [false, true]:
-        checkpoint $way & " " & $handling
-        run(way, handling)
-
-  test "a driver that starts its activity in a handler keeps the exception":
-    proc run(batched: bool) =
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      try:
-        fail()
-      except ValueError:
-        if batched:
-          s.cascade:
-            d.start(Go)
-        else:
-          d.start(Go)
-        check getCurrentExceptionMsg() == "in the block"
-      check d.isRunning and d.snapshot.activityActive
-      waitFor d.close()
-    run(false)
-    run(true)
-
-  test "an exception that a handler raises again takes the batch back":
-    type Again = enum bareRaise, namedRaise, inCallee, inValue, afterLoops, afterHidden
-    proc attempt(s: FsmScheduler, d: FlowDriver, again: Again, defect: bool): int =
-      template body(e: untyped) =
-        case again
-        of bareRaise:
-          s.cascade:
-            d.start(Go)
-            raise
-        of namedRaise:
-          s.cascade:
-            d.start(Go)
-            raise e
-        of inCallee:
-          s.cascade:
-            d.start(Go)
-            raiseAgain()
-        of inValue:
-          s.cascade:
-            d.start(Go)
-            return (raiseAgain(); 1)
-        of afterLoops:
-          s.stayIn(d)
-        of afterHidden:
-          # The macro takes this `break` for a way out, and the `raise` corrects it.
-          s.cascade:
-            d.start(Go)
-            forEachOf(2):
-              break
-            raise
-      try:
-        fail(defect)
-      except ValueError as e:
-        body(e)
-      except AssertionDefect as e:
-        body(e)
-    for again in Again:
-      for defect in [false, true]:
-        checkpoint $again & " " & $defect
-        let s = FsmScheduler.new()
-        let d = newFlow(FlowCtx(), s)
-        var message = ""
-        try:
-          discard s.attempt(d, again, defect)
-        except ValueError as e:
-          message = e.msg
-        except AssertionDefect as e:
-          message = e.msg
-        check:
-          message.endsWith("in the block")
-          d.phase == Fresh and d.ctx.log.len == 0 and d.dropped == 0
-          s.lostStartGen == 1
-        d.start(Go)
-        check d.isRunning and d.snapshot.activityActive
-        waitFor d.close()
-
-  test "an exception in the value of a return takes the batch back":
-    proc value(s: FsmScheduler, d: FlowDriver, defect: bool): int =
-      s.cascade:
-        d.start(Go)
-        return fail(defect) + 1
-    proc run(defect: bool) =
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      if defect:
-        expect AssertionDefect:
-          discard s.value(d, defect)
-      else:
-        expect ValueError:
-          discard s.value(d, defect)
-      check d.phase == Fresh and d.ctx.log.len == 0 and s.lostStartGen == 1
-      expect ValueError:
-        discard s.parseBatch(d, "x")
-      check d.phase == Fresh
-      check s.parseBatch(d, "7") == 7 and d.isRunning
-      waitFor d.close()
-    for defect in [false, true]:
-      run(defect)
-
-  test "an exception on the way out takes the batch back":
-    # The way out is marked, and then a `finally` raises.
-    proc cleanup(s: FsmScheduler, d: FlowDriver) =
-      s.cascade:
-        d.start(Go)
-        try:
-          return
-        finally:
-          fail()
-    # The inner block ends first, and an activity that it starts raises a defect.
-    proc nested(outer, inner: FsmScheduler, d, other: FlowDriver) =
-      outer.cascade:
-        d.start(Go)
-        inner.cascade:
-          other.start(Go)
-          return
-    let s = FsmScheduler.new()
-    let d = newFlow(FlowCtx(), s)
-    expect ValueError:
-      s.cleanup(d)
-    check d.phase == Fresh and d.ctx.log.len == 0
-    let other = newFlow(FlowCtx())
-    other.activity = proc(state: FlowState): FlowFuture = raiseAssert "activity"
-    expect AssertionDefect:
-      nested(s, other.scheduler, d, other)
-    check d.phase == Fresh and d.ctx.log.len == 0 and other.isRunning
-    # With an exception that it raises two times and catches, all is well.
-    other.activity = proc(state: FlowState): FlowFuture =
-      try:
-        try:
-          fail()
-        except ValueError as e:
-          raise e
-      except ValueError:
-        discard
-    let again = newFlow(FlowCtx(), other.scheduler)
-    again.activity = other.activity
-    nested(s, other.scheduler, d, again)
-    check d.isRunning and again.isRunning and s.lostStartGen == 2
-    for each in [d, other, again]:
-      waitFor each.close()
-
-  test "a block keeps the exceptions, the types and the results of its body":
-    let s = FsmScheduler.new()
-    template fresh(): FlowDriver = newFlow(FlowCtx(), s)
-    let d = fresh()
-    check:
-      s.quietBatch(d) and d.isRunning
-      s.genericBatch(fresh(), 0).len == 0 and s.genericBatch(fresh(), "a") == @["a", "a"]
-      s.ratio(fresh(), true) == 1.0 and s.ratio(fresh(), false) == 0.5
-      s.inferred(fresh()) == "Starting"
-      s.lostStartGen == 0
-      not compiles(
-        block:
-          proc wide(s: FsmScheduler) {.raises: [].} =
-            s.cascade:
-              raise newException(ValueError, "x")
-      )
-      not compiles(
-        block:
-          proc wide(s: FsmScheduler): int {.raises: [KeyError].} =
-            s.cascade:
-              return parseInt("1")
-      )
-      compiles(
-        block:
-          proc exact(s: FsmScheduler): int {.raises: [ValueError], gcsafe.} =
-            for _ in 0 .. 1:
-              s.cascade:
-                try:
-                  return parseInt("1")
-                except ValueError as e:
-                  if s.isNil: continue
-                  raise e
-                finally:
-                  if s.isNil: break
-      )
-
-  test "the ways out of a block in asynchronous code":
-    proc leave(s: FsmScheduler, d: FlowDriver, way: WayOut): Future[int] {.
-        async: (raises: [CancelledError]).} =
-      for i in 0 .. 1:
-        await sleepAsync(ZeroDuration)
-        if i == 1:
-          return 10
-        try:
-          discard fail()
-        except ValueError:
-          s.cascade:
-            d.start(Go)
-            try:
-              discard fail()
-            except ValueError:
-              case way
-              of byValue: return d.ctx.log.len + 1
-              of byContinue: continue
-              of byReturn: return
-              else: break
-      20
-    proc again(s: FsmScheduler, d: FlowDriver) {.async: (raises: [ValueError, CancelledError]).} =
-      await sleepAsync(ZeroDuration)
-      try:
-        discard fail()
-      except ValueError as e:
-        s.cascade:
-          d.start(Go)
-          raise e
-    proc early(s: FsmScheduler, d: FlowDriver): Future[int] {.async: (raises: []).} =
-      s.cascade:
-        d.start(Go)
-        if d.phase == Starting:
-          return d.ctx.log.len + 1
-    proc leaveOldException() =
-      ## An exception that a handler raises by its name stays the current one of the
-      ## thread for good.
-      try:
-        try:
-          discard fail()
-        except ValueError as e:
-          raise e
-      except ValueError:
-        discard
-    for stale in [false, true]:
-      setCurrentException(nil)
-      if stale:
-        leaveOldException()
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      check waitFor(s.early(d)) == 1 and d.isRunning
-      waitFor d.close()
-    for (way, want) in {byReturn: 0, byValue: 1, byBreak: 20, byContinue: 10}:
-      checkpoint $way
-      # Without it, Nim 2.2.6 crashes at a `return` in a handler of asynchronous code,
-      # also where no `cascade` is.
-      leaveOldException()
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      check waitFor(s.leave(d, way)) == want
-      check d.isRunning and d.snapshot.activityActive
-      waitFor d.close()
-      let raised = newFlow(FlowCtx(), s)
-      expect ValueError:
-        waitFor s.again(raised)
-      check raised.phase == Fresh and raised.ctx.log.len == 0
-      waitFor raised.close()
-    setCurrentException(nil)
-
-  test "a return that a template hides takes the batch back":
-    proc hidden(s: FsmScheduler, d: FlowDriver) =
-      s.cascade:
-        d.start(Go)
-        bail()
-    proc handling(s: FsmScheduler, d: FlowDriver) =
-      try:
-        fail()
-      except ValueError:
-        s.hidden(d)
-    let s = FsmScheduler.new()
-    let d = newFlow(FlowCtx(), s)
-    s.hidden(d)
-    check d.phase == Fresh and s.lostStartGen == 1
-    s.handling(d)
-    check d.phase == Fresh and s.lostStartGen == 2
-    d.start()
-    check d.isRunning
-    waitFor d.close()
-
-  test "the outermost block owns the batch of the blocks in it":
-    proc run(leaves: bool) =
-      let s = FsmScheduler.new()
-      let d = newFlow(FlowCtx(), s)
-      let inner = newFlow(FlowCtx(), s)
-      try:
-        s.cascade:
-          d.start()
-          try:
-            s.cascade:
-              inner.start()
-              inner.post(Go)
-              fail()
-          except ValueError:
-            check d.phase == Starting and inner.phase == Starting
-            if leaves:
-              raise
-      except ValueError:
-        check leaves
-      check s.lostStartGen == uint64(ord(leaves))
-      if leaves:
-        check d.phase == Fresh and inner.phase == Fresh
-      else:
-        # The start and the event of the inner block ran with the batch.
-        check d.isRunning and inner.state == PhaseA
-      waitFor d.close()
-      waitFor inner.close()
-    for leaves in [false, true]:
-      run(leaves)
-
-  test "a block with events only loses no start":
-    let s = FsmScheduler.new()
-    let d = newFlow(FlowCtx(), s)
-    d.start()
-    expect ValueError:
-      s.cascade:
-        d.post(Go)
-        fail()
-    check d.state == Idle and d.dropped == 0 and s.abortGen == 1 and s.lostStartGen == 0
-    waitFor d.close()
-
-  test "a loss in onLivelock leaves the starts of the failed cascade alone":
-    type Loss = enum eventsOnly, blockRaises, startRaises
-    proc run(loss: Loss) =
-      let s = FsmScheduler.new(limit = 1)
-      let d = newFlow(FlowCtx(), s)
-      let other = newFlow(FlowCtx(), s)
-      let (target, late) = (d, other)
-      var phases: seq[FsmDriverPhase]
-      d.onDrop = proc(ev: FlowTrigger) =
-        if target.dropped < 65: target.post(ev) else: target.start(Go)
-      if loss == startRaises:
-        other.wire(Boot, other, proc(): FlowTrigger = raiseAssert "wire")
-      s.onLivelock = proc(info: FsmLivelock) =
-        phases.add(target.phase)
-        try:
-          s.cascade:
-            if loss != eventsOnly:
-              late.start()
-              phases.add(late.phase)
-            else:
-              late.post(Go)
-            if loss != startRaises:
-              fail()
-        except ValueError, AssertionDefect:
-          discard
-        phases.add([late.phase, target.phase])
-      d.post(Go)
-      check:
-        phases ==
-          (case loss
-          of eventsOnly: @[Starting, Fresh, Starting]
-          of blockRaises: @[Starting, Starting, Fresh, Starting]
-          of startRaises: @[Starting, Starting, Running, Starting])
-        d.isRunning and s.livelocks == 1 and s.lostStartGen == 0
-      if loss == blockRaises:
-        # The start that the hook lost is lost for good, and the next one works.
-        check other.phase == Fresh
-        s.onLivelock = nil
-        other.start()
-        check other.isRunning
-      s.onLivelock = nil
-      d.onDrop = nil
-      waitFor d.close()
-      waitFor other.close()
-    for loss in Loss:
-      checkpoint $loss
-      run(loss)
-
 # --- A defect in the middle of a step ---------------------------------------------
 
 machine moves:
@@ -2783,8 +2646,8 @@ suite "A defect in the middle of a step":
       d.onClose = proc(state: MovesState) = c.log.add("close")
       if wired:
         d.wire(place, d, proc(): MovesTrigger = raiseAssert "wire")
-      d.after(Here, 5.milliseconds, Late)
-      d.afterGroup("near", 5.milliseconds, Late)
+      d.after(Here, 20.milliseconds, Late)
+      d.afterGroup("near", 20.milliseconds, Late)
       d.afterGroup("both", 1.hours, Late)
       d.after(There, 1.hours, Late)
       d.start()
@@ -2814,7 +2677,7 @@ suite "A defect in the middle of a step":
           c.log.setLen(0)
         check:
           d.snapshot.armedTimers == 1 and d.snapshot.armedGroupTimers == 1
-        waitFor sleepAsync(15.milliseconds)
+        waitFor sleepAsync(35.milliseconds)
         # No timer of `Here` fired in `There`, and its activity is over.
         check:
           d.state == There and d.dropped == 0 and runs == [1, 1, 0]
@@ -2841,21 +2704,33 @@ suite "A defect in the middle of a step":
     check d.snapshot.armedTimers == 1
     waitFor d.close()
 
-suite "Livelock recovery":
+suite "Livelock containment":
   # Nothing here raises a defect, so each test runs with `--panics:on` too.
-  test "a livelock ends the cascade without a defect and counts it":
-    let sched = FsmScheduler.new(limit = 32)
-    let c = LoopCtx()
-    let d = newFsmDriver(echoLoop, c, EchoLoopTrigger, sched)
-    c.d = d
-    d.start()
-    d.post(Tick)
-    check:
-      sched.livelocks == 1 and d.dropped == 1
-      d.isRunning and d.state == A
-    d.post(Tick)
-    check sched.livelocks == 2 and d.isRunning
-    waitFor d.close()
+  test "a livelock pauses stepped drivers without a defect, names the refused step, and counts it":
+    proc run() =
+      let sched = FsmScheduler.new(limit = 32)
+      let c = LoopCtx()
+      let d = newFsmDriver(echoLoop, c, EchoLoopTrigger, sched)
+      c.d = d
+      var pauses = 0
+      var reports: seq[FsmLivelock]
+      d.onPause = proc(state: EchoLoopState) = inc pauses
+      sched.onLivelock = proc(info: FsmLivelock) = reports.add(info)
+      d.start()
+      d.post(Tick)
+      check:
+        sched.livelocks == 1 and d.dropped == 1
+        d.isPaused and d.state == A and pauses == 1
+        reports == @[FsmLivelock(
+          kind: FsmLivelockKind.Steps, limit: 32, count: 33, droppedJobs: 1,
+          refused: "A -- Tick"
+        )]
+      # Owner explicitly resumes; hitting the livelock again pauses cleanly again.
+      d.resume(Tick)
+      check sched.livelocks == 2 and d.isPaused and pauses == 2
+      sched.onLivelock = nil
+      waitFor d.close()
+    run()
 
   test "re-entrant pause + resume(ev) inside onStep still enforces FsmScheduler.limit":
     proc run() =
@@ -2872,11 +2747,11 @@ suite "Livelock recovery":
       check:
         steps == 6
         sched.livelocks == 1 and d.dropped == 1
-        d.isRunning and d.state == Idle # The lost resume came back by itself.
+        d.isPaused and d.state == Idle
       waitFor d.close()
     run()
 
-  test "a start popped at the job limit runs after the livelock":
+  test "onDrop re-entrant posting loop stops at scheduler job limit and drops queued starts":
     proc run() =
       let sched = FsmScheduler.new(limit = 8)
       let c = FlowCtx()
@@ -2885,17 +2760,19 @@ suite "Livelock recovery":
       var drops = 0
       d.onDrop = proc(ev: FlowTrigger) {.gcsafe, raises: [].} =
         inc drops
-        if drops == 65: # One external event and 64 internal jobs.
+        if drops == 65:
           target.start()
         else:
           target.post(ev)
       d.post(Go)
       check:
         drops == 65
-        sched.livelocks == 1 and sched.abortGen == 1
-        d.isRunning and c.log == @["boot"]
+        sched.livelocks == 1 and sched.abortGen == 1 and sched.lostStartGen == 1
+        d.phase == Fresh and c.log.len == 0
       d.onDrop = nil
-      waitFor d.pause()
+      d.start()
+      check d.isRunning
+      waitFor d.close()
     run()
 
   test "onDrop re-entrant posting loop stops at scheduler job limit instead of hanging":
@@ -2907,17 +2784,32 @@ suite "Livelock recovery":
       d.onDrop = proc(ev: FlowTrigger) {.gcsafe, raises: [].} =
         inc drops
         d.post(ev)
-      # Post before the start -> drops and re-posts inside drain(), bounded cleanly.
       d.post(Go)
       check:
-        # 1 external + 64 internal jobs, and the refused job, which the scheduler
-        # drops. What that last callback posts is counted and dropped at once.
         drops == 66
         d.dropped == 67
         sched.livelocks == 1
     run()
 
-  test "step overflow drops the refused event and queued events before notifying":
+  test "onDrop calling start(ev) or resume(ev) stops at the scheduler job limit (L7B-01)":
+    proc run(resuming: bool) =
+      let sched = FsmScheduler.new(limit = 8)
+      let d = newFlow(FlowCtx(), scheduler = sched)
+      d.activity = nil
+      let target {.cursor.} = d
+      d.start(Go)
+      d.post(Timeout)
+      check d.isFinal and d.dropped == 0
+      d.onDrop = proc(ev: FlowTrigger) {.gcsafe, raises: [].} =
+        if resuming: target.resume(ev) else: target.start(ev)
+      d.post(Reset)
+      check sched.livelocks == 1 and d.dropped == 67 and d.phase == Final
+      d.onDrop = nil
+      waitFor d.close()
+    run(resuming = false)
+    run(resuming = true)
+
+  test "step overflow pauses stepped drivers and reports refused step before notifying onLivelock":
     proc run() =
       let s = FsmScheduler.new(limit = 1)
       let d = newFlow(FlowCtx(), s)
@@ -2931,72 +2823,41 @@ suite "Livelock recovery":
           target.post(Next)
           target.post(Timeout)
       s.onLivelock = proc(info: FsmLivelock) =
-        doAssert target.state == PhaseA and target.dropped == 2
+        doAssert target.isPaused and target.state == PhaseA and target.dropped == 2
         reports.add(info)
-        target.post(Reset)
+        target.resume(Reset)
       d.start()
       d.post(Go)
       check:
         drops == @[Next, Timeout]
-        reports == @[FsmLivelock(kind: FsmLivelockKind.Steps, limit: 1, count: 2, droppedJobs: 2)]
+        reports == @[FsmLivelock(
+          kind: FsmLivelockKind.Steps, limit: 1, count: 2, droppedJobs: 2,
+          refused: "PhaseA -- Next"
+        )]
         s.livelocks == 1 and s.abortGen == 1
-        d.state == Idle
-      s.onLivelock = nil
-      waitFor d.close()
-    run()
-
-  test "job overflow keeps the start and drops its start event":
-    proc run() =
-      let s = FsmScheduler.new(limit = 1)
-      let d = newFlow(FlowCtx(), s)
-      let target {.cursor.} = d
-      var reports: seq[FsmLivelock]
-      var phases: seq[FsmDriverPhase]
-      var drops = 0
-      d.onDrop = proc(ev: FlowTrigger) =
-        inc drops
-        if drops == 65: target.start(Go)
-        elif drops < 65: target.post(ev)
-      s.onLivelock = proc(info: FsmLivelock) =
-        reports.add(info)
-        phases.add(target.phase)
-      d.post(Go)
-      check:
-        reports == @[FsmLivelock(kind: FsmLivelockKind.Jobs, limit: 64, count: 65, droppedJobs: 1)]
-        phases == @[FsmDriverPhase.Starting] # A livelock keeps the start.
         d.isRunning and d.state == Idle
-        drops == 66 and d.dropped == drops
-        s.livelocks == 1 and s.abortGen == 1
-      # No start event is left over: a post in the next cascade keeps its order.
       s.onLivelock = nil
-      d.onDrop = nil
-      d.activity = nil
-      s.limit = 8
-      s.cascade:
-        discard d.pause()
-        d.resume(Go)
-        d.post(Next)
-      check d.state == PhaseB
       waitFor d.close()
     run()
 
-  test "the default livelock drops the events and repairs each driver by itself":
+  test "a multi-driver livelock pauses all stepped drivers before onPause or onLivelock run":
     proc run() =
-      # No hook, three drivers on one scheduler: `a` spins, `b` stepped in the
-      # same cascade, and `late` waits for its start in it.
       let s = FsmScheduler.new(limit = 6)
       let a = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
       let b = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
       let late = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
       for d in [a, b, late]:
         d.activity = idlePump
-        d.after(Low, 1.hours, Cut)
-        d.after(High, 1.hours, Cut)
+        d.after({Low, High}, 1.hours, Cut)
         d.afterGroup("wet", 1.hours, Cut)
       let (first, second) = (a, b)
-      var drops: array[2, seq[PumpTrigger]]
-      a.onDrop = proc(ev: PumpTrigger) = drops[0].add(ev)
-      b.onDrop = proc(ev: PumpTrigger) = drops[1].add(ev)
+      var pauseOrder: seq[string]
+      a.onPause = proc(state: PumpState) =
+        doAssert first.isPaused and second.isPaused
+        pauseOrder.add("a")
+      b.onPause = proc(state: PumpState) =
+        doAssert first.isPaused and second.isPaused
+        pauseOrder.add("b")
       a.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
         if ev == Rise and first.state == High:
           second.post(Rise)
@@ -3006,178 +2867,57 @@ suite "Livelock recovery":
       a.post(Rise)
       check:
         s.livelocks == 1 and s.abortGen == 1
-        a.dropped + b.dropped == drops[0].len + drops[1].len
-        a.dropped + b.dropped > 0
-      for d in [a, b]:
-        check d.isRunning and d.snapshot.armedTimers == 1 and d.snapshot.armedGroupTimers == 1
-      waitFor sleepAsync(2.milliseconds) # The cancelled activities end.
-      for d in [a, b]:
-        check d.snapshot.activityActive and not d.snapshot.waitingHandoff
-
-      # A driver that starts in the cascade that fails gets its start back.
+        pauseOrder == @["a", "b"]
+        a.isPaused and b.isPaused
+        a.snapshot.armedTimers == 0 and a.snapshot.armedGroupTimers == 0
+        b.snapshot.armedTimers == 0 and b.snapshot.armedGroupTimers == 0
+      # A driver started in a cascade whose startEvents livelock is also paused cleanly
+      # (never stranded Running without settled visits).
       a.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
         first.post(if ev == Rise: Fall else: Rise)
-      s.cascade:
+      a.resume()
+      s.cascade do ():
         a.post(if a.state == Low: Rise else: Fall)
         late.start(Rise)
       check:
         s.livelocks == 2
-        late.isRunning and late.snapshot.armedTimers == 1
-        late.snapshot.activityActive
+        a.isPaused and late.isPaused
+        late.snapshot.armedTimers == 0 and late.snapshot.armedGroupTimers == 0
       for d in [a, b, late]:
         waitFor d.close()
     run()
 
-  test "onLivelock can pause a driver before it recovers, and close another one":
+  test "an activity whose event begins a livelock stays paused and never spins even if onLivelock posts":
     proc run() =
       let s = FsmScheduler.new(limit = 4)
-      let d = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
-      let other = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
-      let (target, second) = (d, other)
-      for each in [d, other]:
-        each.after(Low, 1.hours, Cut)
-        each.after(High, 1.hours, Cut)
-      d.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
-        second.post(if second.state == Low: Rise else: Fall)
-        target.post(if ev == Rise: Fall else: Rise)
-      s.onLivelock = proc(info: FsmLivelock) =
-        discard target.pause()
-        discard second.close()
-      d.start()
-      other.start()
-      d.post(Rise)
-      check:
-        s.livelocks == 1
-        d.isPaused and d.snapshot.armedTimers == 0
-        other.isClosed and other.snapshot.armedTimers == 0
-      d.onStep = nil
-      d.resume()
-      check d.isRunning and d.snapshot.armedTimers == 1
-      s.onLivelock = nil
-      waitFor d.close()
-      waitFor other.close()
-    run()
-
-  test "onLivelock can take back the start of hooks that call each other":
-    proc run() =
-      # `onResume` pauses and `onPause` resumes, so the cascade never ends. A pause
-      # in the hook must reach the resume that waits, or the recovery loops too.
-      let s = FsmScheduler.new(limit = 4)
-      let d = newFlow(FlowCtx(), s).restore(PhaseA)
-      d.activity = nil
+      let d = newFlow(FlowCtx(), s)
       let target {.cursor.} = d
-      d.onResume = proc(state: FlowState) = discard target.pause()
-      d.onPause = proc(state: FlowState) = target.resume()
-      var phases: seq[FsmDriverPhase]
-      var kinds: seq[FsmLivelockKind]
-      s.onLivelock = proc(info: FsmLivelock) =
-        kinds.add(info.kind)
-        phases.add(target.phase)
-        discard target.pause()
-        phases.add(target.phase)
-      d.resume()
-      check:
-        kinds == @[FsmLivelockKind.Jobs] and phases == @[Starting, Paused]
-        d.isPaused and s.livelocks == 1 and s.lostStartGen == 0
-      d.onPause = nil
-      d.onResume = nil
-      s.onLivelock = nil
-      d.resume()
-      check d.isRunning
-      waitFor d.close()
-    run()
-
-  test "an activity whose event begins a livelock halts and does not spin":
-    # The activity gives the event of its state at once, and each step posts the
-    # next event. With an even limit the cascade ends in the state where it began,
-    # and with an odd one in the other state, whose activity gets one chance.
-    proc run(limit: int): tuple[livelocks: int, log: seq[string]] =
-      let c = PumpCtx()
-      let s = FsmScheduler.new(limit = limit)
-      let d = newFsmDriver(pump, c, PumpTrigger, s)
-      let target {.cursor.} = d
-      let next = proc(state: PumpState): PumpTrigger =
-        if state == Low: Rise else: Fall
-      var spins = true
-      d.activity = proc(state: PumpState): Future[PumpTrigger] {.async: (raises: [CancelledError]).} =
-        c.log.add($state)
-        if not spins:
-          await sleepAsync(1.hours)
-        return next(state)
-      d.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
-        if spins:
-          target.post(next(target.state))
-      d.after({Low, High}, 1.hours, Cut)
+      var runs = 0
+      d.activity = proc(state: FlowState): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
+        if state == FlowState.Idle:
+          inc runs
+          return FlowTrigger.Go
+        await sleepAsync(1.hours)
+        return FlowTrigger.Finish
+      d.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        if ev == FlowTrigger.Go or ev == FlowTrigger.Back:
+          target.post(FlowTrigger.Next)
+        elif ev == FlowTrigger.Next:
+          target.post(FlowTrigger.Back)
+      # Posting to a paused driver from onLivelock drops cleanly instead of spinning.
+      s.onLivelock = proc(info: FsmLivelock) = target.post(FlowTrigger.Reset)
       d.start()
-      for _ in 0 ..< 50:
-        waitFor sleepAsync(ZeroDuration)
-      result = (s.livelocks, c.log)
-      let now = d.snapshot
-      check:
-        # The driver runs with its timers, and an event from outside moves it.
-        now.phase == Running and now.activityHalted and not now.activityActive
-        now.armedTimers == 1
-      spins = false
-      d.post(next(d.state))
-      check d.snapshot.activityActive and not d.snapshot.activityHalted
-      waitFor d.close()
-    check:
-      run(4) == (1, @["Low"])
-      run(5) == (2, @["Low", "High"])
-
-  test "an activity on an internal transition that begins a livelock halts too":
-    proc run() =
-      let c = GapCtx(script: @[Nudge, Nudge, Nudge])
-      let s = FsmScheduler.new(limit = 3)
-      let d = newGappedMachine(gapped(fallback = true), c, scheduler = s)
-      let target {.cursor.} = d
-      d.onStep = proc(ev: GappedTrigger, fired: GappedMachineFired) = target.post(Nudge)
-      d.start()
-      let visit = d.snapshot.visit
       for _ in 0 ..< 20:
         waitFor sleepAsync(ZeroDuration)
       check:
-        s.livelocks == 1 and c.runs == 1 and c.nudges == 3
-        d.snapshot.visit == visit and d.snapshot.activityHalted
+        s.livelocks == 1 and runs == 1
+        d.isPaused and not d.snapshot.activityActive
+      s.onLivelock = nil
       waitFor d.close()
     run()
 
-  test "a livelock of other drivers does not halt the activity of the next state":
-    proc run(pausing: bool) =
-      let s = FsmScheduler.new(limit = 6)
-      let d = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
-      let looping = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
-      let (target, second) = (d, looping)
-      d.activity = proc(state: PumpState): Future[PumpTrigger] {.async: (raises: [CancelledError]).} =
-        if state == Low:
-          return Rise
-        await sleepAsync(1.hours)
-        return Cut
-      d.onStep = proc(ev: PumpTrigger, fired: PumpFired) = second.post(Rise)
-      looping.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
-        second.post(if second.state == Low: Rise else: Fall)
-      s.onLivelock = proc(info: FsmLivelock) =
-        if pausing:
-          discard target.pause()
-      s.cascade:
-        d.start()
-        looping.start()
-      waitFor sleepAsync(2.milliseconds)
-      check s.livelocks == 1 and d.state == High
-      if pausing:
-        check d.isPaused
-        d.resume()
-      check d.snapshot.activityActive and not d.snapshot.activityHalted
-      s.onLivelock = nil
-      waitFor d.close()
-      waitFor looping.close()
-    run(false)
-    run(true)
-
-  test "random livelocks leave each running driver with the visits of its state":
+  test "random livelocks leave every driver in a consistent phase with matching visits":
     proc run(seed: int): int =
-      ## Three drivers that post to each other at random, on a scheduler with a
-      ## small limit. Gives the number of livelocks.
       var rng = initRand(seed)
       let s = FsmScheduler.new(limit = rng.rand(1 .. 6))
       var drivers: seq[PumpDriver]
@@ -3209,9 +2949,8 @@ suite "Livelock recovery":
       if rng.rand(1) == 1:
         s.onLivelock = proc(info: FsmLivelock) = doAssert info.count > info.limit
       for step in 0 ..< 12:
-        # Before the first step of the event loop, so no timer and no activity ends.
         if rng.rand(2) == 0:
-          s.cascade:
+          s.cascade do ():
             for _ in 0 .. 2: poke()
         else:
           poke()
@@ -3229,57 +2968,7 @@ suite "Livelock recovery":
     var livelocks = 0
     for seed in 1 .. 400:
       livelocks += run(seed)
-    check livelocks > 100 # The runs do go over the limit.
-
-  test "a livelock during a handoff still starts the activity after it":
-    proc run() =
-      let s = FsmScheduler.new(limit = 1)
-      let gate = Future[void].Raising([CancelledError]).init("cleanup")
-      let d = newFlow(FlowCtx(cleanupGate: gate), s)
-      let target {.cursor.} = d
-      d.start(Go)
-      d.post(Next)
-      check d.state == PhaseB and d.snapshot.waitingHandoff
-      d.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
-        if ev == Back:
-          target.post(Next)
-      d.post(Back)
-      check:
-        d.state == PhaseA and s.livelocks == 1
-        not d.snapshot.activityActive and d.snapshot.waitingHandoff
-      gate.complete()
-      waitFor sleepAsync(5.milliseconds)
-      check d.state == PhaseA and d.snapshot.activityActive
-      waitFor d.close()
-    run()
-
-  test "a driver gets its timers and activity back after onLivelock":
-    proc run() =
-      let s = FsmScheduler.new(limit = 4)
-      let a = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
-      a.activity = idlePump
-      a.after(Low, 1.hours, Cut)
-      a.after(High, 1.hours, Cut)
-      a.afterGroup("wet", 1.hours, Cut)
-      let target {.cursor.} = a
-      var dropped: seq[PumpTrigger]
-      a.onDrop = proc(ev: PumpTrigger) = dropped.add(ev)
-      a.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
-        target.post(if ev == Rise: Fall else: Rise)
-      var before: FsmDriverSnapshot[PumpState]
-      s.onLivelock = proc(info: FsmLivelock) =
-        before = target.snapshot
-      a.start()
-      a.post(Rise)
-      let after = a.snapshot
-      check:
-        a.state == Low and dropped == @[Rise] and s.livelocks == 1
-        before.phase == Running and before.armedTimers == 0 and not before.activityActive
-        after.armedTimers == 1 and after.armedGroupTimers == 1
-      waitFor sleepAsync(2.milliseconds) # The first activity ends its cleanup.
-      check a.snapshot.activityActive
-      waitFor a.close()
-    run()
+    check livelocks > 100
 
 suite "Live wires":
   test "fixed events and factories run in registration order after all effects":
@@ -3298,7 +2987,7 @@ suite "Live wires":
         doAssert c.log == @["boot", "regIn", "s1In"]
         Packet(trigger: Elapse, value: c.log.len)
       )
-      s.cascade:
+      s.cascade do ():
         src.start(Go)
         one.start()
         two.start()
@@ -3309,23 +2998,25 @@ suite "Live wires":
     run()
 
   test "direct wires validate the scheduler and the factory before registration":
-    let src = newFlow(FlowCtx())
-    let other = newClocked(ClockCtx())
-    let dst = newClocked(ClockCtx(), src.scheduler)
-    let missing: proc(): ClockedTrigger {.gcsafe, raises: [].} = nil
-    expect AssertionDefect:
+    proc run() =
+      let src = newFlow(FlowCtx())
+      let other = newClocked(ClockCtx())
+      let dst = newClocked(ClockCtx(), src.scheduler)
+      let missing: proc(): ClockedTrigger {.gcsafe, raises: [].} = nil
+      expect AssertionDefect:
+        src.wire(Boot, other, Elapse)
+      expect AssertionDefect:
+        src.wire(Boot, dst, missing)
+      src.wire(Boot, dst, trigger = Elapse)
+      src.scheduler.cascade do ():
+        src.start()
+        dst.start()
+      check dst.isFinal
+      waitFor src.close()
       src.wire(Boot, other, Elapse)
-    expect AssertionDefect:
-      src.wire(Boot, dst, missing)
-    src.wire(Boot, dst, trigger = Elapse)
-    src.scheduler.cascade:
-      src.start()
-      dst.start()
-    check dst.isFinal
-    waitFor src.close()
-    src.wire(Boot, other, Elapse)
-    waitFor dst.close()
-    waitFor other.close()
+      waitFor dst.close()
+      waitFor other.close()
+    run()
 
   test "close releases both sides of a circuit and a self wire under ARC":
     proc pair(released: ptr int) =
@@ -3335,7 +3026,7 @@ suite "Live wires":
       a.wire(Boot, b, Go)
       b.wire(RegIn, a, Go)
       a.wire(Note, a, Finish)
-      s.cascade:
+      s.cascade do ():
         a.start()
         b.start()
       check a.state == PhaseA and b.state == PhaseA
@@ -3347,60 +3038,67 @@ suite "Live wires":
     pair(addr released)
     check released == 2
 
-  test "startCircuit starts the parts in one cascade and closeCircuit frees them":
+  test "FsmLiveCircuit starts, pauses, resumes, closes under ARC, and wakes restored parts":
+    const pairNet = verified(block:
+      var net = initCircuit(open = true)
+      net.addPart("first", flow)
+      net.addPart("second", flow)
+      net.addWire("first", flow, Boot, "second", flow, Go)
+      net
+    )
     proc run(released: ptr int) =
       let s = FsmScheduler.new()
       let a = newFsmDriver(flow, Token(released: released), FlowTrigger, s)
       let b = newFsmDriver(flow, Token(released: released), FlowTrigger, s)
-      a.wire(Boot, b, Go) # Without the cascade `b` is not running for this event.
-      b.wire(RegIn, a, Go)
-      let parts = (first: a, second: b)
-      startCircuit(parts)
-      check a.state == PhaseA and b.state == PhaseA and b.dropped == 0
-      waitFor closeCircuit(parts)
+      let live = pairNet.bindCircuit((first: a, second: b))
+      live.start()
+      check a.state == Idle and b.state == PhaseA and b.dropped == 0
+      waitFor live.pause()
+      check a.isPaused and b.isPaused
+      live.resume()
+      check a.isRunning and b.isRunning
+      waitFor live.close()
       check a.isClosed and b.isClosed
-      waitFor closeCircuit(parts) # A second close changes nothing.
+      waitFor live.close() # A second close changes nothing.
     var released = 0
     run(addr released)
     waitFor sleepAsync(1.milliseconds)
     check released == 2
 
-  test "startCircuit starts none when a driver is nil or on another scheduler":
+    # Restored parts resume in live.start() in the same cascade as fresh parts.
     let s = FsmScheduler.new()
     let a = newFlow(FlowCtx(), s)
-    let other = newClocked(ClockCtx())
-    let missing: ClockedDriver = nil
-    template message(code: untyped): string =
-      var text = ""
-      try:
-        code
-      except AssertionDefect as e:
-        text = e.msg
-      text
-    check:
-      "the driver of the part `second` is nil" in
-        message(startCircuit((first: a, second: missing)))
-      "the driver of the part `second` has another scheduler" in
-        message(startCircuit((first: a, second: other)))
-      a.phase == Fresh and other.phase == Fresh
-    startCircuit(())
-    waitFor closeCircuit(())
-    waitFor closeCircuit((first: a, second: missing, third: other))
-    check a.isClosed and other.isClosed
+    let b = newFlow(FlowCtx(), s)
+    a.activity = nil
+    b.activity = nil
+    let live = pairNet.bindCircuit((first: a, second: b))
+    discard b.restore(PhaseB)
+    live.start()
+    check a.isRunning and b.isRunning and a.state == Idle and b.state == PhaseB and b.dropped == 0
+    waitFor live.close()
 
-  test "closeCircuit waits for all drivers together":
+  test "FsmLiveCircuit.close waits for all drivers together":
+    const pairNet = verified(block:
+      var net = initCircuit()
+      net.addPart("a", flow)
+      net.addPart("b", flow)
+      net
+    )
     let gates = [
       Future[void].Raising([CancelledError]).init("first"),
       Future[void].Raising([CancelledError]).init("second"),
     ]
-    let a = newFlow(FlowCtx(cleanupGate: gates[0]))
-    let b = newFlow(FlowCtx(cleanupGate: gates[1]))
-    a.start(Go)
-    b.start(Go)
-    waitFor closeCircuit((a: a, b: b), 1.milliseconds)
+    let s = FsmScheduler.new()
+    let a = newFlow(FlowCtx(cleanupGate: gates[0]), s)
+    let b = newFlow(FlowCtx(cleanupGate: gates[1]), s)
+    let live = pairNet.bindCircuit((a: a, b: b))
+    live.start()
+    a.post(Go)
+    b.post(Go)
+    waitFor live.close(1.milliseconds)
     check a.isClosed and b.isClosed
     check a.snapshot.endingActivities == 1 and b.snapshot.endingActivities == 1
-    let ending = closeCircuit((a: a, b: b))
+    let ending = live.close()
     gates[1].complete()
     waitFor sleepAsync(1.milliseconds)
     check not ending.finished() and b.snapshot.endingActivities == 0
@@ -3499,6 +3197,44 @@ suite "Independent teardown waits":
         warnings == 0
       waitFor d.close()
     run()
+
+  test "a defect in onPause does not lose the pauseAt requests of the state (A04-02)":
+    proc run(closing: bool) =
+      let d = newFlow(FlowCtx())
+      d.activity = nil
+      var raises = true
+      d.onPause = proc(state: FlowState) =
+        if raises:
+          raises = false
+          raiseAssert "pause hook"
+      d.start(Go)
+      let first = d.pauseAt(PhaseB)
+      let second = d.pauseAt(PhaseB)
+      expect AssertionDefect:
+        d.post(Next)
+      check d.isPaused and d.state == PhaseB
+      if closing:
+        waitFor d.close()
+        check first.cancelled() and second.cancelled()
+      else:
+        d.resume(Back)
+        d.post(Next)
+        waitFor first.wait(1.seconds)
+        waitFor second.wait(1.seconds)
+        check d.isPaused and d.state == PhaseB
+        waitFor d.close()
+    run(closing = true)
+    run(closing = false)
+
+  test "driver diagnostic counters are read-only":
+    let d = newFlow(FlowCtx())
+    check:
+      not compiles(d.dropped = 0)
+      not compiles(d.aborted = 0)
+      not compiles(d.invalidEvents = 0)
+      not compiles(d.unhandledEvents = 0)
+      not compiles(d.skippedActivities = 0)
+    waitFor d.close()
 
 type PumpHook = enum
   hookStep, hookDrop, hookPause, hookResume, hookClose, hookInvalid, hookStall,
@@ -3734,6 +3470,42 @@ suite "Driver lifetime":
         seen == @[0] # The token was alive after the close,
         released == 1 # and the close released it.
 
+  test "an onLivelock hook that clears or replaces itself stays alive until it returns (L24B-01)":
+    proc install(s: FsmScheduler, released: ptr int, seen: ptr seq[int], replace: bool) =
+      # A proc of its own: after it returns, only the field of `s` holds the closure.
+      let token = Token(released: released)
+      let target {.cursor.} = s
+      s.onLivelock = proc(info: FsmLivelock) =
+        if replace:
+          target.onLivelock = proc(info: FsmLivelock) = discard
+        else:
+          target.onLivelock = nil
+        if token.released == released:
+          seen[].add(released[])
+    proc run(released: ptr int, seen: ptr seq[int], replace: bool) =
+      let s = FsmScheduler.new(limit = 4)
+      let c = LoopCtx()
+      let d = newFsmDriver(echoLoop, c, EchoLoopTrigger, s)
+      c.d = d
+      s.install(released, seen, replace)
+      d.start()
+      d.post(Tick)
+      check s.livelocks == 1 and d.isPaused
+      if replace:
+        check not s.onLivelock.isNil
+      else:
+        check s.onLivelock.isNil
+      s.onLivelock = nil
+      c.d = nil
+      waitFor d.close()
+    for replace in [false, true]:
+      var released = 0
+      var seen: seq[int]
+      run(addr released, addr seen, replace)
+      check:
+        seen == @[0] # The token was alive after the hook cleared or replaced the field,
+        released == 1 # and the end of the hook released it.
+
   test "a deadline can add a timer to the visit that it opens":
     proc run() =
       let d = newFsmDriver(pump, PumpCtx(), PumpTrigger)
@@ -3750,6 +3522,20 @@ suite "Driver lifetime":
       waitFor d.pause()
       d.resume()
       check d.snapshot.armedTimers == 21
+      waitFor d.close()
+    run()
+
+  test "a timer registered during an open visit waits for the next visit (L8B-03)":
+    proc run() =
+      let d = newFsmDriver(pump, PumpCtx(), PumpTrigger)
+      d.start()
+      d.after(Low, 1.hours, Cut)
+      d.afterGroup("wet", 1.hours, Cut)
+      d.start()
+      check d.snapshot.armedTimers == 0 and d.snapshot.armedGroupTimers == 0
+      waitFor d.pause()
+      d.resume()
+      check d.snapshot.armedTimers == 1 and d.snapshot.armedGroupTimers == 1
       waitFor d.close()
     run()
 
@@ -3772,7 +3558,7 @@ suite "Driver lifetime":
       d.onPause = proc(state: PumpState) = c.log.add("pause")
       d.onClose = proc(state: PumpState) = c.log.add("close in " & $state)
       let finished = d.waitFinal()
-      s.cascade:
+      s.cascade do ():
         d.start()
         other.start()
       d.post(event)
@@ -3841,7 +3627,7 @@ suite "Driver lifetime":
           discard started.pause(ZeroDuration)
           Cut
         )
-      s.cascade:
+      s.cascade do ():
         d.start()
         other.start()
       case place
@@ -4119,3 +3905,407 @@ suite "Group clauses at run time":
     check text ==
       "`wait` is a group; write `afterGroup wait, ...` for one timer over the group, " &
       "or `after {State, ...}, ...` for one in each state"
+
+  test "handoffGrace fires once across rapid state visits and skippedActivities counts skipped visits (P02-01, P02-02)":
+    proc run() =
+      let gate = Future[void].Raising([CancelledError]).init("cleanup")
+      let c = FlowCtx(cleanupGate: gate)
+      let d = newFlow(c)
+      d.handoffGrace = 20.milliseconds
+      var stalls: seq[(FlowState, int)]
+      d.onHandoffStall = proc(state: FlowState, count: int) =
+        stalls.add((state, count))
+      d.start(Go)
+      # Leave PhaseA while cleanupGate hangs, then hop rapidly (every 5 ms < 20 ms grace)
+      # across 8 visits (~40 ms total). Cumulative grace must still fire once, and each
+      # skipped waitingHandoff visit must increment skippedActivities.
+      d.post(Next)
+      for i in 0 ..< 8:
+        waitFor sleepAsync(5.milliseconds)
+        d.post(if (i mod 2) == 0: Back else: Next)
+      waitFor sleepAsync(15.milliseconds)
+      check:
+        stalls.len == 1
+        stalls[0][1] == 1
+        d.skippedActivities == 8
+        d.snapshot.skippedActivities == 8
+        "skippedActivities=8" in $d.snapshot()
+      # Continuing to hop does not spam onHandoffStall for the same stuck activity.
+      d.post(Back)
+      waitFor sleepAsync(25.milliseconds)
+      check stalls.len == 1 and d.skippedActivities == 9
+      gate.complete()
+      waitFor d.close()
+    run()
+
+  test "onAbort can post a recovery trigger and resume restarts relative group timers (P02-07, P02-08)":
+    proc run() =
+      let d = newFlow(FlowCtx())
+      var running: Future[FlowTrigger].Raising([CancelledError])
+      d.activity = proc(
+          s: FlowState
+      ): Future[FlowTrigger].Raising([CancelledError]) {.gcsafe, raises: [].} =
+        if s == PhaseA:
+          running = Future[FlowTrigger].Raising([CancelledError]).init("ext-cancel")
+          return running
+        nil
+      d.onAbort = proc(s: FlowState) =
+        if s == PhaseA:
+          d.post(Timeout)
+      d.start(Go)
+      check d.state == PhaseA and not running.isNil
+      running.cancelSoon()
+      waitFor sleepAsync(ZeroDuration)
+      check d.aborted == 1 and d.state == Done and d.isFinal
+      waitFor d.close()
+
+      # Relative group timer restarts from zero after pause + resume.
+      let d2 = newFlow(FlowCtx())
+      d2.activity = nil
+      d2.afterGroup("work", 35.milliseconds, Timeout)
+      d2.start(Go)
+      waitFor sleepAsync(15.milliseconds)
+      waitFor d2.pause()
+      waitFor sleepAsync(30.milliseconds)
+      check d2.isPaused and d2.state == PhaseA
+      d2.resume()
+      waitFor sleepAsync(15.milliseconds)
+      # Only 15 ms elapsed since resume (< 35 ms), so group timer has not fired yet.
+      check d2.isRunning and d2.state == PhaseA
+      waitFor d2.waitFinal().wait(1.seconds)
+      check d2.state == Done
+      waitFor d2.close()
+    run()
+
+type
+  UnhS = enum UnhA, UnhDone
+  UnhT = enum UnhPing, UnhStop
+  UnhG = enum UnhAllow
+  UnhM = FsmMachine[UnhS, UnhT, UnhG, FsmNoEffect]
+  UnhCtx = ref object
+    allow: bool
+
+proc holds(c: UnhCtx, g: UnhG): bool {.gcsafe, raises: [].} = c.allow
+
+suite "Driver SRE diagnostics":
+  test "unhandledEvents counts both external and activity unhandled steps (P02-06)":
+    proc run() =
+      let gapped = UnhM.build(initial = UnhA, final = {UnhDone}):
+        UnhA -- UnhPing[UnhAllow] --> UnhDone
+        UnhA -- UnhStop --> UnhDone
+        triggers UnhA, {UnhPing, UnhStop}
+      let c = UnhCtx(allow: false)
+      let d = newFsmDriver(gapped, c, UnhT)
+      let gate = Future[void].Raising([CancelledError]).init("ping")
+      d.activity = proc(s: UnhS): Future[UnhT] {.async: (raises: [CancelledError]).} =
+        if s == UnhA:
+          await gate
+          return UnhPing
+        return UnhStop
+      d.start()
+      d.post(UnhPing)
+      check:
+        d.unhandledEvents == 1
+        d.snapshot.unhandledEvents == 1
+        "unhandledEvents=1" in $d.snapshot()
+        not d.snapshot.activityHalted
+      gate.complete()
+      waitFor sleepAsync(ZeroDuration)
+      check:
+        d.unhandledEvents == 2
+        d.snapshot.unhandledEvents == 2
+        d.snapshot.activityHalted
+      waitFor d.close()
+    run()
+
+  test "an event the state does not accept counts in unhandledEvents (R03-02)":
+    proc run() =
+      let m = UnhM.build(initial = UnhA, final = {UnhDone}):
+        UnhA -- UnhStop --> UnhDone
+        triggers UnhA, {UnhStop}
+      check m.verify().len == 0
+      let d = newFsmDriver(m, UnhCtx(), UnhT)
+      d.start()
+      d.post(UnhPing)
+      check d.state == UnhA and d.unhandledEvents == 1
+      waitFor d.close()
+    run()
+
+  test "a driver resumed by another onPause after a livelock gets its own onPause first (R02-01)":
+    proc run() =
+      let s = FsmScheduler.new(limit = 6)
+      let a = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
+      let b = newFsmDriver(pump, PumpCtx(), PumpTrigger, s)
+      let (first, second) = (a, b)
+      var log: seq[string]
+      a.onPause = proc(state: PumpState) =
+        log.add("a pause")
+        second.resume()
+      b.onPause = proc(state: PumpState) = log.add("b pause")
+      b.onResume = proc(state: PumpState) = log.add("b resume")
+      a.onStep = proc(ev: PumpTrigger, fired: PumpFired) =
+        if ev == Rise and second.state == Low:
+          second.post(Rise)
+        first.post(if ev == Rise: Fall else: Rise)
+      a.start()
+      b.start()
+      a.post(Rise)
+      check:
+        s.livelocks == 1
+        log == @["a pause", "b pause", "b resume"]
+        a.isPaused and b.isRunning
+      waitFor a.close()
+      waitFor b.close()
+    run()
+
+  test "a state changing every poll still reports hung cleanup to onHandoffStall (R02-02)":
+    proc run() =
+      let gate = Future[void].Raising([CancelledError]).init("cleanup")
+      let d = newFlow(FlowCtx(cleanupGate: gate))
+      d.handoffGrace = 5.milliseconds
+      var stalls = 0
+      d.onHandoffStall = proc(state: FlowState, count: int) = inc stalls
+      d.start(Go)
+      d.after(PhaseA, ZeroDuration, Next)
+      d.after(PhaseB, ZeroDuration, Back)
+      d.post(Next)
+      waitFor sleepAsync(50.milliseconds)
+      check stalls == 1
+      gate.complete()
+      waitFor d.close()
+    run()
+
+  test "a hook catching a defect from its own cascade keeps what the batch queued (R02-05)":
+    proc run() =
+      let s = FsmScheduler.new()
+      let d1 = newFlow(FlowCtx(), s)
+      let d2 = newFlow(FlowCtx(), s)
+      let d3 = newFlow(FlowCtx(), s)
+      for each in [d1, d2, d3]:
+        each.activity = nil
+      var caught = false
+      d1.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        try:
+          s.cascade do ():
+            d2.start()
+            if not caught:
+              raiseAssert "in the batch"
+            d3.start()
+        except AssertionDefect:
+          caught = true
+      d1.start(Go)
+      check caught and d3.phase == Fresh and d2.isRunning
+      for each in [d1, d2, d3]:
+        waitFor each.close()
+    run()
+
+  test "an event in a cascade batch kept by a catching hook is delivered once (L8C-01)":
+    proc run() =
+      let s = FsmScheduler.new()
+      let d1 = newFlow(FlowCtx(), s)
+      let d2 = newFlow(FlowCtx(), s)
+      for each in [d1, d2]:
+        each.activity = nil
+      d1.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        try:
+          s.cascade do ():
+            d2.start(Go)
+            raiseAssert "in the batch"
+        except AssertionDefect:
+          discard
+      d1.start(Go)
+      check d2.isRunning and d2.state == PhaseA
+      check d2.dropped == 0 and d2.unhandledEvents == 0
+      for each in [d1, d2]:
+        waitFor each.close()
+    run()
+
+machine sparse:
+  initial Work
+  final Over
+  Work -- Leave --> Rest
+  Rest -- Enter --> Work
+  Work -- Stop --> Over
+  triggers Work, {Leave, Stop}
+  triggers Rest, Enter
+
+type SparseCtx = ref object
+  gate: Future[void].Raising([CancelledError])
+
+drive sparse(c: SparseCtx):
+  activity Work:
+    await noCancel c.gate
+    return Stop
+
+suite "Sparse activity skippedActivities":
+  test "skippedActivities does not count states with no activity clause (R02-03)":
+    proc run() =
+      let gate = Future[void].Raising([CancelledError]).init("cleanup")
+      let d = newSparse(SparseCtx(gate: gate))
+      d.start()
+      d.post(Leave)
+      check d.snapshot.waitingHandoff
+      d.post(Enter)
+      check d.skippedActivities == 0
+      d.post(Leave)
+      check d.skippedActivities == 1
+      gate.complete()
+      waitFor d.close()
+    run()
+
+  test "skippedActivities follows an activity assigned after drive (C01-01)":
+    proc run() =
+      let gate = Future[void].Raising([CancelledError]).init("cleanup")
+      let d = newSparse(SparseCtx(gate: gate))
+      d.activity = proc(
+          state: SparseState
+      ): Future[SparseTrigger] {.async: (raises: [CancelledError]).} =
+        await noCancel gate
+        return SparseTrigger.Stop
+      d.start()
+      d.post(Leave)
+      check d.snapshot.waitingHandoff
+      d.post(Enter)
+      check d.skippedActivities == 1
+      gate.complete()
+      waitFor d.close()
+
+      let gate2 = Future[void].Raising([CancelledError]).init("cleanup2")
+      let d2 = newSparse(SparseCtx(gate: gate2))
+      d2.start()
+      d2.activity = nil
+      d2.post(Leave)
+      d2.post(Enter)
+      check d2.snapshot.waitingHandoff
+      d2.post(Leave)
+      check d2.skippedActivities == 0
+      gate2.complete()
+      waitFor d2.close()
+    run()
+
+  test "multiple pauseAt waiters on same entry call beginPause once (L33B3-01)":
+    proc run() =
+      let s = FsmScheduler.new()
+      let d = newFlow(FlowCtx(), s)
+      d.activity = nil
+      var pauses = 0
+      d.onPause = proc(st: FlowState) =
+        inc pauses
+        if st == PhaseA:
+          d.resume(Next)
+      let r1 = d.pauseAt(PhaseA)
+      let r2 = d.pauseAt(PhaseA)
+      d.start(Go)
+      waitFor r1.wait(2.seconds)
+      waitFor r2.wait(2.seconds)
+      check:
+        pauses == 1
+        d.isRunning
+        d.state == PhaseB
+        d.dropped == 0
+      waitFor d.close()
+    run()
+
+  test "live.pause and live.close transition all parts before firing hooks (L33B3-02)":
+    proc run() =
+      func makeNet(): typeof(initCircuit()) =
+        result = initCircuit()
+        result.addPart("a", flow)
+        result.addPart("b", flow)
+      const vc = verified(makeNet())
+
+      # 1. live.pause: da.onPause observes db already Paused; live.resume() resumes both cleanly.
+      block:
+        let s = FsmScheduler.new()
+        let da = newFlow(FlowCtx(), s)
+        let db = newFlow(FlowCtx(), s)
+        da.activity = nil
+        db.activity = nil
+        let live = vc.bindCircuit((a: da, b: db))
+        live.start()
+        var order: seq[string]
+        var bPausedDuringA = false
+        da.onPause = proc(st: FlowState) =
+          order.add("a.pause")
+          bPausedDuringA = db.isPaused
+          db.post(Go) # must drop because db is already Paused
+          live.resume()
+        db.onPause = proc(st: FlowState) = order.add("b.pause")
+        da.onResume = proc(st: FlowState) = order.add("a.resume")
+        db.onResume = proc(st: FlowState) = order.add("b.resume")
+        waitFor live.pause()
+        check:
+          bPausedDuringA
+          db.dropped == 1
+          da.isRunning and db.isRunning
+          order == @["a.pause", "b.pause", "a.resume", "b.resume"]
+        waitFor live.close()
+
+      # 2. live.close: da.onClose observes db already Closed; db.post drops and Defect still disconnects db.
+      block:
+        let s = FsmScheduler.new()
+        let da = newFlow(FlowCtx(), s)
+        let db = newFlow(FlowCtx(), s)
+        da.activity = nil
+        db.activity = nil
+        let live = vc.bindCircuit((a: da, b: db))
+        live.start()
+        var bClosedDuringA = false
+        da.onClose = proc(st: FlowState) =
+          bClosedDuringA = db.isClosed
+          db.post(Go)
+          raiseAssert "boom in a.onClose"
+        db.onClose = proc(st: FlowState) =
+          raiseAssert "must not run after a.onClose defect"
+        var caught = false
+        try:
+          waitFor live.close()
+        except AssertionDefect:
+          caught = true
+        check:
+          caught
+          bClosedDuringA
+          da.isClosed and db.isClosed
+          db.dropped == 1
+          db.onClose.isNil # finally disconnected db despite defect in da.onClose
+    run()
+
+  test "finishLivelock clears deferred pause flags when an earlier onPause defects (L34B3-01)":
+    proc run() =
+      let s = FsmScheduler.new(limit = 4)
+      let da = newFlow(FlowCtx(), s)
+      let db = newFlow(FlowCtx(), s)
+      da.activity = nil
+      db.activity = nil
+      da.start(Go)
+      db.start(Go)
+      let aRef {.cursor.} = da
+      let bRef {.cursor.} = db
+      da.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        bRef.post(if bRef.state == PhaseA: Next else: Back)
+      db.onStep = proc(ev: FlowTrigger, fired: FlowFired) =
+        aRef.post(if aRef.state == PhaseA: Next else: Back)
+      var bPauses = 0
+      da.onPause = proc(st: FlowState) =
+        raiseAssert "boom in da.onPause"
+      db.onPause = proc(st: FlowState) =
+        inc bPauses
+      var caught = false
+      try:
+        da.post(Next)
+      except AssertionDefect:
+        caught = true
+      check:
+        caught
+        da.isPaused and db.isPaused
+        bPauses == 0
+      # Subsequent pause() and resume() on db must not spuriously fire db.onPause.
+      waitFor db.pause()
+      check bPauses == 0
+      db.resume()
+      check:
+        bPauses == 0
+        db.isRunning
+      waitFor da.close()
+      waitFor db.close()
+    run()

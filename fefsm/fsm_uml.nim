@@ -1,6 +1,5 @@
 ## UML arrow notation for transitions, groups, guard constraints, and
-## machine builders (`notation`, `useNotation`, `build`, `buildVerified`,
-## `addText`).
+## machine builders (`notation`, `useNotation`, `build`, `addText`).
 ##
 ## Arrow syntax:
 ##
@@ -13,31 +12,22 @@
 ## * `exclusive {A, B}`, `exhaustive {A, B}`, `oneOf {A, B}`, `implies A, B` — guard constraints
 ## * `triggers S, {T, U}`, `ambient S, {T}` — per-state trigger contracts
 ##
-## `machine` reads this syntax as it is, and `build` and `addText` need only the
-## `--` of the machine type, which `notation` exports. An arrow outside of them
-## needs all operators of its enums: `notation` declares them beside the types of a
-## machine, and `useNotation` in a module that imports these types.
+## `machine`, `build`, and `addText` read this syntax without calling `notation`.
+## Raw arrows written directly outside of them need operators for their enums:
+## `notation` declares them beside the types of a machine, and `useNotation` in
+## a module that imports these types.
 
 {.push raises: [].}
 
 import std/[macros, strutils]
-import ./[fsm_core, fsm_verification]
-import ./private/[nodes, origins, parts, uml_internal]
+import ./fsm_core
+import ./private/[nodes, origins, parts, subsets, uml_internal]
 
 export uml_internal.FsmGuardTerm, uml_internal.FsmArrowGuardLabel,
-  uml_internal.FsmArrowEffectLabel, uml_internal.FsmStateMark
+  uml_internal.FsmArrowEffectLabel, uml_internal.FsmArrowLabel,
+  uml_internal.FsmArrowSource, uml_internal.FsmStateMark
 
 type
-  FsmArrowLabel*[T, G, E] = object
-    triggers*: set[T]
-    guards*: set[G]
-    negated*: set[G]
-    effects*: set[E]
-
-  FsmArrowSource*[S, T, G, E] = object
-    sources*: set[S]
-    label*: FsmArrowLabel[T, G, E]
-
   FsmStartArrow*[S, E] = object
     target*: S
     effects*: set[E]
@@ -58,35 +48,15 @@ func `/`*[T, G, E: enum](label: FsmArrowGuardLabel[T, G], effect: E): FsmArrowLa
     effects: {effect},
   )
 
-func `/`*[T, G, E](label: FsmArrowLabel[T, G, E], effects: set[E]): FsmArrowLabel[T, G, E] =
-  result = label
-  result.effects = result.effects + effects
-
-func `/`*[T, G, E: enum](label: FsmArrowLabel[T, G, E], effect: E): FsmArrowLabel[T, G, E] =
-  result = label
-  result.effects.incl(effect)
-
-func `/`*[T, E](
-    label: FsmArrowEffectLabel[T, E], effects: set[E]
-): FsmArrowEffectLabel[T, E] =
-  result = label
-  result.effects = result.effects + effects
-
-func `/`*[T, E: enum](
-    label: FsmArrowEffectLabel[T, E], effect: E
-): FsmArrowEffectLabel[T, E] =
-  result = label
-  result.effects.incl(effect)
-
 func groupEntry*[S: enum](name: string): FsmStateMark[S] =
   ## Marks group-boundary entry effects: `groupEntry[S]("waiting") / {E}`.
-  if name.len == 0:
+  if system.len(name) == 0:
     raiseAssert "group name must not be empty"
   FsmStateMark[S](groupName: name, exit: false)
 
 func groupExit*[S: enum](name: string): FsmStateMark[S] =
   ## Marks group-boundary exit effects: `groupExit[S]("waiting") / {E}`.
-  if name.len == 0:
+  if system.len(name) == 0:
     raiseAssert "group name must not be empty"
   FsmStateMark[S](groupName: name, exit: true)
 
@@ -100,26 +70,18 @@ func `/`*[S, E: enum](mark: FsmStateMark[S], effect: E): FsmStateEffects[S, E] =
     states: mark.states, groupName: mark.groupName, exit: mark.exit, effects: {effect}
   )
 
-func `/`*[S, E](se: FsmStateEffects[S, E], effects: set[E]): FsmStateEffects[S, E] =
-  result = se
-  result.effects = result.effects + effects
-
-func `/`*[S, E: enum](se: FsmStateEffects[S, E], effect: E): FsmStateEffects[S, E] =
-  result = se
-  result.effects.incl(effect)
-
 func initial*[S: enum, E: enum](label: FsmArrowEffectLabel[S, E]): FsmStartArrow[S, E] =
   # Nim reads `initial A / {Setup}` as `initial(A / {Setup})`. The `/` gives the
   # label type for a state too, so here the initial state is in `triggers`.
-  if label.triggers.card != 1:
+  if system.card(label.triggers) != 1:
     raiseAssert "initial transition must target exactly one state"
-  for state in label.triggers:
+  for state in setMembers(label.triggers):
     result.target = state
   result.effects = label.effects
 
 func add*[S, T, G, E](m: var FsmMachine[S, T, G, E], arrow: FsmStartArrow[S, E]) =
   when E is FsmNoEffect:
-    if arrow.effects != {}:
+    if not setEmpty(arrow.effects):
       raiseAssert "start effects cannot be non-empty when machine uses FsmNoEffect"
   m.initial = arrow.target
   m.startEffects = arrow.effects
@@ -127,8 +89,9 @@ func add*[S, T, G, E](m: var FsmMachine[S, T, G, E], arrow: FsmStartArrow[S, E])
 func `-->`*[S, T, G, E](
     source: FsmArrowSource[S, T, G, E], target: S
 ): seq[FsmTransition[S, T, G, E]] =
-  for state in source.sources:
-    result.add(
+  for state in setMembers(source.sources):
+    system.add(
+      result,
       FsmTransition[S, T, G, E](
         source: state,
         triggers: source.label.triggers,
@@ -136,14 +99,15 @@ func `-->`*[S, T, G, E](
         negated: source.label.negated,
         target: target,
         effects: source.label.effects,
-      )
+      ),
     )
 
 func internal*[S, T, G, E](
     source: FsmArrowSource[S, T, G, E]
 ): seq[FsmTransition[S, T, G, E]] =
-  for state in source.sources:
-    result.add(
+  for state in setMembers(source.sources):
+    system.add(
+      result,
       FsmTransition[S, T, G, E](
         source: state,
         triggers: source.label.triggers,
@@ -152,7 +116,7 @@ func internal*[S, T, G, E](
         target: state,
         effects: source.label.effects,
         internal: true,
-      )
+      ),
     )
 
 template add*[S, T, G, E](
@@ -169,16 +133,16 @@ func guardLabelOf[T, G, Term](
   result.triggers = triggers
   when Term is FsmGuardTerm[G]:
     if first.negated:
-      result.negated.incl(first.guard)
+      system.incl(result.negated, first.guard)
     else:
-      result.guards.incl(first.guard)
+      system.incl(result.guards, first.guard)
   else:
-    result.guards.incl(first)
-  for term in more:
+    system.incl(result.guards, first)
+  for term in system.items(more):
     if term.negated:
-      result.negated.incl(term.guard)
+      system.incl(result.negated, term.guard)
     else:
-      result.guards.incl(term.guard)
+      system.incl(result.guards, term.guard)
 
 template guardOperators(T, G: typedesc) =
   ## The operators on the guards `G`, and on the triggers `T` with a guard.
@@ -341,8 +305,9 @@ template notation*(S, T, G, E: typedesc) =
   ## operator, and one with `FsmNoEffect` no effect operator.
   ##
   ## Call it one time, at the top level of the module that declares the types.
-  ## `machine` calls it for the enums that it generates. A module that imports the
-  ## types calls `useNotation`.
+  ## A module that imports the types calls `useNotation`, and so does a module
+  ## that writes standalone raw arrows over the enums of a `machine` block:
+  ## `machine` declares no arrow operators.
   typedOperators(S, T, G, E)
   arrowOperators(S, T, G, E)
   markArrows(S, T, G, E)
@@ -444,7 +409,10 @@ proc emptySet(names: ArrowNames, param: MachineParam, place: NimNode): NimNode =
   result.copyLineInfo(place)
 
 func isEmptySet(n: NimNode): bool =
-  n.kind == nnkCurly and n.len == 0
+  var cur = n
+  while cur.kind == nnkPar and cur.len == 1:
+    cur = cur[0]
+  cur.kind == nnkCurly and cur.len == 0
 
 proc namedEffectSet(
     names: ArrowNames, n: NimNode, locals: openArray[string] = []
@@ -462,16 +430,18 @@ proc namedTriggers(
   else:
     names.named(n, mpTrigger, locals)
 
+const chainedSlashError =
+  "chained `/` is not allowed because effects are an unordered set; write `/ {A, B}`"
+
 proc splitStartSlash(
     names: ArrowNames, n: NimNode, locals: openArray[string] = []
 ): tuple[state, effects: NimNode] =
   let (root, parts) = splitSlash(n)
+  if parts.len > 1:
+    error(chainedSlashError, n)
   result.state = names.named(root, mpState, locals)
-  for part in parts:
-    let term = names.namedEffectSet(part, locals)
-    result.effects =
-      if result.effects.isNil: term
-      else: infix(result.effects, "+", term)
+  if parts.len == 1:
+    result.effects = names.namedEffectSet(parts[0], locals)
 
 proc namedGuardTerm(
     names: ArrowNames, guard: NimNode, locals: openArray[string] = []
@@ -488,6 +458,8 @@ proc namedLabel(
     names: ArrowNames, n: NimNode, locals: openArray[string] = []
 ): NimNode =
   if n.kind == nnkInfix and n[0].eqIdent("/"):
+    if n[1].kind == nnkInfix and n[1][0].eqIdent("/"):
+      error(chainedSlashError, n)
     result = copyNimNode(n)
     result.add(
       bindSym"/",
@@ -532,43 +504,65 @@ proc namedMark(names: ArrowNames, markNode: NimNode, scope: Scope): NimNode =
   else:
     let mark =
       if kind.eqIdent("exit"): bindSym"exit" else: bindSym"entry"
-    result = newCall(mark, names.named(subject, mpState, scope.locals))
+    let states =
+      if subject.isEmptySet:
+        names.emptySet(mpState, subject)
+      else:
+        names.named(subject, mpState, scope.locals)
+    result = newCall(mark, states)
   result.copyLineInfo(markNode)
 
 proc withEffects(
     names: ArrowNames, mark: NimNode, effects: seq[NimNode], place: NimNode,
     locals: openArray[string],
 ): NimNode =
-  ## `mark / {Effects} / {MoreEffects}`
+  ## `mark / {Effects}` (rejects chained `/`).
+  if effects.len > 1:
+    error(chainedSlashError, place)
   result = mark
-  for part in effects:
+  if effects.len == 1:
     result = nnkInfix.newTree(
-      bindSym"/", result, names.namedEffectSet(part, locals)
+      bindSym"/", result, names.namedEffectSet(effects[0], locals)
     )
     result.copyLineInfo(place)
 
+proc sourceCall(names: ArrowNames, source, label, place: NimNode): NimNode =
+  ## Emits `fefsmSource[S, T, G, E](source, label)` so `build` and `addText`
+  ## require no `notation(...)` in scope.
+  result = newCall(
+    nnkBracketExpr.newTree(
+      bindSym"fefsmSource",
+      names.types[mpState],
+      names.types[mpTrigger],
+      names.types[mpGuard],
+      names.types[mpEffect],
+    ),
+    source,
+    label,
+  )
+  result.copyLineInfo(place)
+
 proc namedArrow(names: ArrowNames, n: NimNode, scope: Scope): NimNode =
   let nonGroupLocals = scope.nonGroupLocals
-  result = copyNimNode(n)
   if n[0].eqIdent("-->"):
     let source = n[1]
     if source.kind != nnkInfix or not source[0].eqIdent("--"):
       return n
-    let namedSource = copyNimNode(source)
-    namedSource.add(
-      source[0],
+    let boundSource = names.sourceCall(
       names.named(source[1], mpState, scope.locals),
       names.namedLabel(source[2], nonGroupLocals),
+      source,
     )
-    result.add(bindSym"-->", namedSource, names.named(n[2], mpState, nonGroupLocals))
+    result = copyNimNode(n)
+    result.add(bindSym"-->", boundSource, names.named(n[2], mpState, nonGroupLocals))
   elif n[0].eqIdent("--"):
-    result.add(
-      n[0],
+    result = names.sourceCall(
       names.named(n[1], mpState, scope.locals),
       names.namedLabel(n[2], nonGroupLocals),
+      n,
     )
   else:
-    # `S.entry / {E}`, `entry(S) / E1 / E2` or `groupName.entry / {E}`.
+    # `S.entry / {E}`, `entry(S) / E` or `groupName.entry / {E}`.
     let (markNode, effectParts) = splitSlash(n)
     result = names.withEffects(
       names.namedMark(markNode, scope), effectParts, n, nonGroupLocals
@@ -587,10 +581,16 @@ proc nameSetArg(
   ## set expression, and it stays as it is.
   if node.len == first + 1:
     let arg = node[first]
+    var bare = arg
+    while bare.kind == nnkPar and bare.len == 1:
+      bare = bare[0]
     let known = names.values[param]
-    if (arg.kind == nnkIdent and not locals.hasName($arg) and known.hasName($arg)) or
-        (arg.kind == nnkDotExpr and arg[1].kind == nnkIdent and known.hasName($arg[1])):
+    if bare.kind == nnkIdent and not locals.hasName($bare) and known.hasName($bare):
       result = nnkCurly.newTree(names.named(arg, param, locals))
+      result.copyLineInfo(arg)
+      return result
+    if bare.kind == nnkDotExpr and bare[1].kind == nnkIdent and known.hasName($bare[1]):
+      result = newCall(bindSym"fefsmAsSet", names.named(arg, param, locals))
       result.copyLineInfo(arg)
       return result
     return names.named(arg, param, locals)
@@ -611,13 +611,24 @@ proc bindStmt(scope: var Scope, stmt: NimNode) =
   ## Adds to `scope` what one statement of a block declares for the statements
   ## after it: a group, the names of a `let`, `var` or `const` section, or
   ## the declarations of a `when` statement.
+  scope.bindNames(statementNames(stmt))
   if stmt.isGroupLine:
     scope.bindGroup($stmt[1][0])
   elif stmt.kind in {nnkLetSection, nnkVarSection, nnkConstSection}:
     scope.bindSection(stmt, constTuples = true)
+  elif stmt.kind == nnkTypeSection:
+    for def in stmt:
+      if def.kind == nnkTypeDef and def.len >= 1:
+        scope.bindNames(patternNames(def[0]))
   elif stmt.kind == nnkWhenStmt:
     for inner in branchStmts(stmt):
       scope.bindStmt(inner)
+  elif stmt.kind == nnkPragmaBlock and stmt.len >= 2:
+    if stmt[^1].kind == nnkStmtList:
+      for inner in stmt[^1]:
+        scope.bindStmt(inner)
+    else:
+      scope.bindStmt(stmt[^1])
 
 proc rewriteDirective(
     node, machine, placeNode: NimNode, names: ArrowNames, scope: Scope
@@ -718,9 +729,11 @@ proc addArrows(node, machine: NimNode, names: ArrowNames, scope: Scope): NimNode
   of nnkCaseStmt:
     result = copyNimNode(node)
     if node.len > 0:
+      var inner = scope
+      inner.bindNames(conditionNames(node[0]))
       result.add(node[0])
       for i in 1 ..< node.len:
-        result.add(addArrows(node[i], machine, names, scope))
+        result.add(addArrows(node[i], machine, names, inner))
   of nnkForStmt:
     var inner = scope
     inner.bindNames(loopNames(node))
@@ -733,12 +746,17 @@ proc addArrows(node, machine: NimNode, names: ArrowNames, scope: Scope): NimNode
           child
       )
   of nnkElifBranch, nnkOfBranch, nnkElse, nnkWhileStmt, nnkBlockStmt,
-      nnkExceptBranch, nnkFinally:
+      nnkPragmaBlock, nnkExceptBranch, nnkFinally:
+    var inner = scope
+    if node.kind in {nnkElifBranch, nnkWhileStmt} and node.len > 0:
+      inner.bindNames(conditionNames(node[0]))
+    elif node.kind == nnkExceptBranch:
+      inner.bindNames(exceptNames(node))
     result = copyNimNode(node)
     for i, child in node:
       result.add(
         if i == node.len - 1:
-          addArrows(child, machine, names, scope)
+          addArrows(child, machine, names, inner)
         else:
           child
       )
@@ -846,6 +864,8 @@ macro build*(M: typedesc, args: varargs[untyped]): untyped =
   if args.len == 0 or args[^1].kind != nnkStmtList:
     error("`build` requires a block of transitions", M)
   let names = arrowNamesOf(M)
+  # A `return` leaves the caller's proc, as usual outside `build`.
+  refuseEarlyExit(args[^1], canReturn = true)
   let machine = genSym(nskVar, "machine")
   let initCall = newCall(bindSym"init", M)
   let place = if args.len > 1: args[0] else: M
@@ -894,11 +914,3 @@ macro build*(M: typedesc, args: varargs[untyped]): untyped =
   result = nnkBlockStmt.newTree(
     newEmptyNode(), newStmtList(machineVar, body, machine)
   )
-
-macro buildVerified*(M: typedesc, args: varargs[untyped]): untyped =
-  ## Equivalent to `verified(M.build(...))`: builds and statically verifies a
-  ## constant machine at compile time.
-  let made = newCall(bindSym"build", M)
-  for arg in args:
-    made.add(arg)
-  newCall(bindSym"verified", made)

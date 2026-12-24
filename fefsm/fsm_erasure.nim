@@ -15,11 +15,15 @@
 
 import std/[bitops, hashes]
 import ./fsm_core
-import ./private/constraints
+import ./private/[constraints, subsets, texts]
+
+export constraints.SatOutcome
+export fsm_core.FsmCodeOrigin, fsm_core.`==`, fsm_core.hash, fsm_core.`$`
 
 type
-  FsmBits* = object ## Compact bitset of non-negative integers.
-    words: seq[uint64]
+  FsmBits* = object ## Compact bitset of non-negative integers (inline up to 63, zero heap allocation).
+    inline0: uint64
+    extra: seq[uint64]
 
   FsmModelTransition* = object
     ## Type-erased transition using integer ordinals.
@@ -30,9 +34,6 @@ type
     effects*: seq[int] ## Transition effect ids in ascending order.
     internal*: bool
     origin*: FsmCodeOrigin
-    partsStepped*: FsmBits
-      ## Optional composed-product provenance: part indices that stepped during
-      ## this cascade (empty for single uncomposed machines).
 
   FsmModelGroup* = object
     ## Type-erased group using integer ordinals.
@@ -61,51 +62,64 @@ type
     stateTriggers*, ambient*: seq[FsmBits]
     declared*: FsmBits ## States with explicitly declared local triggers.
     ambientDeclared*: FsmBits ## States with explicit `setAmbient` overrides.
-    triggerPart*, guardPart*: seq[int]
-      ## Optional composed-product provenance mapping each product trigger/guard
-      ## id to its owning part index (empty for single uncomposed machines).
+    laterGuards*: FsmBits
+      ## Optional composed-product metadata: guards that stand for the second or
+      ## later evaluation of a part in one cascade (`occurrences > 1`).
 
-func trimmedLen(b: FsmBits): int {.inline.} =
-  ## The count of words of `b` without its trailing zero words.
-  result = b.words.len
-  while result > 0 and b.words[result - 1] == 0'u64:
+func trimmedExtraLen(b: FsmBits): int {.inline.} =
+  result = b.extra.len
+  while result > 0 and b.extra[result - 1] == 0'u64:
     dec result
 
 func trim(b: var FsmBits) {.inline.} =
-  b.words.setLen(b.trimmedLen)
+  b.extra.setLen(b.trimmedExtraLen)
 
 func incl*(b: var FsmBits, i: int) =
   ## Inserts non-negative `i` into `b`.
   if i < 0:
     raiseAssert "FsmBits index must be non-negative, got " & $i
-  let w = i shr 6
-  if b.words.len <= w:
-    b.words.setLen(w + 1)
-  b.words[w] = b.words[w] or (1'u64 shl (i and 63))
+  if i < 64:
+    b.inline0 = b.inline0 or (1'u64 shl i)
+  else:
+    let w = (i shr 6) - 1
+    if b.extra.len <= w:
+      b.extra.setLen(w + 1)
+    b.extra[w] = b.extra[w] or (1'u64 shl (i and 63))
 
 func excl*(b: var FsmBits, i: int) =
   ## Removes `i` from `b` (no-op if negative or absent).
   if i < 0:
     return
-  let w = i shr 6
-  if w < b.words.len:
-    b.words[w] = b.words[w] and not (1'u64 shl (i and 63))
-    b.trim()
+  if i < 64:
+    b.inline0 = b.inline0 and not (1'u64 shl i)
+  else:
+    let w = (i shr 6) - 1
+    if w < b.extra.len:
+      b.extra[w] = b.extra[w] and not (1'u64 shl (i and 63))
+      b.trim()
 
 func contains*(b: FsmBits, i: int): bool =
   ## True when `i` is in `b` (always false for negative values).
   if i < 0:
     return false
-  let w = i shr 6
-  w < b.words.len and (b.words[w] and (1'u64 shl (i and 63))) != 0
+  if i < 64:
+    (b.inline0 and (1'u64 shl i)) != 0'u64
+  else:
+    let w = (i shr 6) - 1
+    w < b.extra.len and (b.extra[w] and (1'u64 shl (i and 63))) != 0'u64
 
 iterator items*(b: FsmBits): int =
-  ## Yields members of `b` in ascending order.
-  for w, word in b.words:
-    if word != 0:
-      for i in 0 .. 63:
-        if (word and (1'u64 shl i)) != 0:
-          yield w * 64 + i
+  ## Yields members of `b` in ascending order in O(words + members).
+  var bits = b.inline0
+  while bits != 0'u64:
+    yield countTrailingZeroBits(bits)
+    bits = bits and (bits - 1'u64)
+  for w, word in b.extra:
+    var wbits = word
+    let base = (w + 1) * 64
+    while wbits != 0'u64:
+      yield base + countTrailingZeroBits(wbits)
+      wbits = wbits and (wbits - 1'u64)
 
 func toBits*(values: openArray[int]): FsmBits =
   for value in values:
@@ -116,69 +130,87 @@ func members*(b: FsmBits): seq[int] =
     result.add(i)
 
 func card*(b: FsmBits): int =
-  for word in b.words:
-    if word != 0:
+  if b.inline0 != 0'u64:
+    result = countSetBits(b.inline0)
+  for word in b.extra:
+    if word != 0'u64:
       result += countSetBits(word)
 
 func isEmpty*(b: FsmBits): bool =
-  for word in b.words:
-    if word != 0:
+  if b.inline0 != 0'u64:
+    return false
+  for word in b.extra:
+    if word != 0'u64:
       return false
   true
 
 func `+`*(a, b: FsmBits): FsmBits =
-  let n = max(a.words.len, b.words.len)
-  result.words.setLen(n)
-  for w in 0 ..< n:
-    let aw = if w < a.words.len: a.words[w] else: 0'u64
-    let bw = if w < b.words.len: b.words[w] else: 0'u64
-    result.words[w] = aw or bw
+  result.inline0 = a.inline0 or b.inline0
+  let n = max(a.extra.len, b.extra.len)
+  if n > 0:
+    result.extra.setLen(n)
+    for w in 0 ..< n:
+      let aw = if w < a.extra.len: a.extra[w] else: 0'u64
+      let bw = if w < b.extra.len: b.extra[w] else: 0'u64
+      result.extra[w] = aw or bw
 
 func `-`*(a, b: FsmBits): FsmBits =
-  result.words.setLen(a.words.len)
-  for w in 0 ..< a.words.len:
-    let bw = if w < b.words.len: b.words[w] else: 0'u64
-    result.words[w] = a.words[w] and not bw
-  result.trim()
+  result.inline0 = a.inline0 and not b.inline0
+  if a.extra.len > 0:
+    result.extra.setLen(a.extra.len)
+    for w in 0 ..< a.extra.len:
+      let bw = if w < b.extra.len: b.extra[w] else: 0'u64
+      result.extra[w] = a.extra[w] and not bw
+    result.trim()
 
 func `*`*(a, b: FsmBits): FsmBits =
-  let n = min(a.words.len, b.words.len)
-  result.words.setLen(n)
-  for w in 0 ..< n:
-    result.words[w] = a.words[w] and b.words[w]
-  result.trim()
+  result.inline0 = a.inline0 and b.inline0
+  let n = min(a.extra.len, b.extra.len)
+  if n > 0:
+    result.extra.setLen(n)
+    for w in 0 ..< n:
+      result.extra[w] = a.extra[w] and b.extra[w]
+    result.trim()
 
 func `<=`*(a, b: FsmBits): bool =
-  for w in 0 ..< a.words.len:
-    let bw = if w < b.words.len: b.words[w] else: 0'u64
-    if (a.words[w] and not bw) != 0:
+  if (a.inline0 and not b.inline0) != 0'u64:
+    return false
+  for w in 0 ..< a.extra.len:
+    let bw = if w < b.extra.len: b.extra[w] else: 0'u64
+    if (a.extra[w] and not bw) != 0'u64:
       return false
   true
 
 func `==`*(a, b: FsmBits): bool =
-  let n = max(a.words.len, b.words.len)
+  if a.inline0 != b.inline0:
+    return false
+  let n = max(a.extra.len, b.extra.len)
   for w in 0 ..< n:
-    let aw = if w < a.words.len: a.words[w] else: 0'u64
-    let bw = if w < b.words.len: b.words[w] else: 0'u64
+    let aw = if w < a.extra.len: a.extra[w] else: 0'u64
+    let bw = if w < b.extra.len: b.extra[w] else: 0'u64
     if aw != bw:
       return false
   true
 
 func hash*(a: FsmBits): Hash =
   ## Hashes `a` ignoring trailing zero words so `a == b` always implies `hash(a) == hash(b)`.
-  var h: Hash = 0
-  for w in 0 ..< a.trimmedLen:
-    h = h !& hash(a.words[w])
+  let extraLen = a.trimmedExtraLen
+  if extraLen == 0 and a.inline0 == 0'u64:
+    return !$Hash(0)
+  var h: Hash = hash(a.inline0)
+  for w in 0 ..< extraLen:
+    h = h !& hash(a.extra[w])
   !$h
 
 func countOf(T: typedesc[enum]): int =
   ## Number of values in enum `T`. Requires contiguous 0-based ordinals.
   when T isnot Ordinal:
     {.error: "fefsm requires enums without holes".}
-  when ord(T.low) != 0:
+  # `T.low` resolves to an enum member named `low` if one exists, so call `system.low(T)`.
+  when system.ord(system.low(T)) != 0:
     {.error: "fefsm requires 0-based enums".}
-  for value in T:
-    if ord(value) != result:
+  for value in enumValues(T):
+    if system.ord(value) != result:
       raiseAssert "fefsm requires 0-based enums without holes"
     inc result
 
@@ -193,7 +225,7 @@ func effectIndex*[S, T, G, E, V](
 ): int =
   ## Ordinal of `effect` in machines of type `M`.
   when V is E and E isnot FsmNoEffect:
-    ord(effect)
+    system.ord(effect)
   else:
     {.error: "value is not an effect of this machine".}
 
@@ -205,7 +237,7 @@ func triggerIndex*[S, T, G, E, V](
 ): int =
   ## Ordinal of `trigger` in machines of type `M`.
   when V is T:
-    ord(trigger)
+    system.ord(trigger)
   else:
     {.error: "value is not a trigger of this machine".}
 
@@ -213,16 +245,16 @@ func triggerIndex*[S, T, G, E, V](m: FsmMachine[S, T, G, E], trigger: V): int =
   fsm_erasure.triggerIndex(FsmMachine[S, T, G, E], trigger)
 
 func namesOf(T: typedesc[enum]): seq[string] =
-  for value in T:
-    result.add($value)
+  for value in enumValues(T):
+    system.add(result, texts.nameOf(value))
 
 func idsOf[T](values: set[T]): seq[int] =
-  for value in values:
-    result.add(ord(value))
+  for value in setMembers(values):
+    system.add(result, system.ord(value))
 
 func bitsOf[T](values: set[T]): FsmBits =
-  for value in values:
-    result.incl(ord(value))
+  for value in setMembers(values):
+    fsm_erasure.incl(result, system.ord(value))
 
 func toModel*[S, T, G, E](m: FsmMachine[S, T, G, E]): FsmModel =
   ## Converts `m` into a type-erased `FsmModel`.
@@ -238,63 +270,73 @@ func toModel*[S, T, G, E](m: FsmMachine[S, T, G, E]): FsmModel =
     result.guards = namesOf(G)
   when E isnot FsmNoEffect:
     result.effects = namesOf(E)
-  result.initial = ord(m.initial)
+  result.initial = system.ord(m.initial)
   when E isnot FsmNoEffect:
     result.startEffects = idsOf(m.startEffects)
   result.final = bitsOf(m.final)
-  result.expectFinal = m.final != {}
-  for group in m.groups:
+  result.expectFinal = not setEmpty(m.final)
+  for group in system.items(fsm_core.groups(m)):
     var modelGroup = FsmModelGroup(name: group.name, states: bitsOf(group.states))
     when E isnot FsmNoEffect:
       modelGroup.entries = idsOf(group.entries)
       modelGroup.exits = idsOf(group.exits)
-    result.groups.add(modelGroup)
+    system.add(result.groups, modelGroup)
   when G isnot FsmNoGuard:
-    for clause in m.exclusives:
-      result.exclusives.add(bitsOf(clause))
-    for clause in m.exhaustives:
-      result.exhaustives.add(bitsOf(clause))
-    for (a, b) in m.implications:
-      result.implications.add((ord(a), ord(b)))
-  result.transitions.setLen(stateCount)
-  result.entries.setLen(stateCount)
-  result.exits.setLen(stateCount)
-  result.stateTriggers.setLen(stateCount)
-  result.ambient.setLen(stateCount)
-  let usedStates = m.states
-  for state in S:
-    let s = ord(state)
-    for rank, arrow in fsm_core.transitions(m, state):
+    for clause in system.items(m.exclusives):
+      system.add(result.exclusives, bitsOf(clause))
+    for clause in system.items(m.exhaustives):
+      system.add(result.exhaustives, bitsOf(clause))
+    for (a, b) in system.items(m.implications):
+      system.add(result.implications, (system.ord(a), system.ord(b)))
+  system.setLen(result.transitions, stateCount)
+  system.setLen(result.entries, stateCount)
+  system.setLen(result.exits, stateCount)
+  system.setLen(result.stateTriggers, stateCount)
+  system.setLen(result.ambient, stateCount)
+  let usedStates = fsm_core.states(m)
+  for state in enumValues(S):
+    let s = system.ord(state)
+    for rank, arrow in system.pairs(fsm_core.transitions(m, state)):
       var tr = FsmModelTransition(
         triggers: bitsOf(arrow.triggers),
-        target: ord(arrow.target),
+        target: system.ord(arrow.target),
         internal: arrow.internal,
-        origin: m.origin(state, rank),
+        origin: fsm_core.origin(m, state, rank),
       )
       when G isnot FsmNoGuard:
         tr.guards = idsOf(arrow.guards)
         tr.negated = idsOf(arrow.negated)
       when E isnot FsmNoEffect:
         tr.effects = idsOf(arrow.effects)
-      result.transitions[s].add(tr)
+      system.add(result.transitions[s], tr)
     when E isnot FsmNoEffect:
-      result.entries[s] = idsOf(m.entryEffects(state))
-      result.exits[s] = idsOf(m.exitEffects(state))
-    result.stateTriggers[s] = bitsOf(m.triggers(state))
-    if state in usedStates:
+      result.entries[s] = idsOf(fsm_core.entryEffects(m, state))
+      result.exits[s] = idsOf(fsm_core.exitEffects(m, state))
+    result.stateTriggers[s] = bitsOf(fsm_core.triggers(m, state))
+    if has(usedStates, state):
       # A final state accepts no event. The model keeps the ambient triggers
       # that the machine declares on it, as it keeps the declared local ones,
       # so that `verify` can report them.
       let ambient =
-        if m.isFinal(state): m.declaredAmbient(state) else: m.ambientOf(state)
+        if fsm_core.isFinal(m, state):
+          fsm_core.declaredAmbient(m, state)
+        else:
+          fsm_core.ambientOf(m, state)
       result.ambient[s] = bitsOf(ambient)
-    if m.isDeclared(state):
-      result.declared.incl(s)
-    if m.isAmbientDeclared(state):
-      result.ambientDeclared.incl(s)
+    if fsm_core.isDeclared(m, state):
+      fsm_erasure.incl(result.declared, s)
+    if fsm_core.isAmbientDeclared(m, state):
+      fsm_erasure.incl(result.ambientDeclared, s)
 
 func hasConstraints*(m: FsmModel): bool {.inline.} =
   m.exclusives.len > 0 or m.exhaustives.len > 0 or m.implications.len > 0
+
+func tryIsSatisfiable*(m: FsmModel, mustTrue, mustFalse: FsmBits): SatOutcome =
+  ## Total version of `isSatisfiable`: returns `satTooLarge` instead of raising
+  ## when the solver hits `FsmMaxSatNodes`.
+  trySolveGuardConstraints(
+    m.exclusives, m.exhaustives, m.implications, mustTrue, mustFalse
+  )
 
 func isSatisfiable*(m: FsmModel, mustTrue, mustFalse: FsmBits): bool =
   ## True when setting `mustTrue` guards to true and `mustFalse` guards to
@@ -303,31 +345,141 @@ func isSatisfiable*(m: FsmModel, mustTrue, mustFalse: FsmBits): bool =
     m.exclusives, m.exhaustives, m.implications, mustTrue, mustFalse
   )
 
-func hasUncoveredAssignment(
+type
+  FsmGuardCheck* = enum
+    ## Total outcome of a guard-coverage or transition-satisfiability query.
+    gcFalse
+    gcTrue
+    gcTooManyGuards
+    gcSatLimit
+
+func tryHasUncoveredAssignment(
     m: FsmModel,
     earlier: openArray[tuple[guards, negated: FsmBits]],
     extra: openArray[int],
     mustTrue, mustFalse: FsmBits,
-): bool =
-  ## Tries the remaining guards in order, keeping the required facts fixed.
-  for mask in 0 ..< (1 shl extra.len):
+    globalChecked = false,
+): FsmGuardCheck =
+  ## Checks whether any valid guard assignment extending `(mustTrue, mustFalse)`
+  ## avoids all `earlier` rows, using connected-component constraint filtering
+  ## and prefix-pruned Gray-code enumeration (`P03-04`, `P03-05`).
+  let seed = mustTrue + mustFalse + toBits(extra)
+  let rc = restrictedClauses(m.exclusives, m.exhaustives, m.implications, seed)
+  # Check satisfiability of disconnected constraint components outside `rc` once
+  # (only needed when an unrelated `exhaustive` clause exists and the caller has
+  # not already proved global satisfiability).
+  if not globalChecked and m.hasConstraints and rc.exhaustives.len < m.exhaustives.len:
+    let outside = outsideClauses(
+      m.exclusives, m.exhaustives, m.implications, rc.constrained
+    )
+    case trySolveClauseSet(outside, FsmBits(), FsmBits())
+    of satImpossible:
+      return gcFalse
+    of satTooLarge:
+      return gcSatLimit
+    of satPossible:
+      discard
+
+  let n = extra.len
+  if rc.isEmpty:
+    # Unconstrained: Gray-code single-bit flips, O(2^n) bit ops.
     var tBits = mustTrue
     var fBits = mustFalse
-    for i, g in extra:
-      if (mask and (1 shl i)) != 0:
-        tBits.incl(g)
-      else:
+    for g in extra:
+      fBits.incl(g)
+    template checkLeaf() =
+      var shadowed = false
+      for prev in earlier:
+        if prev.guards <= tBits and prev.negated <= fBits:
+          shadowed = true
+          break
+      if not shadowed:
+        return gcTrue
+    checkLeaf()
+    for step in 1 ..< (1 shl n):
+      let g = extra[countTrailingZeroBits(step)]
+      if g in tBits:
+        tBits.excl(g)
         fBits.incl(g)
-    if not m.isSatisfiable(tBits, fBits):
-      continue
-    var shadowed = false
-    for prev in earlier:
-      if prev.guards <= tBits and prev.negated <= fBits:
-        shadowed = true
-        break
-    if not shadowed:
-      return true
-  false
+      else:
+        fBits.excl(g)
+        tBits.incl(g)
+      checkLeaf()
+    return gcFalse
+
+  # Constrained: prefix-pruned Gray-code walk skips invalid subtrees in O(g * V).
+  var i = 0
+  let total = 1 shl n
+  while i < total:
+    let code = i xor (i shr 1)
+    var size = if i == 0: n else: countTrailingZeroBits(i)
+    var tBits = mustTrue
+    var fBits = mustFalse
+    for b in size ..< n:
+      if ((code shr b) and 1) != 0:
+        tBits.incl(extra[b])
+      else:
+        fBits.incl(extra[b])
+    var outcome =
+      if globalChecked and size == n:
+        satPossible
+      else:
+        trySolveClauseSet(rc, tBits, fBits)
+    if outcome == satTooLarge:
+      return gcSatLimit
+    while outcome == satPossible and size > 0:
+      dec size
+      if ((code shr size) and 1) != 0:
+        tBits.incl(extra[size])
+      else:
+        fBits.incl(extra[size])
+      outcome = trySolveClauseSet(rc, tBits, fBits)
+      if outcome == satTooLarge:
+        return gcSatLimit
+    if outcome == satPossible:
+      var shadowed = false
+      for prev in earlier:
+        if prev.guards <= tBits and prev.negated <= fBits:
+          shadowed = true
+          break
+      if not shadowed:
+        return gcTrue
+      inc i
+    else:
+      i += 1 shl size
+  gcFalse
+
+func tryIsTransitionSatisfiable*(
+    m: FsmModel,
+    tr: FsmModelTransition,
+    earlier: openArray[tuple[guards, negated: FsmBits]],
+): FsmGuardCheck =
+  ## Total version of `isTransitionSatisfiable`: reports `gcTooManyGuards` or
+  ## `gcSatLimit` instead of raising `AssertionDefect`.
+  let mustTrue = toBits(tr.guards)
+  let mustFalse = toBits(tr.negated)
+  case m.tryIsSatisfiable(mustTrue, mustFalse)
+  of satImpossible:
+    return gcFalse
+  of satTooLarge:
+    return gcSatLimit
+  of satPossible:
+    discard
+  for prev in earlier:
+    if prev.guards <= mustTrue and prev.negated <= mustFalse:
+      return gcFalse
+  if earlier.len == 0:
+    return gcTrue
+  var extra: seq[int]
+  for prev in earlier:
+    for g in prev.guards + prev.negated:
+      if g notin mustTrue and g notin mustFalse and g notin extra:
+        extra.add(g)
+  if extra.len > FsmMaxCandidateGuards:
+    return gcTooManyGuards
+  m.tryHasUncoveredAssignment(
+    earlier, extra, mustTrue, mustFalse, globalChecked = true
+  )
 
 func isTransitionSatisfiable*(
     m: FsmModel,
@@ -336,43 +488,62 @@ func isTransitionSatisfiable*(
 ): bool =
   ## True when `tr` can fire under at least one valid guard assignment of `m`
   ## without being shadowed by any earlier transition in `earlier`.
-  let mustTrue = toBits(tr.guards)
-  let mustFalse = toBits(tr.negated)
-  if not m.isSatisfiable(mustTrue, mustFalse):
-    return false
-  for prev in earlier:
-    if prev.guards <= mustTrue and prev.negated <= mustFalse:
-      return false
+  case m.tryIsTransitionSatisfiable(tr, earlier)
+  of gcFalse:
+    false
+  of gcTrue:
+    true
+  of gcTooManyGuards:
+    raiseAssert "transition guard satisfiability check exceeded limit of " &
+      $FsmMaxCandidateGuards & " distinct guards"
+  of gcSatLimit:
+    raiseAssert satLimitText
+
+func tryAllValidFactsCovered*(
+    m: FsmModel, earlier: openArray[tuple[guards, negated: FsmBits]]
+): FsmGuardCheck =
+  ## Total version of `allValidFactsCovered`: reports `gcTooManyGuards` or
+  ## `gcSatLimit` instead of raising `AssertionDefect`.
   if earlier.len == 0:
-    return true
-  var extra: seq[int]
+    if not m.hasConstraints:
+      return gcFalse
+    case m.tryIsSatisfiable(FsmBits(), FsmBits())
+    of satImpossible:
+      return gcTrue
+    of satPossible:
+      return gcFalse
+    of satTooLarge:
+      return gcSatLimit
+  var cand: seq[int]
   for prev in earlier:
+    if prev.guards.isEmpty and prev.negated.isEmpty:
+      return gcTrue
     for g in prev.guards + prev.negated:
-      if g notin mustTrue and g notin mustFalse and g notin extra:
-        extra.add(g)
-  if extra.len > FsmMaxCandidateGuards:
-    raiseAssert "transition guard satisfiability check has " & $extra.len &
-      " extra guards, exceeding limit of " & $FsmMaxCandidateGuards
-  m.hasUncoveredAssignment(earlier, extra, mustTrue, mustFalse)
+      if g notin cand:
+        cand.add(g)
+  if cand.len > FsmMaxCandidateGuards:
+    return gcTooManyGuards
+  case m.tryHasUncoveredAssignment(earlier, cand, FsmBits(), FsmBits())
+  of gcTrue: gcFalse
+  of gcFalse: gcTrue
+  of gcTooManyGuards: gcTooManyGuards
+  of gcSatLimit: gcSatLimit
 
 func allValidFactsCovered*(
     m: FsmModel, earlier: openArray[tuple[guards, negated: FsmBits]]
 ): bool =
   ## True when every valid guard assignment of `m` satisfies at least one
   ## transition in `earlier` (for example `[Ready]` + `[!Ready]` or `oneOf`).
-  if earlier.len == 0:
-    return false
-  var cand: seq[int]
-  for prev in earlier:
-    if prev.guards.isEmpty and prev.negated.isEmpty:
-      return true
-    for g in prev.guards + prev.negated:
-      if g notin cand:
-        cand.add(g)
-  if cand.len > FsmMaxCandidateGuards:
-    raiseAssert "guard coverage check has " & $cand.len &
-      " distinct guards, exceeding limit of " & $FsmMaxCandidateGuards
-  not m.hasUncoveredAssignment(earlier, cand, FsmBits(), FsmBits())
+  case m.tryAllValidFactsCovered(earlier)
+  of gcFalse:
+    false
+  of gcTrue:
+    true
+  of gcTooManyGuards:
+    raiseAssert "guard coverage check exceeded limit of " &
+      $FsmMaxCandidateGuards & " distinct guards"
+  of gcSatLimit:
+    raiseAssert satLimitText
 
 func stepEffects*(m: FsmModel, state: int, tr: FsmModelTransition): seq[int] =
   ## Effect ids executed when stepping along `tr` out of `state`, in exact
@@ -399,12 +570,9 @@ func startEffectsOf*(m: FsmModel): seq[int] =
       result.add(m.groups[i].entries)
   result.add(m.entries[m.initial])
 
-const maxPartIndex = 65535
-  ## The highest part index that provenance data can name.
-
 # The checks of `checkModel` run in a fixed order, because the first error is the
-# message of `validateModel`. A state id, an id of another table and a part
-# index each have a message shape of their own.
+# message of `validateModel`. A state id and an id of another table each have a
+# message shape of their own.
 
 func needState(errors: var seq[string], m: FsmModel, what: string, state: int) =
   if state notin 0 ..< m.states.len:
@@ -415,12 +583,6 @@ func needState(errors: var seq[string], m: FsmModel, what: string, state: int) =
 func needId(errors: var seq[string], what: string, id, count: int) =
   if id notin 0 ..< count:
     errors.add("FsmModel " & what & " " & $id & " is out of range")
-
-func needPart(errors: var seq[string], what: string, part: int) =
-  if part notin 0 .. maxPartIndex:
-    errors.add(
-      "FsmModel " & what & " " & $part & " is out of range (0 .. " & $maxPartIndex & ")"
-    )
 
 func checkMachineTables(errors: var seq[string], m: FsmModel) =
   ## The state sets, the start effects, the groups and the guard constraints.
@@ -448,22 +610,8 @@ func checkMachineTables(errors: var seq[string], m: FsmModel) =
   for (antecedent, consequent) in m.implications:
     if antecedent notin 0 ..< m.guards.len or consequent notin 0 ..< m.guards.len:
       errors.add("FsmModel implication guard is out of range")
-
-func checkProvenance(errors: var seq[string], m: FsmModel) =
-  ## The part of each trigger and guard of a composed product.
-  if m.triggerPart.len != 0 and m.triggerPart.len != m.triggers.len:
-    errors.add("FsmModel triggerPart length must be 0 or " & $m.triggers.len)
-  for part in m.triggerPart:
-    errors.needPart("triggerPart entry", part)
-  if m.guardPart.len != 0 and m.guardPart.len != m.guards.len:
-    errors.add("FsmModel guardPart length must be 0 or " & $m.guards.len)
-  if m.triggerPart.len > 0 and m.guards.len > 0 and m.guardPart.len == 0:
-    errors.add(
-      "FsmModel has triggerPart provenance and guards, so guardPart must have length " &
-        $m.guards.len
-    )
-  for part in m.guardPart:
-    errors.needPart("guardPart entry", part)
+  for guard in m.laterGuards:
+    errors.needId("laterGuards entry", guard, m.guards.len)
 
 func checkTransition(
     errors: var seq[string], m: FsmModel, state: int, tr: FsmModelTransition
@@ -482,8 +630,6 @@ func checkTransition(
     errors.needId("negated guard", guard, m.guards.len)
   for effect in tr.effects:
     errors.needId("effect", effect, m.effects.len)
-  for part in tr.partsStepped:
-    errors.needPart("transition partsStepped entry", part)
 
 func checkState(errors: var seq[string], m: FsmModel, state: int) =
   ## The rows of `state` in the per-state tables.
@@ -516,7 +662,6 @@ func checkModel*(m: FsmModel): seq[string] =
   if min(rows) != n or max(rows) != n:
     result.add("FsmModel per-state tables must have length " & $n)
   result.checkMachineTables(m)
-  result.checkProvenance(m)
   for state in 0 ..< min(rows):
     result.checkState(m, state)
 

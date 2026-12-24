@@ -54,10 +54,24 @@ type
   Contract* = object
     machineName*: string
     parameterized*: bool
+    stateParams*: seq[string]
+      ## Parameters explicitly typed as the generated state type or `set[State]`.
+    setType*: NimNode
+      ## Bound `set` type constructor from `fsm_declaration`, typing empty `{}`
+      ## literals in set expressions so generic enum inference succeeds.
+    asSet*: NimNode
+      ## Bound `fefsmEffectSet` overloads from `fsm_declaration`, lifting either
+      ## one enum value or a set of enum values into a set.
+    setUnion*, setDiff*, setInter*: NimNode
+      ## Bound set-operation helpers from `fsm_declaration`, preventing caller
+      ## `+`/`-`/`*` overloads from hijacking desugared set expressions.
     initial*: NimNode
     startEffects*: seq[NimNode]
+    startEffectsLocals*: seq[string]
     final*, ambient*, ambientLine*: NimNode
-    ambientRaw: seq[tuple[line: NimNode, inControlFlow: bool, locals: seq[string]]]
+    ambientRaw: seq[
+      tuple[line: NimNode, inControlFlow: bool, locals, bodyLocals: seq[string]]
+    ]
       ## Each `ambient` line as written. `validate` tells the machine-wide form
       ## (`ambient`) from the per-state form (`ambientDecls`).
     ambientDecls*: seq[tuple[states, triggers: NimNode, locals: seq[string]]]
@@ -110,16 +124,17 @@ proc leavesWithPlace(
   let errorPlace = if place.isNil: n else: place
   case n.kind
   of nnkIdent:
+    if path.len == 0 and locals.hasName($n):
+      # A local's runtime value is unknown at macro time, even if it shadows an alias.
+      return
     let i = c.aliasIndex($n)
     if i >= 0:
       if path.hasName(c.aliases[i].name):
         error("cyclic alias reference in set expression", errorPlace)
       c.leavesWithPlace(
-        c.aliases[i].value, into, path & c.aliases[i].name, locals, errorPlace,
+        c.aliases[i].value, into, path & c.aliases[i].name, [], errorPlace,
         includeSubtracted,
       )
-    elif locals.hasName($n):
-      return
     else:
       into.add((n, errorPlace))
   of nnkCurly:
@@ -273,7 +288,11 @@ proc qualifySetExpr*(
 
   case n.kind
   of nnkIdent:
-    if n.isSetName or locals.hasName($n):
+    if locals.hasName($n):
+      result = newCall(c.asSet.copyNimTree, n)
+      result.copyLineInfo(n)
+      return result
+    if n.isSetName:
       return n
     result = nnkCurly.newTree(newDotExpr(prefix, ident($n)).withPlace(n))
     result.copyLineInfo(n)
@@ -281,18 +300,32 @@ proc qualifySetExpr*(
     result = copyNimNode(n)
     result.add(c.qualifySetExpr(n[0], prefix, locals, groups))
   of nnkInfix:
-    if $n[0] in ["+", "-", "*"]:
-      result = copyNimNode(n)
-      result.add(
-        n[0],
+    let op = $n[0]
+    if op in ["+", "-", "*"]:
+      let helper =
+        if op == "+": c.setUnion
+        elif op == "-": c.setDiff
+        else: c.setInter
+      result = newCall(
+        helper.copyNimTree,
         c.qualifySetExpr(n[1], prefix, locals, groups),
         c.qualifySetExpr(n[2], prefix, locals, groups),
       )
+      result.copyLineInfo(n)
     else:
       result = c.qualify(n, prefix, locals)
   of nnkCurly:
+    if n.len == 0:
+      result = nnkCall.newTree(
+        nnkBracketExpr.newTree(c.setType.copyNimTree, prefix), nnkCurly.newTree()
+      )
+      result.copyLineInfo(n)
+      return result
+
     template isNestedSet(element: NimNode): bool =
-      element.isSetName or element.kind in {nnkCurly, nnkInfix, nnkPar}
+      element.isSetName or
+        (element.kind == nnkIdent and locals.hasName($element)) or
+        element.kind in {nnkCurly, nnkInfix, nnkPar}
 
     var hasNestedSet = false
     for element in n:
@@ -310,7 +343,7 @@ proc qualifySetExpr*(
       if plain.len > 0:
         sum =
           if sum.isNil: plain
-          else: nnkInfix.newTree(ident"+", sum, plain)
+          else: newCall(c.setUnion.copyNimTree, sum, plain)
         plain = nnkCurly.newTree()
         plain.copyLineInfo(n)
 
@@ -320,7 +353,7 @@ proc qualifySetExpr*(
         let operand = c.qualifySetExpr(element, prefix, locals, groups)
         sum =
           if sum.isNil: operand
-          else: nnkInfix.newTree(ident"+", sum, operand)
+          else: newCall(c.setUnion.copyNimTree, sum, operand)
       else:
         plain.add(c.qualify(element, prefix, locals))
     flushPlain()
@@ -350,72 +383,18 @@ func isDynamicEffectNode*(n: NimNode): bool =
     at = at[0]
   case at.kind
   of nnkCall, nnkCommand, nnkDotExpr, nnkBracketExpr, nnkIfExpr, nnkIfStmt,
-      nnkWhenStmt, nnkCaseStmt, nnkStmtListExpr:
+      nnkWhenStmt, nnkCaseStmt, nnkStmtListExpr, nnkBlockExpr, nnkBlockStmt,
+      nnkTryStmt:
     true
   of nnkInfix:
     at.len == 3 and (isDynamicEffectNode(at[1]) or isDynamicEffectNode(at[2]))
+  of nnkCurly:
+    for child in at:
+      if isDynamicEffectNode(child):
+        return true
+    false
   else:
     false
-
-proc qualifyCallEffects*(
-    c: Contract, n: NimNode, effectType: NimNode, locals: openArray[string] = []
-): NimNode =
-  ## Qualifies declared effect names inside arbitrary Nim call/expression ASTs
-  ## in parameterized `machine` builders without rewriting callee function names.
-  var effectNames: seq[string]
-  for effect in c.effects:
-    effectNames.add($effect)
-  proc walk(node: NimNode, shadowed: seq[string]): NimNode =
-    case node.kind
-    of nnkIdent:
-      if not shadowed.hasName($node) and c.aliasIndex($node) < 0 and
-          effectNames.hasName($node):
-        result = newDotExpr(effectType, ident($node)).withPlace(node)
-      else:
-        result = node.copyNimNode
-    of nnkDotExpr:
-      result = copyNimNode(node)
-      result.add(walk(node[0], shadowed), node[1])
-    of nnkExprEqExpr, nnkExprColonExpr:
-      result = copyNimNode(node)
-      result.add(node[0], walk(node[1], shadowed))
-    of nnkIdentDefs:
-      result = copyNimNode(node)
-      for i in 0 ..< node.len:
-        if i < node.len - 2:
-          result.add(node[i])
-        else:
-          result.add(walk(node[i], shadowed))
-    of nnkLambda, nnkDo:
-      # The parameters of a lambda hide effect names in its body.
-      var inner = shadowed
-      if node.len > 3 and node[3].kind == nnkFormalParams:
-        for i in 1 ..< node[3].len:
-          let defs = node[3][i]
-          if defs.kind == nnkIdentDefs:
-            for j in 0 ..< defs.len - 2:
-              if defs[j].kind == nnkIdent:
-                inner.addName($defs[j])
-      result = copyNimNode(node)
-      for i in 0 ..< node.len:
-        result.add(walk(node[i], inner))
-    of nnkCall, nnkCommand:
-      result = copyNimNode(node)
-      if node.len > 0:
-        if node[0].kind == nnkDotExpr:
-          var callee = copyNimNode(node[0])
-          callee.add(walk(node[0][0], shadowed), node[0][1])
-          result.add(callee)
-        else:
-          result.add(node[0])
-        for i in 1 ..< node.len:
-          result.add(walk(node[i], shadowed))
-    else:
-      result = copyNimNode(node)
-      for child in node:
-        result.add(walk(child, shadowed))
-
-  walk(n, @locals)
 
 # --- Directives -----------------------------------------------------------------
 
@@ -511,8 +490,9 @@ func directiveHead*(rawHead: string): string =
   ## The head of a contract directive in the one form that every pass matches.
   ## The letter case of the head does not matter, so `Group busy = {A}` is the
   ## `group` directive in the parser and in each scope tracker alike.
-  if rawHead.eqIdent("oneOf"): "oneOf"
-  else: rawHead.toLowerAscii
+  let lowered = rawHead.toLowerAscii
+  if lowered == "oneof": "oneOf"
+  else: lowered
 
 func constraintKindOf*(head: string, kind: var ConstraintKind): bool =
   ## True, with `kind`, when `head` (as `directiveHead` gives it) is the head
@@ -539,6 +519,11 @@ proc scanInitial(c: var Contract, line: NimNode, locals: openArray[string]) =
       (line[1], newSeq[NimNode]())
     else:
       (line, newSeq[NimNode]())
+  if effects.len > 1:
+    error(
+      "chained `/` is not allowed because effects are an unordered set; write `/ {A, B}`",
+      line[1],
+    )
   if line.len != 2 or state.kind != nnkIdent:
     error(
       "`initial` takes one state (e.g. `initial Idle` or `initial Idle / {Setup}`)",
@@ -547,10 +532,9 @@ proc scanInitial(c: var Contract, line: NimNode, locals: openArray[string]) =
   once(c.initial, line)
   if c.parameterized:
     checkNoLocalRef(state, "initial", locals)
-    for effect in effects:
-      checkNoLocalRef(effect, "initial", locals)
   c.initial = state
   c.startEffects = effects
+  c.startEffectsLocals = @locals
 
 proc scanGroup(
     c: var Contract,
@@ -584,16 +568,16 @@ proc scanTriggers(
       "`triggers` syntax is `triggers State, {A, B}` or `triggers State, A, B`",
       line,
     )
-  if not inControlFlow:
-    if c.topTriggerStates.hasName($line[1]):
-      error("duplicate `triggers` declaration for state `" & $line[1] & "`", line)
-    c.topTriggerStates.add($line[1])
   let triggers = setOf(
     line, 2, "`triggers` takes a state and a set or list of triggers"
   )
   if c.parameterized and locals.hasName($line[1]):
     c.extraTriggerSets.add((triggers, @locals))
   else:
+    if not inControlFlow:
+      if c.topTriggerStates.hasName($line[1]):
+        error("duplicate `triggers` declaration for state `" & $line[1] & "`", line)
+      c.topTriggerStates.add($line[1])
     c.triggerDecls.add((line[1], triggers, @locals))
 
 proc collectGuard(c: var Contract, guard: NimNode) =
@@ -606,6 +590,7 @@ proc scanDirective(
     line: NimNode,
     inControlFlow = false,
     locals: openArray[string] = [],
+    bodyLocals: openArray[string] = [],
     branchGroups: var seq[string],
 ): bool =
   ## Parses a single `machine` contract directive (`initial`, `final`, `states`,
@@ -652,7 +637,7 @@ proc scanDirective(
         "machine-wide `ambient` must be declared at the top level of `machine`; use `ambient State, {Triggers}` inside control flow",
         line,
       )
-    c.ambientRaw.add((line, inControlFlow, @locals))
+    c.ambientRaw.add((line, inControlFlow, @locals, @bodyLocals))
   of "effects":
     for effect in line[1 ..^ 1]:
       if effect.kind != nnkIdent:
@@ -683,20 +668,32 @@ proc scanDirective(
 
 proc bindStmt*(scope: var Scope, stmt: NimNode, localConsts: bool) =
   ## Adds to `scope` what one statement of a block declares for the statements
-  ## after it. A `const` section declares locals only with `localConsts`: at
-  ## the top level of the block it declares aliases, which `scan` collects.
+  ## after it. A `const` section or a group declares locals only with `localConsts`;
+  ## at the top level of the block they declare aliases, which `scan` collects.
+  scope.bindNames(statementNames(stmt))
   case stmt.kind
   of nnkLetSection, nnkVarSection:
     scope.bindSection(stmt)
   of nnkConstSection:
     if localConsts:
-      scope.bindSection(stmt)
+      scope.bindSection(stmt, constTuples = true)
+  of nnkTypeSection:
+    for def in stmt:
+      if def.kind == nnkTypeDef and def.len >= 1:
+        scope.bindNames(patternNames(def[0]))
   of nnkCommand:
-    if isGroupDirective(stmt):
+    if localConsts and isGroupDirective(stmt):
       scope.bindGroup($stmt[1][0])
   of nnkWhenStmt:
     for inner in branchStmts(stmt):
       scope.bindStmt(inner, localConsts = true)
+  of nnkPragmaBlock:
+    if stmt.len >= 2:
+      if stmt[^1].kind == nnkStmtList:
+        for inner in stmt[^1]:
+          scope.bindStmt(inner, localConsts)
+      else:
+        scope.bindStmt(stmt[^1], localConsts)
   else:
     discard
 
@@ -746,59 +743,107 @@ proc scanFixed(c: var Contract, body: NimNode) =
       c.scanArrowGuards(line, [])
       c.arrows.add(line)
 
+proc scanParameterized(
+    c: var Contract, n: NimNode, inControlFlow: bool, scope: Scope
+)
+
+proc scanParameterizedStmt(
+    c: var Contract, stmt: NimNode, inControlFlow: bool, scope: var Scope
+) =
+  ## Scans one statement in a parameterized machine body, updating `scope`
+  ## for any bindings it introduces into the enclosing block. `scope.shadowed`
+  ## tracks body-declared locals (excluding machine parameters) while keeping
+  ## `scope.groups` intact for duplicate-group checks.
+  proc addBodyLocal(s: var Scope, name: string) =
+    s.locals.addName(name)
+    s.shadowed.addName(name)
+
+  case stmt.kind
+  of nnkCommentStmt:
+    discard
+  of nnkStmtList:
+    var inner = scope
+    for child in stmt:
+      c.scanParameterizedStmt(child, inControlFlow, inner)
+  of nnkLetSection, nnkVarSection:
+    for name in sectionNames(stmt):
+      addBodyLocal(scope, name)
+  of nnkConstSection:
+    if not inControlFlow:
+      c.addConstAliases(stmt)
+    else:
+      for name in sectionNames(stmt, constTuples = true):
+        addBodyLocal(scope, name)
+  of nnkCommand:
+    discard c.scanDirective(
+      stmt, inControlFlow, scope.locals, scope.shadowed, scope.groups
+    )
+    if inControlFlow and isGroupDirective(stmt):
+      addBodyLocal(scope, $stmt[1][0])
+  of nnkWhenStmt:
+    for child in stmt:
+      c.scanParameterized(child, inControlFlow = true, scope)
+    scope.bindStmt(stmt, localConsts = true)
+    for g in scope.groups:
+      scope.shadowed.addName(g)
+  of nnkPragmaBlock:
+    if stmt.len >= 2:
+      if stmt[^1].kind == nnkStmtList:
+        for child in stmt[^1]:
+          c.scanParameterizedStmt(child, inControlFlow, scope)
+      else:
+        c.scanParameterizedStmt(stmt[^1], inControlFlow, scope)
+  of nnkTypeSection:
+    scope.bindStmt(stmt, localConsts = true)
+  of nnkForStmt:
+    var inner = scope
+    for name in loopNames(stmt):
+      addBodyLocal(inner, name)
+    if stmt.len >= 1:
+      c.scanParameterized(stmt[^1], inControlFlow = true, inner)
+  of nnkIfStmt, nnkCaseStmt, nnkTryStmt:
+    var inner = scope
+    let first = if stmt.kind == nnkCaseStmt: 1 else: 0
+    if stmt.kind == nnkCaseStmt and stmt.len > 0:
+      for name in conditionNames(stmt[0]):
+        addBodyLocal(inner, name)
+    for i in first ..< stmt.len:
+      c.scanParameterized(stmt[i], inControlFlow = true, inner)
+  of nnkElifBranch, nnkOfBranch, nnkElse,
+      nnkWhileStmt, nnkBlockStmt, nnkExceptBranch, nnkFinally:
+    var inner = scope
+    if stmt.kind in {nnkElifBranch, nnkWhileStmt} and stmt.len > 0:
+      for name in conditionNames(stmt[0]):
+        addBodyLocal(inner, name)
+    elif stmt.kind == nnkExceptBranch:
+      for name in exceptNames(stmt):
+        addBodyLocal(inner, name)
+    if stmt.len >= 1:
+      c.scanParameterized(stmt[^1], inControlFlow = true, inner)
+  of nnkInfix:
+    if not (stmt.len == 3 and stmt[0].eqIdent("=>")):
+      c.scanArrowGuards(stmt, scope.locals)
+  of nnkProcDef, nnkFuncDef, nnkIteratorDef, nnkTemplateDef, nnkMethodDef,
+      nnkConverterDef, nnkMacroDef, nnkLambda, nnkDo:
+    # Nested routines have their own Nim scope and hold no machine aliases or arrows.
+    discard
+  else:
+    discard
+  for name in statementNames(stmt):
+    addBodyLocal(scope, name)
+
 proc scanParameterized(c: var Contract, n: NimNode, inControlFlow: bool, scope: Scope) =
   ## The block of a parameterized machine is Nim code. This walk finds the
   ## directives and the guards of the arrows in it. `scope.locals` are the
   ## locals so far, and `scope.groups` the groups that the enclosing branch
   ## declared (see `scanDirective`). A local hides no group here.
-  case n.kind
-  of nnkCommentStmt:
-    discard
-  of nnkStmtList, nnkStmtListExpr:
-    var inner = scope
-    for stmt in n:
-      case stmt.kind
-      of nnkLetSection, nnkVarSection:
-        for name in sectionNames(stmt):
-          inner.locals.addName(name)
-      of nnkConstSection:
-        if not inControlFlow:
-          c.addConstAliases(stmt)
-        else:
-          for name in sectionNames(stmt):
-            inner.locals.addName(name)
-      of nnkCommand:
-        discard c.scanDirective(stmt, inControlFlow, inner.locals, inner.groups)
-        if inControlFlow and isGroupDirective(stmt):
-          inner.locals.addName($stmt[1][0])
-      of nnkWhenStmt:
-        c.scanParameterized(stmt, inControlFlow, inner)
-        inner.bindStmt(stmt, localConsts = true)
-      else:
-        c.scanParameterized(stmt, inControlFlow, inner)
-  of nnkForStmt:
-    var inner = scope
-    for name in loopNames(n):
-      inner.locals.addName(name)
-    if n.len >= 1:
-      c.scanParameterized(n[^1], inControlFlow = true, inner)
-  of nnkIfStmt, nnkWhenStmt, nnkCaseStmt, nnkTryStmt:
-    let first = if n.kind == nnkCaseStmt: 1 else: 0
-    for i in first ..< n.len:
-      c.scanParameterized(n[i], inControlFlow = true, scope)
-  of nnkElifBranch, nnkOfBranch, nnkElse, nnkWhileStmt, nnkBlockStmt,
-      nnkExceptBranch, nnkFinally:
-    if n.len >= 1:
-      c.scanParameterized(n[^1], inControlFlow = true, scope)
-  of nnkInfix:
-    c.scanArrowGuards(n, scope.locals)
-  else:
-    for child in n:
-      c.scanParameterized(child, inControlFlow, scope)
+  var inner = scope
+  c.scanParameterizedStmt(n, inControlFlow, inner)
 
 proc scan*(c: var Contract, body: NimNode, paramLocals: seq[string]) =
   ## Pass 1: collects every declaration of the block `body` into `c`.
   if c.parameterized:
+    refuseEarlyExit(body, canBreak = false)
     c.scanParameterized(body, inControlFlow = false, Scope(locals: paramLocals))
   else:
     c.scanFixed(body)
@@ -849,10 +894,15 @@ proc collectStates(c: var Contract) =
     for state in c.leaves(group.value, locals = group.locals, includeSubtracted = false):
       c.states.addName($state)
 
-proc isAmbientStateTarget(c: Contract, n: NimNode): bool =
-  ## True when the first argument of `ambient A, B` is a state or a set of
-  ## states, so the line is the per-state form.
+proc isAmbientStateTarget*(
+    c: Contract, n: NimNode, bodyLocals: openArray[string]
+): bool =
+  ## True when the first argument of `ambient A, B` is a state, a set of
+  ## states, a body-declared local variable, or a parameter typed as the
+  ## machine's state type (or `set` thereof), so the line is the per-state form.
   if n.kind != nnkIdent:
+    return true
+  if c.parameterized and (bodyLocals.hasName($n) or c.stateParams.hasName($n)):
     return true
   if c.states.hasName($n):
     return true
@@ -860,7 +910,7 @@ proc isAmbientStateTarget(c: Contract, n: NimNode): bool =
   if i >= 0:
     if c.aliases[i].isGroup:
       return true
-    let names = c.leaves(c.aliases[i].value, includeSubtracted = false)
+    let names = c.leaves(c.aliases[i].value)
     if names.len > 0:
       for name in names:
         if not c.states.hasName($name):
@@ -872,7 +922,7 @@ proc classifyAmbient(c: var Contract) =
   ## Tells the two forms of `ambient` apart: `ambient Stop, Reset` for the
   ## whole machine, and `ambient State, {Triggers}` for the given states. The
   ## states of the second form are states of the machine.
-  for (line, inControlFlow, locals) in c.ambientRaw:
+  for (line, inControlFlow, locals, bodyLocals) in c.ambientRaw:
     let perState =
       if inControlFlow:
         true
@@ -881,7 +931,7 @@ proc classifyAmbient(c: var Contract) =
       elif line[1].kind != nnkIdent or line[2].kind != nnkIdent:
         true
       else:
-        c.isAmbientStateTarget(line[1])
+        c.isAmbientStateTarget(line[1], bodyLocals)
     if perState:
       let states = line[1]
       let triggers = setOf(
@@ -911,7 +961,7 @@ proc collectTriggers(c: var Contract) =
     var used: seq[int]
     c.aliasesOf(triggers, used)
     for i in used:
-      if c.aliases[i].isGroup:
+      if c.aliases[i].isGroup and not locals.hasName(c.aliases[i].name):
         error(
           "`" & c.aliases[i].name & "` is a state group and cannot be used as a trigger",
           triggers,
@@ -1022,7 +1072,7 @@ proc validate*(
     )
   for effect in c.startEffects:
     if not (c.parameterized and isDynamicEffectNode(effect)):
-      c.expect(effect, Effect)
+      c.expect(effect, Effect, c.startEffectsLocals)
   for i, alias in c.aliases:
     for j in 0 ..< i:
       if c.aliases[j].name.eqIdent(alias.name):

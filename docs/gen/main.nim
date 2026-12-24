@@ -96,10 +96,21 @@ const apiModules = [
 const reexports = [
   ## The private modules with names that a public module exports as its own, and
   ## those names. No name means each public one.
+  ("fsm_core", "constraints", @["FsmMaxSatNodes"]),
+  ("fsm_erasure", "constraints", @["SatOutcome"]),
   ("fsm_uml", "uml_internal", @[
-    "FsmGuardTerm", "FsmArrowGuardLabel", "FsmArrowEffectLabel", "FsmStateMark",
+    "FsmGuardTerm", "FsmArrowGuardLabel", "FsmArrowEffectLabel", "FsmArrowLabel",
+    "FsmArrowSource", "FsmStateMark",
   ]),
-  ("fsm_composition", "circuit", @[]),
+  # Each public symbol of `circuit` except internal `makeVerifiedCircuit`.
+  ("fsm_composition", "circuit", @[
+    "FsmMaxProductStates", "FsmMaxProductTransitions", "FsmWire", "FsmCircuit",
+    "FsmVerifiedCircuit", "isVerified", "circuitOf", "initCircuit", "addPart",
+    "partIndex", "wire", "addWire", "checkCircuit", "validateCircuit", "toMermaid",
+    "toDot",
+  ]),
+  ("fsm_driver", "shared", @[]),
+  ("fsm_driver", "circuit", @["FsmVerifiedCircuit", "circuitOf", "isVerified"]),
   ("fsm_driver", "scheduler", @[
     "FsmScheduler", "new", "cascade", "limit", "limit=", "livelocks", "FsmLivelock",
     "FsmLivelockKind",
@@ -128,7 +139,7 @@ proc entriesOf(path: string, names: openArray[string] = []): tuple[doc: string, 
   for entry in doc["entries"]:
     let symName = unescaped(entry["name"].getStr)
     let bare = symName.strip(chars = {'`'})
-    if bare.startsWith("fefsm") or bare.startsWith("=") or
+    if bare.startsWith("fefsm") or (bare.startsWith("=") and bare != "==") or
         (names.len > 0 and bare notin names):
       continue
     found.add(bare)

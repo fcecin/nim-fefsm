@@ -109,10 +109,31 @@ suite "UML notation and build":
       parsed.final == m.final
       parsed.verify().len == 0
 
-  test "buildVerified compiles constant machines and rejects defects":
-    const m = M.buildVerified(initial = Idle, final = {Done}):
-      Idle -- Go --> Done
+  test "verified(M.build(...)) compiles constant machines and rejects defects":
+    const m = verified(M.build(initial = Idle, final = {Done}) do:
+      Idle -- Go --> Done)
     check m.transitions(Idle).len == 1
+
+  test "build and addText work without notation and reject chained /":
+    type
+      NS = enum NIdle, NDone
+      NT = enum NGo
+      NG = enum NOk
+      NE = enum NLog, NBeep
+      NM = FsmMachine[NS, NT, NG, NE]
+    let m = NM.build(initial = NIdle / NLog, final = {NDone}):
+      NIdle -- NGo[NOk] / {NLog, NBeep} --> NDone
+      NIdle -- NGo[!NOk] --> NDone
+    check m.verify().len == 0
+    var copy = NM.init(initial = NIdle)
+    const txt = $(NM.build(initial = NIdle, final = {NDone}) do:
+      NIdle -- NGo / {NLog, NBeep} --> NDone)
+    copy.addText(txt)
+    check copy.transitions(NIdle)[0].effects == {NLog, NBeep}
+    check not compiles(
+      NM.build(initial = NIdle, final = {NDone}) do:
+        NIdle -- NGo / NLog / NBeep --> NDone
+    )
 
   test "addText parses triggers and ambient declarations":
     var m = M.init(initial = Idle, final = {Done})
@@ -335,6 +356,55 @@ suite "UML notation and build":
       mShadow.entryEffects(Idle) == {Close}
       mShadow.exitEffects(Done) == {Close}
 
+  test "a local of an `if` condition hides a group of its name (L14B-01)":
+    let m = M.build(initial = Idle, final = {Done}):
+      group active = {Wait, Run}
+      if (let active = Wait; active != Idle):
+        active.entry / {Log}
+      Idle -- Go --> Wait
+      Wait -- Ok --> Run
+      Run -- Ok --> Done
+    check:
+      m.groups[0].entries == {}
+      m.entryEffects(Wait) == {Log}
+
+  test "a local of a condition below `.` hides a group of its name (L15B-01)":
+    let m = M.build(initial = Idle, final = {Done}):
+      group active = {Wait, Run}
+      if (let active = Wait; active).ord > 0:
+        active.entry / {Log}
+      Idle -- Go --> Wait
+      Wait -- Ok --> Run
+      Run -- Ok --> Done
+    check:
+      m.groups[0].entries == {}
+      m.entryEffects(Wait) == {Log}
+
+  test "a local of a `for` header hides a group of its name (L26B-01)":
+    let m = M.build(initial = Idle, final = {Done}):
+      group active = {Wait, Run}
+      for mark in (let active = Wait; [Log]):
+        active.entry / mark
+      Idle -- Go --> Wait
+      Wait -- Ok --> Run
+      Run -- Ok --> Done
+    check:
+      m.groups[0].entries == {}
+      m.entryEffects(Wait) == {Log}
+
+  test "a local of a `(;)` statement hides a group of its name (L27B-01)":
+    let m = M.build(initial = Idle, final = {Done}):
+      group active = {Wait, Run}
+      block:
+        let mark = (let active = Wait; Log)
+        active.entry / mark
+      Idle -- Go --> Wait
+      Wait -- Ok --> Run
+      Run -- Ok --> Done
+    check:
+      m.groups[0].entries == {}
+      m.entryEffects(Wait) == {Log}
+
   test "direct UML bracket operator [] supports positive, negated, mixed, and set-trigger guards outside build":
     # The `[]` of `notation` must handle `!G`, mixed `[G1, !G2]`, pure positive
     # `[G1, G2]`, and `{T}[...]` directly.
@@ -508,7 +578,7 @@ suite "Round trip through text":
       m.initial == Idle and m.startEffects == {}
       m.final == {Done}
       m.ambient == {Cancel}
-    m.addText("initial Wait / {Setup} / Log")
+    m.addText("initial Wait / {Setup, Log}")
     m.addText("final {Run, Done}")
     m.addText("ambient {Cancel, Go}")
     check:
@@ -522,7 +592,7 @@ suite "Round trip through text":
       """
       group active = {Wait, Run}
       active.entry / {Open}
-      group active.exit / {Close} / Log
+      group active.exit / {Close, Log}
       final active + {Done}
       """
     )
@@ -545,3 +615,79 @@ suite "Round trip through text":
     var copy = Bare.init(initial = Gone)
     copy.addText(text)
     check $copy == text and copy.verify().len == 1
+
+  test "build does not wrap set[T] object field matching an enum value name (L33B1-03)":
+    type
+      LowerS = enum idle, busy
+      LowerT = enum start, stop
+      LowerM = FsmMachine[LowerS, LowerT, FsmNoGuard, FsmNoEffect]
+    let cfg = (start: {LowerT.start, LowerT.stop})
+    let m = LowerM.build(initial = idle, final = {busy}):
+      triggers idle, cfg.start
+      idle -- start --> busy
+      idle -- stop --> busy
+    check:
+      m.verify().len == 0
+      m.triggers(idle) == {LowerT.start, LowerT.stop}
+
+  test "build resolves module-qualified generic FsmMachine aliases and empty/paren sets (L34B1-04, L34B1-05)":
+    type
+      QualS = enum qA, qB
+      QualT = enum qGo
+      SimpleAlias[A, B] = fefsm.FsmMachine[A, B, fefsm.FsmNoGuard, fefsm.FsmNoEffect]
+      QualMachine = SimpleAlias[QualS, QualT]
+
+    let qm = QualMachine.build(initial = qA, final = {qB}):
+      qA -- qGo --> qB
+    check qm.verify().len == 0
+
+    let em = M.build(initial = Idle, final = {Done}):
+      Idle -- Go / ({}) --> Done
+      {}.entry / {Open}
+      ({}).exit / {Close}
+      entry({}) / {Open}
+      exit({}) / {Close}
+    check em.verify().len == 0
+
+  test "build handles parenthesized single-arg directives, non-mark region calls, and qualified generic params (L35B1-08, L35B1-09, L35B1-11)":
+    type
+      ParS {.pure.} = enum pIdle, pDone
+      ParT {.pure.} = enum pGo
+      ParG {.pure.} = enum pReady
+      ParM = FsmMachine[ParS, ParT, ParG, FsmNoEffect]
+      RegionCfg = object
+        name: string
+    proc region(x: string) =
+      discard
+
+    let cfg = RegionCfg(name: "eu")
+    let pm = ParM.build(initial = pIdle, final = {pDone}):
+      region(cfg.name)
+      exhaustive (pReady)
+      triggers pIdle, (pGo)
+      ambient pIdle, (pGo)
+      pIdle -- pGo[pReady] --> pDone
+    check:
+      pm.verify().len == 0
+      ParT.pGo in pm.triggers(ParS.pIdle)
+      ParT.pGo in pm.ambientOf(ParS.pIdle)
+
+    var txtM = ParM.init(initial = pIdle)
+    txtM.addText(
+      """
+      final (pDone)
+      exhaustive (pReady)
+      triggers pIdle, (pGo)
+      ambient pIdle, (pGo)
+      pIdle -- pGo[pReady] --> pDone
+      """
+    )
+    check txtM.verify().len == 0
+
+    # Generic alias whose type parameter shares the name of an outer type (`S`).
+    type
+      SameNameAlias[S] = FsmMachine[test_notation.S, S, FsmNoGuard, FsmNoEffect]
+      BoundSameName = SameNameAlias[ParT]
+    let sm = BoundSameName.build(initial = Idle, final = {Done}):
+      Idle -- pGo --> Done
+    check sm.verify().len == 0
