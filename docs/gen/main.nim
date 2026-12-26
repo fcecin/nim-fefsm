@@ -115,6 +115,7 @@ const reexports = [
     "FsmScheduler", "new", "cascade", "limit", "limit=", "livelocks", "FsmLivelock",
     "FsmLivelockKind",
   ]),
+  ("fsm_driver", "futures", @["FsmClockDomain", "FsmClock"]),
 ]
 
 func unescaped(html: string): string =

@@ -146,6 +146,7 @@ type
     ## Symbols of `fefsm/fsm_driver`, bound there.
     driverType*: NimNode ## `FsmDriver`
     handoffMode*: NimNode ## `FsmHandoffMode`
+    clockType*: NimNode ## `FsmClock`
     newDriver*: NimNode ## `newFsmDriver`
     liveCtxBox*: NimNode ## `fefsmLiveCtxBox`
     activityStates*: NimNode ## `fefsmActivityStates`
@@ -876,14 +877,17 @@ proc emitConstructor(spec: DriveSpec): NimNode =
       newDotExpr(handoffType, ident"Sequential")
     else:
       spec.handoff
+  let clock = ident"clock"
+  let clockType = spec.syms.clockType
   let constructorDef = quote:
     proc `exported`(
         `ctxName`: `ctxType`,
         `scheduler`: `schedulerType` = nil,
         `handoff`: `handoffType` = `handoffDefault`,
+        `clock`: `clockType` = nil,
     ): `driverType` =
       let `driver` =
-        `newDriver`(`shared`, `ctxName`, `eventType`, `scheduler`, `handoff`)
+        `newDriver`(`shared`, `ctxName`, `eventType`, `scheduler`, `handoff`, `clock`)
       `wireCall`
       return `driver`
 
@@ -908,8 +912,9 @@ proc emitConstructor(spec: DriveSpec): NimNode =
           `ctxName`: `ctxType`,
           `scheduler`: `schedulerType` = nil,
           `handoff`: `handoffType` = `handoffDefault`,
+          `clock`: `clockType` = nil,
       ): `driverType` =
-        return `constructor`(`shareArg`, `ctxName`, `scheduler`, `handoff`)
+        return `constructor`(`shareArg`, `ctxName`, `scheduler`, `handoff`, `clock`)
     newStmtList(wireDef, constructorDef, fromValueDef)
 
 proc emitDrive*(spec: DriveSpec, eventArg, body: NimNode): NimNode =

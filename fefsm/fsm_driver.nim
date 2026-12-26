@@ -60,6 +60,7 @@ export
   scheduler.FsmScheduler, scheduler.new, scheduler.cascade, scheduler.limit,
   scheduler.`limit=`, scheduler.livelocks, scheduler.FsmLivelock,
   scheduler.FsmLivelockKind
+export futures.FsmClockDomain, futures.FsmClock
 
 type
   Job = FsmSchedulerJob
@@ -111,6 +112,13 @@ type
     state*: S
     phase*: FsmDriverPhase
     visit*: uint64 ## The number of the current state visit.
+    visitOpenedAt*: Moment
+      ## Monotonic moment when the current state visit opened (or the last
+      ## visit with unfinished `endingActivities`), meaningful when
+      ## `hasVisitOpenedAt` is true.
+    hasVisitOpenedAt*: bool
+      ## True when a state visit is currently open or cancelled activities from
+      ## the last opened visit are still ending.
     armedTimers*: int ## Timers of the state visit.
     armedGroupTimers*: int ## Timers of all group visits.
     activityActive*: bool ## The activity of the state runs.
@@ -139,6 +147,8 @@ type
     # One visit of a state or of a group.
     number: uint64 # Counts visits. A timer of an older visit is dropped.
     open: bool # The timers of the visit are armed.
+    openedAt: Moment # Monotonic moment when this visit opened (for `visitOpenedAt`).
+    hasOpenedAt: bool
     timers: seq[FutureBase]
 
   FsmDriver*[S, T, G, E, C, Ev] = ref object
@@ -149,6 +159,7 @@ type
     ctxBox: FsmLiveBox[C]
     state: S
     scheduler: FsmScheduler
+    clockVal: FsmClock
     handoff: FsmHandoffMode
     doStart: proc(
       m: FsmSharedMachine[S, T, G, E], ctx: var C, state: var S
@@ -263,14 +274,14 @@ type
     endingActivities: seq[ActivityHandle] # Cancelled and not finished; `pause` waits.
     endingTimers: seq[FutureBase]
     stateVisit: Visit
-    delays: seq[(S, Duration, Ev)]
-    deadlines: seq[(S, Deadline, Ev)]
+    delays: seq[(S, Duration, Ev, FsmClockDomain)]
+    deadlines: seq[(S, Deadline, Ev, FsmClockDomain)]
     closedTriggers: set[T] # Wired triggers of a closed circuit that timers cannot emit.
 
     # The same for each group, by the index of the group in the machine.
     groupVisits: seq[Visit]
-    groupDelays: seq[seq[(Duration, Ev)]]
-    groupDeadlines: seq[seq[(Deadline, Ev)]]
+    groupDelays: seq[seq[(Duration, Ev, FsmClockDomain)]]
+    groupDeadlines: seq[seq[(Deadline, Ev, FsmClockDomain)]]
 
     requests: seq[PauseRequest[S]] # The open futures of `pauseAt`.
     waiters: seq[Future[void].Raising([CancelledError])] # And of `waitFinal`.
@@ -291,6 +302,7 @@ proc newFsmDriver*[S, T, G, E, C](
     Ev: typedesc,
     scheduler: FsmScheduler = nil,
     handoff = FsmHandoffMode.Sequential,
+    clock: FsmClock = nil,
 ): FsmDriver[S, T, G, E, C, Ev] =
   ## Creates a driver sharing `shared` (zero copy of transition tables).
   # Never runs. The compiler checks the body, so a wrong `unhandled` hook is an
@@ -311,6 +323,7 @@ proc newFsmDriver*[S, T, G, E, C](
     ctxBox: FsmLiveBox[C](value: ctx),
     state: shared_box.machineOf(shared).initial,
     scheduler: if system.isNil(scheduler): newFsmScheduler() else: scheduler,
+    clockVal: clock,
     handoff: handoff,
     handoffGrace: timer.seconds(30),
     activityStates: {system.low(S) .. system.high(S)},
@@ -328,8 +341,8 @@ proc newFsmDriver*[S, T, G, E, C](
     triggerOf: proc(event: Ev): T {.nimcall, gcsafe, raises: [].} =
       (when Ev is T: event else: event.trigger),
     groupVisits: system.newSeq[Visit](groupCount),
-    groupDelays: system.newSeq[seq[(Duration, Ev)]](groupCount),
-    groupDeadlines: system.newSeq[seq[(Deadline, Ev)]](groupCount),
+    groupDelays: system.newSeq[seq[(Duration, Ev, FsmClockDomain)]](groupCount),
+    groupDeadlines: system.newSeq[seq[(Deadline, Ev, FsmClockDomain)]](groupCount),
   )
 
 proc newFsmDriver*[S, T, G, E, C](
@@ -338,11 +351,18 @@ proc newFsmDriver*[S, T, G, E, C](
     Ev: typedesc,
     scheduler: FsmScheduler = nil,
     handoff = FsmHandoffMode.Sequential,
+    clock: FsmClock = nil,
 ): FsmDriver[S, T, G, E, C, Ev] =
   ## Creates a driver from a `FsmMachine` value (wraps it once into a `FsmSharedMachine`).
   fsm_driver.newFsmDriver(
-    newFsmSharedMachine(machine), ctx, Ev, scheduler, handoff
+    newFsmSharedMachine(machine), ctx, Ev, scheduler, handoff, clock
   )
+
+func clock*[S, T, G, E, C, Ev](
+    d: FsmDriver[S, T, G, E, C, Ev]
+): FsmClock {.inline.} =
+  ## The injected `FsmClock` of `d`, or `nil` when using the default Chronos clock.
+  d.clockVal
 
 proc machineOf*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev]
@@ -487,6 +507,10 @@ func snapshot*[S, T, G, E, C, Ev](
   for visit in system.items(d.groupVisits):
     result.armedGroupTimers += fsm_driver.unfinishedCount(visit.timers)
   result.endingActivities = fsm_driver.unfinishedActivities(d)
+  if d.stateVisit.hasOpenedAt and
+      (d.stateVisit.open or result.endingActivities > 0):
+    result.hasVisitOpenedAt = true
+    result.visitOpenedAt = d.stateVisit.openedAt
 
 func `$`*[S](s: FsmDriverSnapshot[S]): string =
   ## One line with each field, for a log.
@@ -550,7 +574,11 @@ proc checkClosedTimer[S, T, G, E, C, Ev](
       "` on a closed circuit; set `open = true` or remove the timer"
 
 proc after*[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], states: set[S], delay: Duration, event: Ev
+    d: FsmDriver[S, T, G, E, C, Ev],
+    states: set[S],
+    delay: Duration,
+    event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` when a visit of any state in `states` lasts `delay`
   ## (`InfiniteDuration` disables the timer). The timer is armed when a visit
@@ -559,23 +587,28 @@ proc after*[S, T, G, E, C, Ev](
     return
   fsm_driver.checkClosedTimer(d, event)
   for state in setMembers(states):
-    system.add(d.delays, (state, delay, event))
+    system.add(d.delays, (state, delay, event, domain))
 
 proc after*[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], state: S, delay: Duration, event: Ev
+    d: FsmDriver[S, T, G, E, C, Ev],
+    state: S,
+    delay: Duration,
+    event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` when a visit of `state` lasts `delay` (`InfiniteDuration`
   ## disables the timer). The timer is armed when a visit opens; a visit that is
   ## already open at the time of the call does not get it. In `drive`, `delay`
   ## and `event` are evaluated once at driver construction; use `at` for dynamic
   ## per-visit deadlines.
-  fsm_driver.after(d, {state}, delay, event)
+  fsm_driver.after(d, {state}, delay, event, domain)
 
 proc at*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
     states: set[S],
     deadline: proc(): Moment {.gcsafe, raises: [].},
     event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` at `deadline()` (evaluated when each visit opens; returning
   ## `Moment.high` skips scheduling a timer for that visit) in `states`.
@@ -585,20 +618,25 @@ proc at*[S, T, G, E, C, Ev](
     raiseAssert "`at` deadline callback must not be nil"
   fsm_driver.checkClosedTimer(d, event)
   for state in setMembers(states):
-    system.add(d.deadlines, (state, deadline, event))
+    system.add(d.deadlines, (state, deadline, event, domain))
 
 proc at*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
     state: S,
     deadline: proc(): Moment {.gcsafe, raises: [].},
     event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` at `deadline()` (evaluated when each visit opens; returning
   ## `Moment.high` skips scheduling a timer for that visit) in `state`.
-  fsm_driver.at(d, {state}, deadline, event)
+  fsm_driver.at(d, {state}, deadline, event, domain)
 
 proc afterGroup*[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], groupName: string, delay: Duration, event: Ev
+    d: FsmDriver[S, T, G, E, C, Ev],
+    groupName: string,
+    delay: Duration,
+    event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` when a visit of the group `groupName` lasts `delay`
   ## (`InfiniteDuration` disables the timer). The timer is armed when a visit
@@ -608,13 +646,16 @@ proc afterGroup*[S, T, G, E, C, Ev](
   if d.life == FsmDriverPhase.Closed:
     return
   fsm_driver.checkClosedTimer(d, event)
-  system.add(d.groupDelays[fsm_driver.groupSlot(d, groupName)], (delay, event))
+  system.add(
+    d.groupDelays[fsm_driver.groupSlot(d, groupName)], (delay, event, domain)
+  )
 
 proc atGroup*[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev],
     groupName: string,
     deadline: proc(): Moment {.gcsafe, raises: [].},
     event: Ev,
+    domain = FsmClockDomain.Monotonic,
 ) =
   ## Fires `event` at `deadline()` (evaluated once when entering `groupName`
   ## or resuming inside it; returning `Moment.high` skips scheduling). Survives
@@ -625,7 +666,10 @@ proc atGroup*[S, T, G, E, C, Ev](
   if system.isNil(deadline):
     raiseAssert "`atGroup` deadline callback must not be nil"
   fsm_driver.checkClosedTimer(d, event)
-  system.add(d.groupDeadlines[fsm_driver.groupSlot(d, groupName)], (deadline, event))
+  system.add(
+    d.groupDeadlines[fsm_driver.groupSlot(d, groupName)],
+    (deadline, event, domain),
+  )
 
 proc drop[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev], event: Ev) =
   inc d.droppedCount
@@ -682,7 +726,7 @@ proc cancelActivity(d: FsmDriver, activity: ActivityHandle) =
     asyncloop.cancelSoon(activity.future)
     if not asyncloop.finished(activity.future):
       var ending = activity
-      ending.cancelledAt = timer.now(Moment)
+      ending.cancelledAt = futures.clockNow(d.clockVal)
       system.add(d.endingActivities, ending)
 
 proc releaseActivity(d: FsmDriver, ended: FutureBase) =
@@ -720,12 +764,21 @@ proc timerJob[S, T, G, E, C, Ev](
       fsm_driver.drop(d, event)
 
 proc startVisitTimer[S, T, G, E, C, Ev](
-    d: FsmDriver[S, T, G, E, C, Ev], slot: int, delay: Duration, event: Ev
+    d: FsmDriver[S, T, G, E, C, Ev],
+    slot: int,
+    delay: Duration,
+    event: Ev,
+    domain: FsmClockDomain,
 ) =
   let job = fsm_driver.timerJob(d, slot, fsm_driver.visitAt(d, slot).number, event)
   futures.startTimer(
-    fsm_driver.visitAt(d, slot).timers, delay, d.scheduler, job,
+    fsm_driver.visitAt(d, slot).timers,
+    delay,
+    d.scheduler,
+    job,
     fsm_driver.dropJob(d, event),
+    d.clockVal,
+    domain,
   )
 
 proc activityJob[S, T, G, E, C, Ev](
@@ -858,7 +911,8 @@ proc watchHandoff[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
       break
   if oldest < 0:
     return
-  let remaining = futures.graceLeft(d.handoffGrace, d.endingActivities[oldest].cancelledAt)
+  let remaining =
+    futures.graceLeft(d.handoffGrace, d.endingActivities[oldest].cancelledAt, d.clockVal)
   let report = proc() {.gcsafe, raises: [].} =
     # The visit may already have advanced; grace is measured from cancellation,
     # so any visit still waiting on an overdue unreported activity reports once.
@@ -869,24 +923,24 @@ proc watchHandoff[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
         if not asyncloop.finished(act.future):
           inc ending
           if not act.reported and
-              futures.graceLeft(d.handoffGrace, act.cancelledAt) <= ZeroDuration:
+              futures.graceLeft(d.handoffGrace, act.cancelledAt, d.clockVal) <= ZeroDuration:
             overdue = true
       if overdue and not system.isNil(d.onHandoffStall):
         for act in system.mitems(d.endingActivities):
           if not asyncloop.finished(act.future):
             act.reported = true
         heldCallback(d.onHandoffStall)(d.state, ending)
-  futures.startTimer(d.stallTimers, remaining, d.scheduler, report)
+  futures.startTimer(d.stallTimers, remaining, d.scheduler, report, nil, d.clockVal)
 
 func deadlinesAt[S, T, G, E, C, Ev](
     d: FsmDriver[S, T, G, E, C, Ev], slot: int
-): seq[(Deadline, Ev)] =
+): seq[(Deadline, Ev, FsmClockDomain)] =
   ## A copy, because a deadline is code of the user. It can add a timer to the
   ## driver, or close it, while `openVisit` goes through the list.
   if slot == stateSlot:
-    for (state, deadline, event) in system.items(d.deadlines):
+    for (state, deadline, event, domain) in system.items(d.deadlines):
       if system.ord(state) == system.ord(d.state):
-        system.add(result, (deadline, event))
+        system.add(result, (deadline, event, domain))
   else:
     result = d.groupDeadlines[slot]
 
@@ -897,28 +951,38 @@ proc openVisit[S, T, G, E, C, Ev](
   ## paused or closed the driver, or ended the visit. All deadlines run before the
   ## first timer starts, so one that raises a defect leaves the visit closed.
   let number = fsm_driver.visitAt(d, slot).number
+  let prevOpenedAt = d.stateVisit.openedAt
+  let prevHasOpenedAt = d.stateVisit.hasOpenedAt
   fsm_driver.visitAt(d, slot).open = true
-  var due: seq[(Moment, Ev)]
+  if slot == stateSlot:
+    d.stateVisit.openedAt = futures.clockNow(d.clockVal)
+    d.stateVisit.hasOpenedAt = true
+  var due: seq[(Moment, Ev, FsmClockDomain)]
   var armed = false
   try:
-    for (deadline, event) in system.items(fsm_driver.deadlinesAt(d, slot)):
+    for (deadline, event, domain) in system.items(fsm_driver.deadlinesAt(d, slot)):
       let moment = deadline()
       if not fsm_driver.isRunning(d) or fsm_driver.visitAt(d, slot).number != number:
         return false
-      system.add(due, (moment, event))
+      system.add(due, (moment, event, domain))
     if slot == stateSlot:
-      for (state, delay, event) in system.items(d.delays):
+      for (state, delay, event, domain) in system.items(d.delays):
         if system.ord(state) == system.ord(d.state):
-          fsm_driver.startVisitTimer(d, slot, delay, event)
+          fsm_driver.startVisitTimer(d, slot, delay, event, domain)
     else:
-      for (delay, event) in system.items(d.groupDelays[slot]):
-        fsm_driver.startVisitTimer(d, slot, delay, event)
-    for (moment, event) in system.items(due):
-      fsm_driver.startVisitTimer(d, slot, futures.delayUntil(moment), event)
+      for (delay, event, domain) in system.items(d.groupDelays[slot]):
+        fsm_driver.startVisitTimer(d, slot, delay, event, domain)
+    for (moment, event, domain) in system.items(due):
+      fsm_driver.startVisitTimer(
+        d, slot, futures.delayUntil(moment, d.clockVal, domain), event, domain
+      )
     armed = true
   finally:
     if not armed and fsm_driver.visitAt(d, slot).number == number:
       fsm_driver.visitAt(d, slot).open = false
+      if slot == stateSlot:
+        d.stateVisit.openedAt = prevOpenedAt
+        d.stateVisit.hasOpenedAt = prevHasOpenedAt
   true
 
 proc markStepped[S, T, G, E, C, Ev](
@@ -959,7 +1023,7 @@ proc waitTeardown[S, T, G, E, C, Ev](
     pending: seq[FutureBase],
     grace: Duration,
 ): Future[void] {.async: (raises: []).} =
-  await futures.waitEnding(pending, grace)
+  await futures.waitEnding(pending, grace, d.clockVal)
   fsm_driver.pruneEnding(d)
 
 proc attachPauseRequest[S, T, G, E, C, Ev](
@@ -1453,6 +1517,7 @@ type
     bound: bool
     driversVal: D
     schedulerVal: FsmScheduler
+    clockVal: FsmClock
     circuitVal: FsmCircuit
 
 func drivers*[D: tuple](live: FsmLiveCircuit[D]): D {.inline.} =
@@ -1464,6 +1529,11 @@ func scheduler*[D: tuple](live: FsmLiveCircuit[D]): FsmScheduler {.inline.} =
   ## The shared `FsmScheduler` of `live`.
   doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
   live.schedulerVal
+
+func clock*[D: tuple](live: FsmLiveCircuit[D]): FsmClock {.inline.} =
+  ## The shared `FsmClock` of `live`, or `nil` when using the default Chronos clock.
+  doAssert live.bound, "FsmLiveCircuit is uninitialized; construct it with `bindCircuit`"
+  live.clockVal
 
 func circuitOf*[D: tuple](live: FsmLiveCircuit[D]): lent FsmCircuit {.inline.} =
   ## Read-only view of the verified `FsmCircuit` spec of `live`.
@@ -1488,15 +1558,15 @@ proc livePartOf[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]): LivePart =
       if has(closed, trig):
         raiseAssert "part `" & partName & "` has a timer emitting wired trigger `" &
           system.`$`(trig) & "` on a closed circuit; set `open = true` or remove the timer"
-    for (_, _, ev) in system.items(d.delays):
+    for (_, _, ev, _) in system.items(d.delays):
       checkEv(ev)
-    for (_, _, ev) in system.items(d.deadlines):
+    for (_, _, ev, _) in system.items(d.deadlines):
       checkEv(ev)
     for list in system.items(d.groupDelays):
-      for (_, ev) in system.items(list):
+      for (_, ev, _) in system.items(list):
         checkEv(ev)
     for list in system.items(d.groupDeadlines):
-      for (_, ev) in system.items(list):
+      for (_, ev, _) in system.items(list):
         checkEv(ev)
   result.setClosedTriggers = proc(wired: openArray[int]) =
     for id in system.items(wired):
@@ -1525,6 +1595,7 @@ proc bindCircuit*[D: tuple](
   let net = circuitOf(verifiedNet)
   validateCircuit(net)
   var scheduler: FsmScheduler
+  var clock: FsmClock = nil
   var parts: seq[LivePart]
   var seen: seq[pointer]
   for name, driver in system.fieldPairs(drivers):
@@ -1542,8 +1613,11 @@ proc bindCircuit*[D: tuple](
         "` has begun; bind the circuit before `start` and `restore`"
     if i == 0:
       scheduler = driver.scheduler
+      clock = driver.clockVal
     doAssert driver.scheduler == scheduler,
       "the driver of the part `" & name & "` has another scheduler than the first part"
+    doAssert driver.clockVal == clock,
+      "the driver of the part `" & name & "` has another clock than the first part"
     doAssert not system.contains(seen, cast[pointer](driver)),
       "the driver of the part `" & name & "` is the driver of another part too"
     system.add(seen, cast[pointer](driver))
@@ -1574,7 +1648,11 @@ proc bindCircuit*[D: tuple](
     let job = parts[edge.toPart].delivery(edge.trigger)
     parts[edge.fromPart].install(edge.effect, job)
   FsmLiveCircuit[D](
-    bound: true, driversVal: drivers, schedulerVal: scheduler, circuitVal: net
+    bound: true,
+    driversVal: drivers,
+    schedulerVal: scheduler,
+    clockVal: clock,
+    circuitVal: net,
   )
 
 proc takeStart[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
@@ -1781,7 +1859,7 @@ proc pause*[S, T, G, E, C, Ev](
   ## synchronously before an activity's first `await` completes before that
   ## activity's future is registered.
   let pending = fsm_driver.beginPause(d)
-  await futures.waitEnding(pending, grace)
+  await futures.waitEnding(pending, grace, d.clockVal)
   fsm_driver.pruneEnding(d)
 
 proc closeStateOnly[S, T, G, E, C, Ev](d: FsmDriver[S, T, G, E, C, Ev]) =
@@ -1835,7 +1913,7 @@ proc close*[S, T, G, E, C, Ev](
   ##
   ## Do not `await d.close()` from inside an activity owned by `d`.
   let pending = fsm_driver.beginClose(d)
-  await futures.waitEnding(pending, grace)
+  await futures.waitEnding(pending, grace, d.clockVal)
   fsm_driver.pruneEnding(d)
 
 proc start*[D: tuple](live: FsmLiveCircuit[D]) =
@@ -1874,7 +1952,7 @@ proc pause*[D: tuple](
   var pending: seq[FutureBase]
   for driver in system.fields(live.driversVal):
     system.add(pending, fsm_driver.endingFutures(driver))
-  await futures.waitEnding(pending, grace)
+  await futures.waitEnding(pending, grace, live.clockVal)
   for driver in system.fields(live.driversVal):
     fsm_driver.pruneEnding(driver)
 
@@ -1914,7 +1992,7 @@ proc close*[D: tuple](
   var pending: seq[FutureBase]
   for driver in system.fields(live.driversVal):
     system.add(pending, fsm_driver.endingFutures(driver))
-  await futures.waitEnding(pending, grace)
+  await futures.waitEnding(pending, grace, live.clockVal)
   for driver in system.fields(live.driversVal):
     fsm_driver.pruneEnding(driver)
 
@@ -1967,7 +2045,7 @@ proc waitFinal*[S, T, G, E, C, Ev](
 # --- The `drive` macro --------------------------------------------------------------
 
 const reservedNames =
-  ["state", "guard", "effect", "driver", "scheduler", "handoff", "result"]
+  ["state", "guard", "effect", "driver", "scheduler", "handoff", "clock", "result"]
   ## The names that the code of `drive` uses for its own parameters.
 
 macro driveFor(
@@ -1993,6 +2071,7 @@ macro driveFor(
     DriveSyms(
       driverType: bindSym"FsmDriver",
       handoffMode: bindSym"FsmHandoffMode",
+      clockType: bindSym"FsmClock",
       newDriver: bindSym"newFsmDriver",
       liveCtxBox: bindSym"fefsmLiveCtxBox",
       activityStates: bindSym"fefsmActivityStates",

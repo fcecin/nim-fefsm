@@ -2,6 +2,41 @@
 
 All notable changes to `fefsm` are documented in this file.
 
+## 3.1.0 — 2026-12-26
+
+An additive release for `fefsm/fsm_driver` adding an optional injectable clock
+seam for deterministic simulation and `CLOCK_BOOTTIME` timers, native visit
+entry timestamps on `FsmDriverSnapshot`, and an `--mm:arc` teardown fix. Core
+`fefsm` is unchanged.
+
+### Added
+
+- **Injectable clock & time domains (`fefsm/fsm_driver`)**:
+  - Added `FsmClockDomain` (`Monotonic`, `Boottime`) and `FsmClock` (`now`,
+    `sleep`) re-exported from `fefsm/fsm_driver`.
+  - Added optional `clock: FsmClock = nil` parameter to both `newFsmDriver`
+    overloads and `drive`-generated constructors (`clock` is now in `drive`'s
+    reserved context-name list), plus read-only `clock` accessors on
+    `FsmDriver` and `FsmLiveCircuit`. When `nil`, drivers use Chronos
+    `Moment.now()` and `sleepAsync()` as before.
+  - Added optional `domain = FsmClockDomain.Monotonic` parameter to `after`,
+    `at`, `afterGroup`, and `atGroup` so state and group timers can target
+    `FsmClockDomain.Boottime` when backed by an injected clock.
+  - `bindCircuit` verifies that all bound part drivers share the same `clock`
+    instance (including all `nil`).
+- **Native state-visit entry timestamp (`fefsm/fsm_driver`)**:
+  - Added `visitOpenedAt*: Moment` and `hasVisitOpenedAt*: bool` to
+    `FsmDriverSnapshot`. Stamped via the driver's monotonic clock when a state
+    visit opens and preserved while cancelled activities from that visit are
+    still ending (`endingActivities > 0`), allowing external SRE monitors to
+    compute open-visit and stalled-teardown ages without wrapping driver hooks.
+
+### Fixed
+
+- Pinned the `onPending` closure environment on the stack across
+  `done.cancelCallback = nil` in `waitEnding` (`fefsm/private/futures.nim`) for
+  `--mm:arc` safety when an external cancellation fires `cancelCallback`.
+
 ## 3.0.0 — 2026-12-24
 
 An architectural convergence release that simplifies the public surface, makes

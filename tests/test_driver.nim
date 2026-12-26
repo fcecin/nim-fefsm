@@ -4309,3 +4309,185 @@ suite "Sparse activity skippedActivities":
       waitFor da.close()
       waitFor db.close()
     run()
+
+suite "Injectable FsmClock":
+  test "virtual FsmClock drives Monotonic, Boottime, at/atGroup, handoffGrace, and FsmLiveCircuit close":
+    type
+      VirtTimer = ref object
+        fireAt: int64
+        domain: FsmClockDomain
+        cancelled: bool
+        fut: Future[void].Raising([CancelledError])
+
+      VirtClock = ref object
+        monoNs: int64
+        bootNs: int64
+        timers: seq[VirtTimer]
+
+    proc newVirtClock(): (VirtClock, FsmClock) =
+      let vc = VirtClock(monoNs: 1_000_000_000'i64, bootNs: 1_000_000_000'i64)
+      let fc = FsmClock(
+        now: proc(domain: FsmClockDomain): Moment {.gcsafe, raises: [].} =
+          Moment.init(
+            if domain == FsmClockDomain.Boottime: vc.bootNs else: vc.monoNs,
+            Nanosecond,
+          ),
+        sleep: proc(
+            delay: Duration, domain: FsmClockDomain
+        ): Future[void].Raising([CancelledError]) {.gcsafe, raises: [].} =
+          let f = Future[void].Raising([CancelledError]).init("virt.sleep")
+          let base =
+            if domain == FsmClockDomain.Boottime: vc.bootNs else: vc.monoNs
+          let t = VirtTimer(
+            fireAt: base + delay.nanoseconds, domain: domain, fut: f
+          )
+          f.cancelCallback = proc(udata: pointer) {.gcsafe, raises: [].} =
+            t.cancelled = true
+            t.fut = nil
+          vc.timers.add(t)
+          f,
+      )
+      (vc, fc)
+
+    proc fireDue(vc: VirtClock) =
+      while true:
+        var idx = -1
+        for i, t in vc.timers:
+          if t.cancelled or t.fut.isNil or t.fut.finished():
+            continue
+          let cur =
+            if t.domain == FsmClockDomain.Boottime: vc.bootNs else: vc.monoNs
+          if t.fireAt <= cur:
+            if idx < 0 or t.fireAt < vc.timers[idx].fireAt:
+              idx = i
+        if idx < 0:
+          break
+        let t = vc.timers[idx]
+        t.cancelled = true
+        let f = move(t.fut)
+        if not f.isNil and not f.finished():
+          f.cancelCallback = nil
+          f.complete()
+        poll()
+
+    proc advance(vc: VirtClock, d: Duration) =
+      vc.monoNs += d.nanoseconds
+      vc.bootNs += d.nanoseconds
+      vc.fireDue()
+
+    proc suspendBoot(vc: VirtClock, d: Duration) =
+      vc.bootNs += d.nanoseconds
+      vc.fireDue()
+
+    proc run() =
+      # 1. Monotonic vs Boottime suspend + atGroup on drive-generated constructor.
+      let (vc, fc) = newVirtClock()
+      let d = newBasinMachine(basin(true), BasinCtx(), clock = fc)
+      d.after(Mixing, 10.seconds, Drain, domain = FsmClockDomain.Boottime)
+      d.after(Filling, 10.seconds, Stir, domain = FsmClockDomain.Monotonic)
+      check d.clock == fc
+      d.start()
+      vc.suspendBoot(20.seconds) # Monotonic timer in Filling MUST NOT fire during suspend.
+      check d.state == Filling
+      vc.advance(10.seconds) # Monotonic fires -> Mixing!
+      check d.state == Mixing
+      vc.suspendBoot(10.seconds) # Boottime timer in Mixing FIRES across Doze suspend!
+      check d.state == Drained
+      waitFor d.close()
+
+      # 2. Virtual handoffGrace stall + virtual bounded pause/close grace + FsmLiveCircuit.
+      let (vc2, fc2) = newVirtClock()
+      let s = FsmScheduler.new()
+      let da = newFlow(FlowCtx(), s, clock = fc2)
+      let db = newFlow(FlowCtx(), s, clock = fc2)
+      let stuck = Future[void].Raising([]).init("stuck", {FutureFlag.OwnCancelSchedule})
+      stuck.cancelCallback = nil
+      da.activity = proc(st: FlowState): Future[FlowTrigger].Raising([CancelledError]) {.gcsafe, raises: [].} =
+        proc runAct(): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
+          await noCancel stuck
+          FlowTrigger.Next
+        runAct()
+      db.activity = nil
+      var stalls = 0
+      da.handoffGrace = 5.seconds
+      da.onHandoffStall = proc(st: FlowState, ending: int) =
+        inc stalls
+      func makeNet(): typeof(initCircuit()) =
+        result = initCircuit()
+        result.addPart("a", flow)
+        result.addPart("b", flow)
+      const verifiedFlowNet = verified(makeNet())
+      let live = verifiedFlowNet.bindCircuit((a: da, b: db))
+      check live.clock == fc2
+      live.start()
+      da.post(Go)
+      da.post(Next) # Leaves PhaseA while stuck activity cleans up -> waitingHandoff!
+      check da.snapshot.waitingHandoff and stalls == 0
+      vc2.advance(5.seconds)
+      check stalls == 1
+      let closeFut = live.close(2.seconds)
+      check not closeFut.finished()
+      vc2.advance(2.seconds) # Virtual close grace expires immediately in 0ms real time!
+      waitFor closeFut
+      check da.isClosed and db.isClosed and da.snapshot.endingActivities == 1
+      stuck.complete()
+      waitFor live.close()
+      check da.snapshot.endingActivities == 0
+
+      # 3. bindCircuit rejects mixing injected FsmClock and nil (wall-clock) drivers.
+      let s3 = FsmScheduler.new()
+      let dm1 = newFlow(FlowCtx(), s3, clock = fc2)
+      let dm2 = newFlow(FlowCtx(), s3)
+      var mixedCaught = false
+      try:
+        discard verifiedFlowNet.bindCircuit((a: dm1, b: dm2))
+      except AssertionDefect:
+        mixedCaught = true
+      check mixedCaught
+      waitFor dm1.close()
+      waitFor dm2.close()
+
+      # 4. snapshot().visitOpenedAt / hasVisitOpenedAt tracks state visit entry natively across start, transition, pause, resume.
+      let (vc4, fc4) = newVirtClock()
+      let gate4 = Future[void].Raising([]).init("visit-age-gate", {FutureFlag.OwnCancelSchedule})
+      gate4.cancelCallback = nil
+      let d4 = newFlow(FlowCtx(), clock = fc4)
+      d4.activity = proc(st: FlowState): Future[FlowTrigger].Raising([CancelledError]) {.gcsafe, raises: [].} =
+        if st == PhaseA:
+          proc act(): Future[FlowTrigger] {.async: (raises: [CancelledError]).} =
+            await noCancel gate4
+            FlowTrigger.Next
+          return act()
+        nil
+      check not d4.snapshot.hasVisitOpenedAt
+      vc4.advance(10.seconds)
+      d4.start()
+      check d4.snapshot.hasVisitOpenedAt
+      check d4.snapshot.visitOpenedAt.epochNanoSeconds == vc4.monoNs
+      vc4.advance(5.seconds)
+      d4.post(Go)
+      let enteredPhaseA = vc4.monoNs
+      check d4.snapshot.hasVisitOpenedAt
+      check d4.snapshot.visitOpenedAt.epochNanoSeconds == enteredPhaseA
+      vc4.advance(20.seconds)
+      # Pause times out while activity is still ending -> visitOpenedAt preserved while endingActivities > 0!
+      let pf4 = d4.pause(5.seconds)
+      vc4.advance(5.seconds)
+      waitFor pf4
+      check d4.snapshot.endingActivities == 1
+      check d4.snapshot.hasVisitOpenedAt
+      check d4.snapshot.visitOpenedAt.epochNanoSeconds == enteredPhaseA
+      # Once activity unwinds while cleanly paused -> hasVisitOpenedAt becomes false!
+      gate4.complete()
+      poll()
+      poll()
+      check d4.snapshot.endingActivities == 0
+      check not d4.snapshot.hasVisitOpenedAt
+      # Resume opens a fresh visit at current monotonic time!
+      vc4.advance(10.seconds)
+      d4.resume()
+      check d4.snapshot.hasVisitOpenedAt
+      check d4.snapshot.visitOpenedAt.epochNanoSeconds == vc4.monoNs
+      waitFor d4.close()
+
+    run()

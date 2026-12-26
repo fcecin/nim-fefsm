@@ -227,6 +227,9 @@ suite "The site":
       false
     for (module, sym) in [
       ("fsm_driver", "FsmDriverPhase"),
+      ("fsm_driver", "FsmClockDomain"),
+      ("fsm_driver", "FsmClock"),
+      ("fsm_driver", "clock"),
       ("fsm_driver", "FsmSharedMachine"),
       ("fsm_driver", "newFsmSharedMachine"),
       ("fsm_driver", "FsmVerifiedCircuit"),

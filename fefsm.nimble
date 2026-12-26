@@ -1,7 +1,7 @@
 import std/[algorithm, strutils]
 
 # Package
-version = "3.0.0"
+version = "3.1.0"
 author = "Fabiana Cecin"
 description =
   "Extended finite state machines in Nim using UML arrow notation. Machines are pure values that verify at compile time, support nested groups and guard constraints, compose into circuits, and run asynchronously on chronos."
